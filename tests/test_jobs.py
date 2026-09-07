@@ -364,7 +364,7 @@ def test_render_clips_job_emits_one_progress_event_per_clip(tmp_path, monkeypatc
 
     render_calls: list[tuple] = []
 
-    def fake_render_clip(audio, start, end, output_path, config):
+    def fake_render_clip(audio, start, end, output_path, config=None, progress=None):
         render_calls.append((start, end))
         return output_path
 

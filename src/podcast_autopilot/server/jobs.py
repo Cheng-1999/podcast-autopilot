@@ -590,13 +590,10 @@ def _run_clips_job(job: Job) -> None:
                     progress=overall, current=clip_idx, total=total,
                 )
 
-            try:
-                clips_mod.render_clip(
-                    audio_path, c["start"], c["end"], clips_dir / f"{idx}.mp3", job.config,
-                    progress=on_clip_progress,
-                )
-            except TypeError:
-                clips_mod.render_clip(audio_path, c["start"], c["end"], clips_dir / f"{idx}.mp3", job.config)
+            clips_mod.render_clip(
+                audio_path, c["start"], c["end"], clips_dir / f"{idx}.mp3", job.config,
+                progress=on_clip_progress,
+            )
             clips_mod.write_clip_srt(data["segments"], c["start"], c["end"], clips_dir / f"{idx}.srt")
             job.add_event(
                 "progress", stage="render", part=job.part_id,

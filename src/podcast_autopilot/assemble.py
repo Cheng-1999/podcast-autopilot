@@ -418,10 +418,7 @@ def _export_mp3(
         if progress is not None:
             if duration is None or duration <= 0:
                 duration = probe_audio_format(mixed_wav, config)["duration"]
-            try:
-                run_ffmpeg_with_progress(args, duration=duration, progress=progress, config=config)
-            except TypeError:
-                run_ffmpeg(args, config)
+            run_ffmpeg_with_progress(args, duration=duration, progress=progress, config=config)
         else:
             run_ffmpeg(args, config)
         os.replace(rendered, output_path)

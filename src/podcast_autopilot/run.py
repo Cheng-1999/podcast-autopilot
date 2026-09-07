@@ -648,17 +648,11 @@ def run_episode(
         def on_assemble_progress(fraction: float) -> None:
             _emit(progress, "assemble", None, "progress", progress=fraction)
 
-        try:
-            result = assemble_mod.assemble_from_manifest(
-                run_manifest, base_dir, episode_root, config,
-                manifest_record={"path": str(episode_yaml), "sha256": audit_mod.sha256_of_file(episode_yaml)},
-                progress=on_assemble_progress,
-            )
-        except TypeError:
-            result = assemble_mod.assemble_from_manifest(
-                run_manifest, base_dir, episode_root, config,
-                manifest_record={"path": str(episode_yaml), "sha256": audit_mod.sha256_of_file(episode_yaml)},
-            )
+        result = assemble_mod.assemble_from_manifest(
+            run_manifest, base_dir, episode_root, config,
+            manifest_record={"path": str(episode_yaml), "sha256": audit_mod.sha256_of_file(episode_yaml)},
+            progress=on_assemble_progress,
+        )
         _record(episode_cache, "assemble", key, profile_sha)
         _save_cache(episode_cache_path, episode_cache)
         elapsed = time.monotonic() - t0

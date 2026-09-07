@@ -317,36 +317,15 @@ def render_clip(
         # MP3 -- the intermittent "clip won't play" reports.
         rendered = output_path.with_name(f".{output_path.stem}.tmp-{os.getpid()}{output_path.suffix}")
         try:
+            cmd = [
+                "-i", str(trimmed), "-af", loudnorm,
+                "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100",
+                str(rendered),
+            ]
             if progress is not None:
-                try:
-                    run_ffmpeg_with_progress(
-                        [
-                            "-i", str(trimmed), "-af", loudnorm,
-                            "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100",
-                            str(rendered),
-                        ],
-                        duration=duration,
-                        progress=progress,
-                        config=config,
-                    )
-                except TypeError:
-                    run_ffmpeg(
-                        [
-                            "-i", str(trimmed), "-af", loudnorm,
-                            "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100",
-                            str(rendered),
-                        ],
-                        config,
-                    )
+                run_ffmpeg_with_progress(cmd, duration=duration, progress=progress, config=config)
             else:
-                run_ffmpeg(
-                    [
-                        "-i", str(trimmed), "-af", loudnorm,
-                        "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100",
-                        str(rendered),
-                    ],
-                    config,
-                )
+                run_ffmpeg(cmd, config)
             os.replace(rendered, output_path)
         finally:
             rendered.unlink(missing_ok=True)

@@ -162,3 +162,77 @@ def test_run_ffmpeg_with_progress_failure_raises(tmp_path: Path) -> None:
     assert "ffmpeg failed:" in str(exc_info.value)
     # Must NOT emit progress 1.0 on failure
     assert 1.0 not in progress_events
+
+
+def test_run_ffmpeg_with_progress_kills_process_on_callback_exception() -> None:
+    """Finding 1: When progress() callback raises, proc must be killed, stdout drained, wait() called, and error raised."""
+    mock_proc = mock.MagicMock()
+    mock_proc.stdout = iter(["out_time=00:00:02.500000\n", "out_time=00:00:05.000000\n"])
+    mock_proc.stderr = iter([])
+    mock_proc.returncode = -9
+
+    def boom(_frac: float) -> None:
+        raise ValueError("callback failure inside stdout loop")
+
+    with mock.patch("podcast_autopilot.ffmpeg.resolve_ffmpeg_binaries", return_value=(Path("ffmpeg"), Path("ffprobe"))), \
+         mock.patch("podcast_autopilot.ffmpeg.subprocess.Popen", return_value=mock_proc):
+        with pytest.raises(ValueError, match="callback failure inside stdout loop"):
+            run_ffmpeg_with_progress(["-i", "dummy.wav"], duration=10.0, progress=boom)
+
+    mock_proc.kill.assert_called_once()
+    mock_proc.wait.assert_called()
+
+
+def test_run_ffmpeg_with_progress_real_process_cleanup_on_exception(tmp_path: Path) -> None:
+    """Finding 1: Real ffmpeg process is cleanly killed on callback exception and does not hold temp files open."""
+    try:
+        resolve_ffmpeg_binaries()
+    except FFmpegNotFoundError:
+        pytest.skip("ffmpeg binary not available in environment")
+
+    wav_path = tmp_path / "cleanup.wav"
+    generate_synthetic_audio(wav_path, duration=10.0)
+    out_path = tmp_path / "cleanup.mp3"
+
+    def exploding_progress(_frac: float) -> None:
+        raise RuntimeError("aborting mid-encode")
+
+    with pytest.raises(RuntimeError, match="aborting mid-encode"):
+        run_ffmpeg_with_progress(
+            ["-i", str(wav_path), "-c:a", "libmp3lame", str(out_path)],
+            duration=10.0,
+            progress=exploding_progress,
+        )
+
+    # Output file must not be locked by a lingering ffmpeg process
+    if out_path.exists():
+        out_path.unlink()
+
+
+def test_run_ffmpeg_with_progress_throttles_rapid_updates() -> None:
+    """Finding 3: Rapid progress updates are throttled to prevent flooding Job._events / SSE waiters."""
+    # 50 lines with 0.02 (2%) steps within a fraction of a millisecond
+    lines = [f"out_time={s:.2f}\n" for s in [i * 0.2 for i in range(1, 51)]]  # 0.2s to 10.0s (duration=10.0)
+    mock_proc = mock.MagicMock()
+    mock_proc.stdout = iter(lines)
+    mock_proc.stderr = iter([])
+    mock_proc.returncode = 0
+
+    emitted: list[float] = []
+
+    with mock.patch("podcast_autopilot.ffmpeg.resolve_ffmpeg_binaries", return_value=(Path("ffmpeg"), Path("ffprobe"))), \
+         mock.patch("podcast_autopilot.ffmpeg.subprocess.Popen", return_value=mock_proc):
+        run_ffmpeg_with_progress(
+            ["-i", "dummy.wav"],
+            duration=10.0,
+            progress=emitted.append,
+            min_interval=1.0,
+            min_delta=0.05,
+        )
+
+    # Without throttling, all 50 would emit. With min_delta=0.05, only ~20 delta steps emit.
+    assert len(emitted) <= 22, f"Expected throttled count <= 22, got {len(emitted)}: {emitted}"
+    assert emitted[-1] == 1.0
+    for a, b in zip(emitted[:-1], emitted[1:-1]):
+        assert b - a >= 0.049, f"Delta {b - a} smaller than min_delta between {a} and {b}"
+

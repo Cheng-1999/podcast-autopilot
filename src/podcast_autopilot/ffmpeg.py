@@ -5,6 +5,7 @@ import math
 import re
 import subprocess
 import threading
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Callable
@@ -137,10 +138,15 @@ def run_ffmpeg_with_progress(
     progress: Callable[[float], None] | None = None,
     config: AppConfig | None = None,
     stats_period: float | None = 0.01,
+    min_interval: float = 0.5,
+    min_delta: float = 0.05,
 ) -> subprocess.CompletedProcess:
     """Run ffmpeg via Popen with -progress pipe:1 -nostats, streaming fraction-complete (0..1).
 
     Parses out_time_ms / out_time lines against duration and invokes progress(fraction).
+    Emissions are throttled to at most once every min_interval seconds (default 0.5s)
+    or when progress advances by min_delta (default 0.05 / 5%), with guaranteed final
+    emission at 1.0. Process lifecycle is strictly guarded with cleanup on any exception.
     """
     if progress is None or duration is None or duration <= 0:
         return run_ffmpeg(args, config)
@@ -172,17 +178,47 @@ def run_ffmpeg_with_progress(
 
     stdout_lines: list[str] = []
     last_emitted_fraction: float | None = None
+    last_emitted_time: float = 0.0
 
-    if proc.stdout:
-        for line in proc.stdout:
-            stdout_lines.append(line)
-            frac = parse_ffmpeg_progress_line(line, duration)
-            if frac is not None and frac != last_emitted_fraction:
-                progress(frac)
-                last_emitted_fraction = frac
+    try:
+        if proc.stdout:
+            for line in proc.stdout:
+                stdout_lines.append(line)
+                frac = parse_ffmpeg_progress_line(line, duration)
+                if frac is not None and frac != last_emitted_fraction:
+                    now = time.monotonic()
+                    should_emit = (
+                        last_emitted_fraction is None
+                        or (now - last_emitted_time >= min_interval)
+                        or (frac - last_emitted_fraction >= min_delta)
+                        or frac >= 1.0
+                    )
+                    if should_emit:
+                        progress(frac)
+                        last_emitted_fraction = frac
+                        last_emitted_time = now
+    except BaseException:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            if proc.stdout:
+                proc.stdout.read()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        err_thread.join(timeout=5.0)
 
-    proc.wait()
-    err_thread.join()
     stderr_text = "".join(stderr_lines)
     stdout_text = "".join(stdout_lines)
 
