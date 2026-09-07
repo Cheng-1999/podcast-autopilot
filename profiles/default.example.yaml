@@ -94,5 +94,16 @@ clips:
 # suggestion is still validated and requires a one-click human accept in the
 # Review page before it touches plan.json.
 # ai_suggest:
-#   command: ["claude", "-p"]      # or ["codex", "exec"], etc.
+#   command: ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]
 #   timeout_s: 120
+# Verified with Claude Code 2.1.263. Keep the empty argument after --tools:
+# it disables built-in tools. stdout must be the answer text, not the CLI's
+# --output-format json envelope. Authenticate as the dashboard's OS user with
+# `claude auth login`, then verify inference (docs/DASHBOARD.md section 4.2).
+# If claude is not on the server's PATH, use its absolute executable path ONLY
+# in your ignored local profile; never put credentials in YAML.
+# Profile lookup: profiles/<name>.yaml > profiles/<name>.example.yaml > built-in
+# defaults, relative to the server working directory. Files are not merged;
+# copy the example only when creating a missing local profile, and preserve
+# existing audio settings when adding this block. The API request's profile
+# selects <name> (omitted profile means default); other profiles stay disabled.

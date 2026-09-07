@@ -160,6 +160,105 @@ The dashboard separates destructive cut actions into conservative automatic dete
 
 ---
 
+### 4.2 Configure AI Cut Suggestions (Local CLI)
+
+AI suggestions are opt-in. The server sends the part's transcript to the configured
+CLI; with Claude, inference uses your configured Claude provider/account. A successful
+request returns suggestions for review, including an empty array when nothing needs
+cutting. Requesting suggestions does not write `plan.json`; accepting a suggestion
+uses the separate `plan/cuts` endpoint.
+
+#### Setup (PowerShell, from the repository root)
+
+1. Verify the installed executable with `Get-Command claude` and `claude --help`.
+   The invocation below was verified with Claude Code **2.1.263**.
+2. Run `claude auth status --text` as the same Windows user that runs the dashboard.
+   If login is missing or expired, run `claude auth login`, complete browser sign-in,
+   then repeat the inference check below. For Anthropic Console billing, use
+   `claude auth login --console`. Keep credentials in the CLI's authentication
+   store or its supported environment configuration, never in a profile or Git.
+3. Create the local profile only if it is absent:
+
+   ```powershell
+   if (!(Test-Path profiles/default.yaml)) {
+       Copy-Item profiles/default.example.yaml profiles/default.yaml
+   }
+   ```
+
+   Add the following block to `profiles/default.yaml`, or edit its existing
+   `ai_suggest` block. Preserve all other audio settings; do not create duplicate keys.
+
+   ```yaml
+   ai_suggest:
+     command: ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]
+     timeout_s: 120
+   ```
+
+   `command` is an argument array executed directly, without a shell. Keep the empty
+   string after `--tools`: it disables built-in tools. The other flags disable
+   configured MCP servers, skills, and saved sessions. `--output-format text` exposes
+   the model's JSON answer rather than a CLI metadata envelope. Do not use `--bare`
+   for subscription login: this installed version skips OAuth credentials in bare mode.
+   If the dashboard cannot resolve `claude`, replace only the first array element
+   with the absolute path from `Get-Command claude` in your ignored local profile
+   (use forward slashes in YAML double-quoted paths). Restart the dashboard after
+   changing its PATH or authentication environment; profile files are read per request.
+4. Verify actual inference, since executable discovery and authentication status
+   alone do not prove the account can make a model request:
+
+   ```powershell
+   @'
+   Review this synthetic 20-second podcast transcript for redundant retakes or corrections.
+   Reply ONLY with a JSON array of {"start": seconds, "end": seconds, "reason": "short reason"}.
+   Reply [] if no cuts are needed.
+   [0.00-5.00] Welcome to this episode about growing basil.
+   [5.00-12.00] Give the plant sunlight and water when the soil feels dry.
+   [12.00-20.00] Harvest a few leaves at a time so the plant keeps growing.
+   '@ | & claude -p --output-format text --tools '' --strict-mcp-config --disable-slash-commands --no-session-persistence
+   ```
+
+   Use PowerShell 7.3+ so the native command receives the empty argument correctly;
+   the server's Python argument array preserves it independently of PowerShell.
+   Expected output is a JSON array (`[]` is valid), with exit code 0. If inference
+   reports authentication failure, repeat step 2 under the dashboard user. If it
+   reports quota, billing, or provider errors, resolve that reported account issue
+   and rerun this check before treating setup as complete.
+
+#### Profile precedence and endpoint verification
+
+`POST /api/episodes/{episode_id}/parts/{part_id}/plan/ai-suggest` selects the profile
+from its JSON body, e.g. `{"profile":"default"}`; `{}` selects `default`. It does not
+infer the profile from the saved plan or the episode's previous pipeline run.
+Resolution, relative to the server's working directory, is:
+
+1. `profiles/<name>.yaml`
+2. `profiles/<name>.example.yaml` if the local file is absent
+3. Built-in defaults if neither file exists (AI disabled)
+
+These are alternatives, not merged layers. Missing keys in the selected file use
+built-in defaults. Configuring `default.yaml` does not enable another named profile.
+The tracked example keeps the command commented out, so fresh installations remain
+disabled. Local `profiles/*.yaml` files are Git-ignored except `*.example.yaml`.
+
+The part must already have `plan.json`, `transcript.json`, and `<part_id>.clean.wav`.
+For a prepared part, the endpoint check is:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://localhost:8765/api/episodes/<episode_id>/parts/<part_id>/plan/ai-suggest" -ContentType 'application/json' -Body '{"profile":"default"}'
+```
+
+Expect HTTP 200 with `{"ok":true,"suggestions":[...]}`. Record a hash of that part's
+`plan.json` before and after the request (`Get-FileHash`); it must stay unchanged.
+An unconfigured profile currently returns 400 before invoking any CLI; CLI execution
+or output parsing failures return 502. An empty suggestions list is a successful
+response, not a configuration failure.
+
+Local acceptance verification on 2026-09-08 used isolated synthetic audio, transcript,
+and plan fixtures with the real configured CLI through FastAPI TestClient: the clean
+transcript returned HTTP 200 with `[]`; an immediate correction returned HTTP 200
+with a valid cut at 0–2 seconds. Both requests preserved `plan.json` byte for byte.
+No real episode audio or plans were changed by that check.
+
 ## 5. Translation Contribution Rules
 
 When contributing new user-facing features or modifying copy, follow these strict contribution standards:
