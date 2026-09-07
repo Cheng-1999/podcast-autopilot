@@ -77,22 +77,14 @@ def parse_progress_time(line: str, duration: float | None = None) -> float | Non
         if val == "N/A":
             return None
         try:
-            num = float(val)
+            return float(val) / 1_000_000.0
         except ValueError:
             return None
-        if duration is not None and duration > 0:
-            if abs(num) > 1_000_000 or (abs(num) / 1_000.0 > duration * 1.5):
-                return num / 1_000_000.0
-            return num / 1_000.0
-        else:
-            if abs(num) > 1_000_000:
-                return num / 1_000_000.0
-            return num / 1_000.0
 
     return None
 
 
-def parse_ffmpeg_progress_line(line: str, duration: float) -> float | None:
+def parse_ffmpeg_progress_line(line: str, duration: float, expected_bytes: float | None = None) -> float | None:
     """Extract fraction complete (0.0 to 1.0) from an ffmpeg -progress line against duration."""
     text = line.strip()
     if text == "progress=end":
@@ -102,6 +94,12 @@ def parse_ffmpeg_progress_line(line: str, duration: float) -> float | None:
     elapsed = parse_progress_time(text, duration=duration)
     if elapsed is not None:
         return round(min(1.0, max(0.0, elapsed / duration)), 4)
+    if expected_bytes is not None and expected_bytes > 0 and text.startswith("total_size="):
+        val = text.split("=", 1)[1].strip()
+        if val.isdigit():
+            bytes_done = float(val)
+            if bytes_done > 0:
+                return round(min(0.99, max(0.0, bytes_done / expected_bytes)), 4)
     return None
 
 
@@ -137,19 +135,34 @@ def run_ffmpeg_with_progress(
     duration: float,
     progress: Callable[[float], None] | None = None,
     config: AppConfig | None = None,
-    stats_period: float | None = 0.01,
-    min_interval: float = 0.5,
-    min_delta: float = 0.05,
+    stats_period: float | None = 0.001,
+    min_interval: float = 0.1,
+    min_delta: float = 0.02,
 ) -> subprocess.CompletedProcess:
     """Run ffmpeg via Popen with -progress pipe:1 -nostats, streaming fraction-complete (0..1).
 
     Parses out_time_ms / out_time lines against duration and invokes progress(fraction).
-    Emissions are throttled to at most once every min_interval seconds (default 0.5s)
-    or when progress advances by min_delta (default 0.05 / 5%), with guaranteed final
+    Emissions are throttled to at most once every min_interval seconds (default 0.1s)
+    or when progress advances by min_delta (default 0.02 / 2%), with guaranteed final
     emission at 1.0. Process lifecycle is strictly guarded with cleanup on any exception.
     """
     if progress is None or duration is None or duration <= 0:
         return run_ffmpeg(args, config)
+
+    # Estimate expected output bytes from audio bitrate to support fallback progress
+    # reporting when ffmpeg intermittently reports out_time=N/A before trailer write.
+    bitrate = 128_000.0
+    for i, a in enumerate(args):
+        if a in ("-b:a", "-b", "-ab") and i + 1 < len(args):
+            v = args[i + 1].lower()
+            if v.endswith("k"):
+                try:
+                    bitrate = float(v[:-1]) * 1000.0
+                except ValueError:
+                    pass
+            elif v.isdigit():
+                bitrate = float(v)
+    expected_bytes = (bitrate / 8.0) * duration if duration and duration > 0 else None
 
     ffmpeg, _ = resolve_ffmpeg_binaries(config)
     cmd = [str(ffmpeg), "-hide_banner", "-nostats", "-progress", "pipe:1"]
@@ -184,7 +197,7 @@ def run_ffmpeg_with_progress(
         if proc.stdout:
             for line in proc.stdout:
                 stdout_lines.append(line)
-                frac = parse_ffmpeg_progress_line(line, duration)
+                frac = parse_ffmpeg_progress_line(line, duration, expected_bytes=expected_bytes)
                 if frac is not None and frac != last_emitted_fraction:
                     now = time.monotonic()
                     should_emit = (

@@ -70,7 +70,8 @@ def test_parse_ffmpeg_progress_synthetic() -> None:
     # Line-by-line checks
     assert parse_ffmpeg_progress_line("out_time=00:00:02.500000", duration) == 0.25
     assert parse_ffmpeg_progress_line("out_time_ms=5000000", duration) == 0.50
-    assert parse_ffmpeg_progress_line("out_time_ms=5000", duration) == 0.50  # milliseconds format
+    assert parse_ffmpeg_progress_line("out_time_us=5000000", duration) == 0.50
+    assert parse_ffmpeg_progress_line("total_size=60000", duration, expected_bytes=120000) == 0.50
     assert parse_ffmpeg_progress_line("progress=end", duration) == 1.0
     assert parse_ffmpeg_progress_line("progress=continue", duration) is None
     assert parse_ffmpeg_progress_line("frame=100", duration) is None
@@ -88,8 +89,7 @@ def test_parse_progress_time_various_formats() -> None:
     assert parse_progress_time("out_time=42.5") == pytest.approx(42.5)
     # out_time_ms microseconds
     assert parse_progress_time("out_time_ms=2000000", duration=2.0) == pytest.approx(2.0)
-    # out_time_ms milliseconds
-    assert parse_progress_time("out_time_ms=2000", duration=2.0) == pytest.approx(2.0)
+    assert parse_progress_time("out_time_ms=500000", duration=2.0) == pytest.approx(0.5)
     # out_time_us
     assert parse_progress_time("out_time_us=3000000") == pytest.approx(3.0)
     # Invalid / empty
