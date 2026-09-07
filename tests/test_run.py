@@ -344,6 +344,103 @@ def test_run_episode_produces_disabled_repeat_proposal_for_duplicated_sentence(t
     assert repeat_items[0]["end"] == pytest.approx(1.5)
 
 
+def test_repeat_proposal_toggle_then_apply_end_to_end(tmp_path: Path, monkeypatch):
+    """Full-stack end-to-end integration test for repeat/redundancy proposals:
+    1. Pipeline run on a zh-TW fixture episode produces a disabled 'repeat' item.
+    2. GET the plan via the dashboard API confirms the repeat item has enabled=False.
+    3. PUT the plan via the API toggles the repeat item to enabled=True (validated via audit_plan).
+    4. GET the plan again confirms enabled=True.
+    5. A subsequent apply run actually carves out and removes that span from the rendered audio."""
+    from fastapi.testclient import TestClient
+    from podcast_autopilot.probe import probe_audio
+    from podcast_autopilot.server import create_app
+    from podcast_autopilot.transcribe import Segment
+
+    monkeypatch.chdir(tmp_path)
+
+    episodes_dir = tmp_path / "episodes"
+    episodes_dir.mkdir(parents=True, exist_ok=True)
+    part_wav = episodes_dir / "part1.wav"
+    generate_synthetic_audio(part_wav, duration=10.0)
+
+    manifest = {"title": "Repeat Integration Episode", "episode": 1, "parts": ["part1.wav"]}
+    manifest_path = episodes_dir / "repeat-e2e.yaml"
+    manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    # Known duplicated zh-TW sentence across two segments
+    duplicated_text = "這是一段完全重複需要被剪除的語句內容"
+
+    def fake_transcribe_audio(audio_path, model_size="small", config=None, **kwargs):
+        return {
+            "schema": "podcast-autopilot.transcript/v1",
+            "created": "2026-09-07T00:00:00+00:00",
+            "source": {"path": str(audio_path)},
+            "model": {"size": model_size, "compute_type": "int8", "device": "cpu"},
+            "language": "zh",
+            "language_probability": 1.0,
+            "opencc_chars_changed": 0,
+            "segments": [
+                Segment(id=0, start=1.0, end=2.5, text=duplicated_text),
+                Segment(id=1, start=3.5, end=5.0, text=duplicated_text),
+            ],
+        }
+
+    monkeypatch.setattr(run_mod.transcribe_mod, "transcribe_audio", fake_transcribe_audio)
+
+    config = AppConfig()
+    out_dir = tmp_path / "out"
+
+    # Step 1: Initial pipeline run produces the repeat item (disabled by default)
+    first_report = run_mod.run_episode(
+        manifest_path, config, profile_name="default", profile_config_path=None,
+        model_size="small", out_dir=out_dir,
+    )
+    part0 = first_report.parts[0]
+    initial_probe = probe_audio(part0.edited_wav, config)
+    assert initial_probe["duration"] >= 9.5
+
+    # Step 2: GET plan via dashboard API and confirm presence with enabled=false
+    app = create_app(project_root=tmp_path)
+    with TestClient(app) as client:
+        get_resp = client.get("/api/episodes/repeat-e2e/parts/part1/plan")
+        assert get_resp.status_code == 200, get_resp.text
+        plan_data = get_resp.json()
+
+        repeat_items = [it for it in plan_data["items"] if it["kind"] == "repeat"]
+        assert len(repeat_items) == 1
+        repeat_item = repeat_items[0]
+        assert repeat_item["enabled"] is False
+        assert repeat_item["start"] == pytest.approx(1.0)
+        assert repeat_item["end"] == pytest.approx(2.5)
+
+        # Step 3: Toggle via existing PUT plan endpoint
+        put_resp = client.put(
+            "/api/episodes/repeat-e2e/parts/part1/plan",
+            json=[{"id": repeat_item["id"], "enabled": True}],
+        )
+        assert put_resp.status_code == 200, put_resp.text
+        assert put_resp.json()["ok"] is True
+
+        # Step 4: Confirm GET plan now shows enabled=true
+        verify_resp = client.get("/api/episodes/repeat-e2e/parts/part1/plan")
+        assert verify_resp.status_code == 200
+        verify_repeat = next(it for it in verify_resp.json()["items"] if it["id"] == repeat_item["id"])
+        assert verify_repeat["enabled"] is True
+
+    # Step 5: Subsequent apply run actually removes the repeat span
+    second_report = run_mod.run_episode(
+        manifest_path, config, profile_name="default", profile_config_path=None,
+        model_size="small", out_dir=out_dir,
+    )
+    second_part = second_report.parts[0]
+    second_probe = probe_audio(second_part.edited_wav, config)
+
+    # 1.5s repeat span [1.0, 2.5] was carved out (minus 15ms crossfade overlap)
+    duration_difference = initial_probe["duration"] - second_probe["duration"]
+    assert duration_difference >= 1.4, f"Expected ~1.5s removed, got {duration_difference:.3f}s"
+    assert second_probe["duration"] < 8.6
+
+
 def test_plan_fillers_stage_version_v2_invalidates_v1_cache(tmp_path: Path):
     from podcast_autopilot.run import STAGE_VERSIONS, _cache_hit
 

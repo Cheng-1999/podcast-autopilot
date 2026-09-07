@@ -61,6 +61,18 @@ python -m venv .venv
   人工決定則保留，新候選補在最後一個編號之後，不會累積出重疊的重複提案。多字語助詞
   （如「那個」「然後」）能否被抓到，取決於 faster-whisper 對中文字詞邊界
   的切法，不保證每次都切成一個 word。
+- `python -m podcast_autopilot plan-repeats <audio> [--model small|medium|large-v3]`：
+  在 `out/<檔名>/transcript.json` 已存在時直接重用（否則先轉錄一次），
+  偵測鄰近時間內重複重錄的冗餘語句（retakes）。採用字元 4-gram（character 4-gram）Jaccard 相似度演算法，
+  而非語意向量（embeddings）或逐字匹配，並將匹配項傳遞群組化（transitive clustering），
+  在每個群組中保留最後一個時間戳記的段落（視為最終定案），將前面較早的重複段落標記為候選剪除提案。
+  候選項目以 `kind: "repeat"`、`enabled: false` 寫入 `out/<檔名>/plan.json`（純提案，預設不影響音訊，需經人工複核啟用）。
+  包含 3 項設定參數（可在設定檔 `repeats:` 區塊自訂）：
+  - `repeat_min_similarity`（預設 `0.6`）：判定為重錄的 Jaccard 相似度門檻；調低可抓到更多重錄，但可能誤判僅句型相似但意圖不同的語句；調高則僅匹配極度接近的重複句子。
+  - `repeat_window_s`（預設 `120.0` 秒）：僅比對起始時間差距在此秒數內的段落；調大可在更長停頓或段落間捕捉重錄，但增加比對耗時並增加跨話題誤判風險；調小可避免跨段落誤抓。
+  - `repeat_min_chars`（預設 `6` 字）：短於此字數的 segment 一律不予提案；避免短語強調（如「對對對」「好、好」）被誤標為剪除提案。
+  **誤判風險（False-Positive Risk）**：Podcaster 若為了語氣加重而刻意重複一句話，只要長度很短（`repeat_min_chars`）或相隔較遠（`repeat_window_s`）就不會被標記；但若是長句刻意連續重複強調，演算法仍**必定會**將其標為 repeat 提案。因此必須與語助詞提案一樣，由人工在 Review 畫面核對確認後再決定是否勾選啟用。
+  重複執行同樣具備冪等性（`merge_repeat_items`）：保留使用者已勾選的啟用決定，更新時間軸與關聯度，移除已不再偵測到的停用提案。
 - `python -m podcast_autopilot clean <audio> [--profile default|spotify]`：依序執行
   denoise、highpass、de-ess、compression，再做響度正規化（先量測輸入、
   以線性增益推到目標 LUFS，最後用 4 倍超取樣的 look-ahead limiter 壓
@@ -83,7 +95,7 @@ python -m venv .venv
 ## 一鍵執行（`run`）
 
 `run` 對 manifest 裡的每個 part 依序執行
-`probe -> clean -> plan-pauses -> transcribe -> plan-fillers -> audit -> apply`，
+`probe -> clean -> plan-pauses -> transcribe -> plan-fillers -> plan-repeats -> audit -> apply`，
 全部 part 都跑完後再 `assemble` 成一集。
 
 ```powershell
@@ -109,13 +121,13 @@ YAML、把 `parts` 指到你自己的檔案即可。
 記錄每個 stage 的來源 sha256、profile sha256 與 stage 版本號（`probe`
 也快取，`transcribe` 的 key 額外含 whisper 模型大小，所以 `--model small`
 之後改跑 `--model medium` 一定會重新轉錄）；重跑時只要這三者都沒變、且
-stage 的輸出檔還在，就直接跳過（狀態顯示為 `cached`）。手動改過 `out/<episode>/parts/<part>/plan.json`（或用下面的
-Streamlit 介面勾選/取消 filler 提案）之後重新執行同一個指令，只有
+stage 的輸出檔還在，就直接跳過（狀態顯示為 `cached`）。手動改過 `out/<episode>/parts/<part>/plan.json`（或在
+Dashboard Review 介面勾選/取消 filler 或 repeat 提案）之後重新執行同一個指令，只有
 `audit`／`apply` 那個 part 會重跑，`assemble` 則視渲染出來的音檔內容是否
 真的變了才決定要不要重跑（見 `RUN_REPORT.md` 底部的重跑指令）；`clean`／
-`plan-pauses`／`transcribe`／`plan-fillers` 這些較貴的 stage 完全不受影響
-（唯一例外：`plan-pauses` 因版本號或來源改變而重跑時，`plan-fillers` 一定
-跟著重跑，因為新的停頓計畫裡沒有先前合併進去的語助詞提案）。
+`plan-pauses`／`transcribe`／`plan-fillers`／`plan-repeats` 這些較貴的 stage 完全不受影響
+（唯一例外：`plan-pauses` 因版本號或來源改變而重跑時，`plan-fillers` 與 `plan-repeats` 一定
+跟著重跑，因為新的停頓計畫裡沒有先前合併進去的提案）。
 `--force` 會忽略所有快取、全部重跑。`--dry-run` 只印出每個 stage 會是
 `ran`／`cached`，不會真的執行任何東西（預覽寫到 `RUN_REPORT.dry-run.md`，
 不會蓋掉上一次真正執行的 `RUN_REPORT.md`）。`--skip STAGE` 讓某個 stage 直接
@@ -172,7 +184,7 @@ Vite 6 + React 19 + TypeScript）。
 
 - 網頁流程：episodes 列表 → 新增 episode 精靈（用路徑註冊音檔或上傳，路徑註冊
   不會複製檔案）→ 啟動 run、透過 SSE 即時看每個 stage 的進度 → review 畫面看
-  波形、逐項勾選 pause/filler 提案、單獨試聽片段、存檔（存檔前會重新
+  波形、逐項勾選 pause/filler/repeat 提案、單獨試聽片段、存檔（存檔前會重新
   `audit`，沒過會顯示在該項目下方）→ Reapply（沿用 stage cache，只有真的被
   改動的 part 會重新 `audit`／`apply`，再重新 `assemble`）→ Deliverables 頁面
   播放最終 mp3、瀏覽並下載 clips。
@@ -213,8 +225,9 @@ Vite 6 + React 19 + TypeScript）。
 | `loudness_target_i` / `loudness_target_tp` | 整體響度（LUFS）/ 真峰值（dBTP）目標 |
 | `denoise.engine` | `auto`\|`noisereduce`\|`afftdn`\|`off` |
 | `voice_chain.*` | highpass、de-esser、compressor 各項參數 |
-| `whisper_model_size` | `small`\|`medium`\|`large-v3`（`transcribe`／`plan-fillers`／`run` 的預設模型） |
+| `whisper_model_size` | `small`\|`medium`\|`large-v3`（`transcribe`／`plan-fillers`／`plan-repeats`／`run` 的預設模型） |
 | `filler_words` / `filler_pause_threshold_s` / `filler_min_probability` | 語助詞偵測門檻，見上面 `plan-fillers` 說明 |
+| `repeats.min_similarity` / `repeats.window_s` / `repeats.min_chars` | 重複語句／重錄偵測門檻（預設 `0.6` / `120.0s` / `6字`），見上面 `plan-repeats` 說明 |
 | `pauses.*` | 停頓收緊的閾值（`noise`、`min_duration`、`max_keep`、`target`、`guard`、`min_segment`、`head`、`tail`、`max_removed_fraction`）。`noise` 預設 `"0LU"`＝相對於該檔整合響度（-16 LUFS 的 clean 檔即 -16dB、-35 LUFS 的原始檔即 -35dB）；寫 `"-35dB"` 則是絕對 dBFS 門檻。`run` 是在 clean 過的 -16 LUFS 音檔上找停頓，固定 -35dB 在那上面找不到任何超過 `max_keep` 的停頓，所以改成相對值 |
 
 ## Edit-plan 合約
@@ -227,27 +240,24 @@ Schema id：`podcast-autopilot.edit-plan/v1`。結構：
  render: {crossfade_ms, sample_rate, loudness_target_i, loudness_target_tp}}
 ```
 
-目前支援的 `kind`：`keep` | `cut` | `fade` | `filler`（之後的任務會加入
-denoise / chapter / clip，不需要改這個 schema，因為 `kind` 只是字串，
-真正把關「哪些 kind 合法」的是 `audit.py`）。`keep`/`cut`/`fade` 這三種是
-「切分」型：彼此不能重疊、必須按 start 排序。`filler` 不一樣，它是巢狀在
-某個 `keep` 項目裡的提案標記（見上面 `plan-fillers`），本來就該與該
-`keep` 重疊，`audit.py` 對它的規則是另外一套：`filler` 之間不能互相重疊、
-且每個 `filler` 的範圍必須完全落在某個 `keep` 項目內；若計畫只有 `cut`
+目前支援的 `kind`：`keep` | `cut` | `fade` | `filler` | `repeat` | `clip`。
+`keep`/`cut`/`fade` 這三種是「切分」型：彼此不能重疊、必須按 start 排序。`filler` 與 `repeat` 不一樣，它們是巢狀在
+某個 `keep` 項目裡的提案標記（見上面 `plan-fillers` 與 `plan-repeats`），本來就該與該
+`keep` 重疊，`audit.py` 對它們的規則是：同 kind 項目之間不能互相重疊、
+且每個 `filler`/`repeat` 的範圍必須完全落在某個 `keep` 項目內；若計畫只有 `cut`
 （`plan-pauses` 的輸出），則以 `cut` 的補集當作 keep 範圍（與 `apply.py`
 的渲染方式一致，且不論 `cut` 是否啟用都算，避免切換 `enabled` 讓提案失效）。
 
 `audit.py` 的 fail-closed 規則：來源檔案 sha256 必須與計畫記錄的一致、
 `keep`/`cut`/`fade` 彼此不重疊、都在 `[0, duration]` 範圍內、未知的 kind
-一律拒絕、`filler` 需完全落在某個 `keep` 內且彼此不重疊。任何一項失敗，
+一律拒絕、`filler` 與 `repeat` 需完全落在某個 `keep` 內且同 kind 彼此不重疊。任何一項失敗，
 整份計畫視為不可用（不會回傳部分結果）。
 
-`apply.py` 只渲染 `enabled=true` 的 `keep` 項目；如果某個 `filler` 項目被
+`apply.py` 只渲染 `enabled=true` 的 `keep` 項目；如果某個 `filler` 或 `repeat` 項目被
 人工改成 `enabled: true`，渲染時會把它從所在的 `keep` 範圍裡挖掉，挖出的
-兩段用 15ms 的短 crossfade 接起來（跟一般 keep-keep 之間用
-`render.crossfade_ms` 的 crossfade 不是同一個設定）。`enabled=false`（預設）
-的 filler 提案完全不影響輸出。因為啟用的 filler 實際上就是一個 cut，
-`audit.py` 計算 `max_removed_fraction` 與 `total_cut_duration` 時會把它和
+兩段用 15ms 的短 crossfade 接起來（repeat 項目直接以精確逐字稿邊界挖除，不套用 filler 的前後 padding）。`enabled=false`（預設）
+的 filler/repeat 提案完全不影響輸出。因為啟用的 filler 與 repeat 實際上就是一個 cut，
+`audit.py` 計算 `max_removed_fraction` 與 `total_cut_duration` 時會把它們和
 `cut` 項目一起算進去（`total_keep_duration` 相對扣除），不會出現「通過
 audit 卻切掉超過上限」的情況。
 
@@ -277,7 +287,7 @@ segment 中有 15 個（1.6%，集中在音檔開頭 10 秒內與一段 25–57
 邏輯錯誤；其餘 907 個 segment 文字通順、時間軸正確。
 
 完整 `run`（兩集 part、`probe -> clean -> plan-pauses -> transcribe ->
-plan-fillers -> audit -> apply -> assemble`）的實測時間見
+plan-fillers -> plan-repeats -> audit -> apply -> assemble`）的實測時間見
 `docs/RUNS.md`。
 
 ## 已知限制
@@ -288,10 +298,13 @@ plan-fillers -> audit -> apply -> assemble`）的實測時間見
   ffmpeg 單趟濾鏡，遠比轉錄快。沒有 GPU 加速路徑。
 - **Whisper 幻覺**：如上，`small` 模型在真實錄音上偶爾會在低信心片段
   重複字元或吐出雜訊字元，需要人工看過 `transcript.md`／`.srt`。
-- **語助詞與停頓提案都需要人工複核**：`plan-pauses` 的停頓收緊與
-  `plan-fillers` 的語助詞提案都只是「提案」（後者預設
+- **語助詞、重複語句與停頓提案都需要人工複核**：`plan-pauses` 的停頓收緊、
+  `plan-fillers` 的語助詞提案以及 `plan-repeats` 的重錄提案都只是「提案」（後兩者預設
   `enabled: false`），`run` 之後務必看過 `RUN_REPORT.md` 裡列出的
-  停用提案清單，或在 Streamlit 介面裡逐一勾選，不要盲目全部啟用。
+  停用提案清單，或在 Dashboard Review 畫面裡逐一勾選，不要盲目全部啟用。
+- **重複語句刻意強調誤判風險**：Podcaster 若為了語氣加重而故意重複同一句話，若該句字數大於
+  `repeat_min_chars` 且時間距離在 `repeat_window_s` 之內，演算法仍會將前句標記為重錄提案；
+  這屬於字元 n-gram 相似度演算法的預期特性而非 bug，務必由人工在審查時複核確認。
 - **多字語助詞抓取不保證**：「那個」「然後」這類多字語助詞能否被抓成
   一個 word，取決於 faster-whisper 的中文分詞，不是每次都切在同一個
   邊界上。

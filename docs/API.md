@@ -161,8 +161,8 @@ Lists all manifests discovered under `episodes/*.yaml` (real user episodes) and 
 #### Status Values
 - `never-run`: No outputs exist yet for this episode manifest.
 - `running`: A background job is currently queued or executing for this episode.
-- `needs-review`: Pipeline finished with disabled filler proposals requiring human review.
-- `done`: Pipeline completed without unreviewed filler items.
+- `needs-review`: Pipeline finished with disabled filler or repeat proposals requiring human review.
+- `done`: Pipeline completed without unreviewed filler or repeat items.
 - `failed`: Pipeline run failed or was interrupted.
 - `invalid`: Manifest YAML could not be loaded or parsed.
 
@@ -271,6 +271,7 @@ Returns full episode detail, including per-part stage tables parsed from `RUN_RE
         { "name": "plan-pauses", "status": "ran", "elapsed": 0.12 },
         { "name": "transcribe", "status": "ran", "elapsed": 1.85 },
         { "name": "plan-fillers", "status": "ran", "elapsed": 0.18 },
+        { "name": "plan-repeats", "status": "ran", "elapsed": 0.05 },
         { "name": "audit", "status": "ran", "elapsed": 0.04 },
         { "name": "apply", "status": "ran", "elapsed": 0.35 }
       ],
@@ -357,7 +358,7 @@ Enqueues a background pipeline execution job for episode `{id}`. Jobs are strict
 - `profile` *(string, optional, default: "default")*: Profile name matching `profiles/<profile>.yaml` or built-in defaults.
 - `model` *(string, optional)*: Whisper model size (`"small"`, `"medium"`, or `"large-v3"`). If omitted, uses profile default.
 - `force` *(boolean, optional, default: false)*: Force re-execution of cached stages.
-- `skip` *(array of strings, optional)*: List of stages to skip (`"probe"`, `"clean"`, `"plan-pauses"`, `"transcribe"`, `"plan-fillers"`, `"audit"`, `"apply"`, `"assemble"`).
+- `skip` *(array of strings, optional)*: List of stages to skip (`"probe"`, `"clean"`, `"plan-pauses"`, `"transcribe"`, `"plan-fillers"`, `"plan-repeats"`, `"audit"`, `"apply"`, `"assemble"`).
 
 #### Response (200 OK)
 
@@ -576,15 +577,33 @@ Returns the `plan.json` for a given part under `out/{id}/parts/{part}/plan.json`
     },
     {
       "id": "filler-2",
-      "kind": "cut",
+      "kind": "filler",
       "start": 12.3,
       "end": 12.8,
       "reason": "filler:那個",
+      "enabled": false
+    },
+    {
+      "id": "repeat-0001",
+      "kind": "repeat",
+      "start": 18.2,
+      "end": 21.0,
+      "reason": "repeat:0.85",
       "enabled": false
     }
   ]
 }
 ```
+
+#### `PlanItem` Schema & Supported `kind` Values
+
+Each entry in `items` represents an edit directive or proposal:
+- `keep`: Audio span retained in final render. Part of the base partition.
+- `cut`: Cut span excluded from render (e.g. `reason: "pause"` from pause detector, or `reason: "manual"` from manual cut endpoint).
+- `fade`: Crossfade boundary span.
+- `filler`: Automatic hesitation sound proposal (`enabled: false` by default). Nested inside a containing `keep` span.
+- `repeat`: Automatic retake / duplicated speech proposal (`enabled: false` by default). Detected by character 4-gram Jaccard similarity across adjacent speech segments and nested inside a containing `keep` span. Appears directly in this same `GET /api/episodes/{id}/parts/{part}/plan` response alongside `filler` and `clip` items (not a new or separate endpoint).
+- `clip`: Candidate social media teaser window (`enabled: false` by default, informational, does not modify audio output).
 
 #### Error Responses
 - `404 Not Found`: Episode, part, or `plan.json` not found.
@@ -594,7 +613,7 @@ Returns the `plan.json` for a given part under `out/{id}/parts/{part}/plan.json`
 ### `PUT /api/episodes/{id}/parts/{part}/plan`
 
 Updates the `enabled` flags for items in `plan.json`. Validates the updated plan with `audit_mod.audit_plan` against `{part}.clean.wav`.
-The file is saved **only** if the audit passes. If the audit fails, the original `plan.json` is left unmodified and status code 422 is returned.
+The file is saved **only** if the audit passes. If the audit fails (e.g. enabling cuts would remove more than `max_removed_fraction` of audio or overlaps an invalid span), the original `plan.json` is left unmodified and status code 422 is returned.
 
 #### Request Body
 
@@ -602,6 +621,10 @@ The file is saved **only** if the audit passes. If the audit fails, the original
 [
   {
     "id": "filler-2",
+    "enabled": true
+  },
+  {
+    "id": "repeat-0001",
     "enabled": true
   }
 ]

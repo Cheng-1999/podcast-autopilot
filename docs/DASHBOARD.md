@@ -112,16 +112,51 @@ The guide covers the complete end-to-end podcast post-production workflow across
 | **4** | `wizard-steps` | `wizard-steps` | `/episodes/new` | **Wizard Stages**: 3-step structured creation workflow covering metadata, audio tracks, and background music / assets. |
 | **5** | `wizard-upload` | `wizard-upload` | `/episodes/new` | **Audio Sources Intake**: Register existing audio files on local disk (zero-copy) or upload recordings through the browser. |
 | **6** | `run-controls` | `run-controls` | `/episodes/:id` | **Pipeline Execution Controls**: Select profile, choose Whisper transcription model (`small`, `medium`, or `large-v3`), specify stages to skip, and trigger pipeline execution. |
-| **7** | `stage-grid` | `stage-grid` | `/episodes/:id` | **Live Stage Progress Grid**: Real-time SSE visualization of all processing stages (`probe`, `clean`, `plan-pauses`, `transcribe`, `plan-fillers`, `audit`, `apply`, `assemble`) across each part. |
+| **7** | `stage-grid` | `stage-grid` | `/episodes/:id` | **Live Stage Progress Grid**: Real-time SSE visualization of all processing stages (`probe`, `clean`, `plan-pauses`, `transcribe`, `plan-fillers`, `plan-repeats`, `audit`, `apply`, `assemble`) across each part. |
 | **8** | `log-panel` | `log-panel` | `/episodes/:id` | **Real-Time Log Tail**: Live console output streaming stdout/stderr from backend FFmpeg and Whisper subprocesses. |
-| **9** | `item-list` | `item-list` | `/episodes/:id/review` | **Edit Plan Items**: Table of pause tightening and filler word proposals with interactive toggle checkboxes, reason codes, and inline audit validation. |
-| **10** | `waveform` | `waveform` | `/episodes/:id/review` | **Interactive Waveform**: High-performance audio waveform display synchronized with plan items and audio playback preview. |
+| **9** | `item-list` | `item-list` | `/episodes/:id/review` | **Edit Plan Items**: Table of pause tightening, filler word, and repeat/redundancy proposals with interactive toggle checkboxes, reason codes, and inline audit validation. |
+| **10** | `waveform` | `waveform` | `/episodes/:id/review` | **Interactive Waveform**: High-performance audio waveform display synchronized with plan items (cuts, fillers, and repeat proposals) and audio playback preview. |
 | **11** | `review-reapply` | `review-reapply` | `/episodes/:id/review` | **Save & Reapply**: Saves modified edit plans and triggers an intelligent cached re-render where only modified segments are recomputed. |
 | **12** | `clips-generate` | `clips-generate` | `/episodes/:id/clips` | **Social Clips Generator**: Automatic candidate extraction from transcripts using sentence boundaries, pause detection, keyword scoring, and optional Claude ranking. |
 | **13** | `clips-play` | `clips-play` | `/episodes/:id/clips` | **Clip Preview Player**: In-browser audio player with synchronized sentence-level subtitle display. |
 | **14** | `clips-download` | `clips-download` | `/episodes/:id/clips` | **Clip Exports**: Download individual rendered social clip MP3s and time-aligned SRT subtitle files. |
 | **15** | `deliverables-download` | `deliverables-download` | `/episodes/:id/deliverables` | **Master Deliverables**: Play and download the final assembled episode MP3 with integrated loudness compliance (-16 LUFS / -1.5 dBTP) and chapter markers. |
 | **16** | `deliverables-report` | `deliverables-report` | `/episodes/:id/deliverables` | **Run Report & Audit**: Detailed execution report (`RUN_REPORT.md`) containing per-stage processing timings, seconds removed, and reproducible CLI commands. |
+
+### 4.1 Edit Proposals: Filler Words & Redundancy / Repeat Detection
+
+The dashboard separates destructive cut actions into conservative automatic detections and unapplied proposals:
+- **Filler Word Proposals (`plan-fillers`)**: Detects hesitation sounds (e.g. `嗯`, `呃`, `那個`, `就是說`, `然後`) bounded by silence pauses exceeding `filler_pause_threshold_s` and probability exceeding `filler_min_probability`.
+- **Redundancy / Repeat Proposals (`plan-repeats`)**: Detects retakes and duplicated spoken sentences close together in time.
+
+#### Redundancy Detection Signal & Mechanics
+- **Signal**: Character 4-gram (character n-gram) Jaccard similarity across transcript segments within a sliding time window. It does **not** rely on slow or opaque LLM embeddings, nor does it require word-for-word exact matches.
+- **Clustering**: Matching segment pairs are grouped transitively (if A matches B and B matches C, A, B, and C form a cluster). For each multi-segment cluster, the **last chronological segment** is retained as the keeper, and all prior duplicates are emitted as candidate repeat proposals.
+- **Fail-Closed Default**: All generated repeat items are created with `kind: "repeat"` and `enabled: false`. They do **not** affect rendered audio unless explicitly reviewed and enabled by the user.
+
+#### Configuration Keys & Tradeoffs (`repeats:` block in profile YAML)
+1. `repeat_min_similarity` (default: `0.6`):
+   - Jaccard similarity threshold for calling two segments a retake.
+   - *Tradeoff*: Lowering catches subtle variations in wording during a retake, but risks flagging distinct sentences that share similar framing phrasing; raising only catches near-verbatim duplicate sentences.
+2. `repeat_window_s` (default: `120.0`):
+   - Compares segments whose start times fall within this time window (in seconds).
+   - *Tradeoff*: Increasing catches retakes separated by long pauses or intervening comments, but increases comparison overhead and risks false positive matches across distinct topic sections; decreasing restricts detection to immediate retakes.
+3. `repeat_min_chars` (default: `6`):
+   - Minimum character length of a stripped segment to be evaluated.
+   - *Tradeoff*: Prevents intentional short emphasis repetitions (e.g. `對對對`, `是的是的`, `好、好`) from being flagged as cuts.
+
+#### False-Positive Risk & Human Review Obligation
+> [!IMPORTANT]
+> **Deliberate Emphasis vs. Retakes**:
+> A podcaster who deliberately repeats a short phrase for rhetorical emphasis will not be flagged if it is short (`repeat_min_chars`) or far apart in time (`repeat_window_s`). However, a **long, deliberate repeated phrase spoken close together in time WILL be flagged** by the character n-gram similarity detector.
+> 
+> Repeat proposals are purely advisory recommendations. Users **must review repeat proposals in the `/episodes/:id/review` page** before toggling them on, exactly like filler word proposals.
+
+#### Review Page UI Interaction
+- **Item List**: Repeat proposals appear with kind `repeat` (localized label `review.repeat`), start/end timecodes, and reason code `repeat:<similarity>`.
+- **Waveform**: Outlined in amber (`rgba(245, 165, 36, 0.7)` dashed line when disabled, solid filled band when enabled).
+- **Summary Bar**: Displays the count of enabled repeat proposals (`review.repeatSummary`) alongside filler count and projected duration reduction.
+- **Audit & Apply**: Toggling repeat proposals (`e` hotkey or checkbox) updates local state. Clicking Save (`s`) calls `PUT /api/episodes/:id/parts/:part/plan`, which runs `audit_plan` to verify keep-span containment and maximum removal limits. Re-applying (`review-reapply`) carves out enabled repeats without extra padding using 15ms crossfades.
 
 ---
 
