@@ -583,7 +583,20 @@ def _run_clips_job(job: Job) -> None:
         clips_dir.mkdir(parents=True, exist_ok=True)
         total = len(candidates)
         for idx, c in enumerate(candidates, start=1):
-            clips_mod.render_clip(audio_path, c["start"], c["end"], clips_dir / f"{idx}.mp3", job.config)
+            def on_clip_progress(frac: float, clip_idx: int = idx) -> None:
+                overall = ((clip_idx - 1) + frac) / total if total else frac
+                job.add_event(
+                    "progress", stage="render", part=job.part_id,
+                    progress=overall, current=clip_idx, total=total,
+                )
+
+            try:
+                clips_mod.render_clip(
+                    audio_path, c["start"], c["end"], clips_dir / f"{idx}.mp3", job.config,
+                    progress=on_clip_progress,
+                )
+            except TypeError:
+                clips_mod.render_clip(audio_path, c["start"], c["end"], clips_dir / f"{idx}.mp3", job.config)
             clips_mod.write_clip_srt(data["segments"], c["start"], c["end"], clips_dir / f"{idx}.srt")
             job.add_event(
                 "progress", stage="render", part=job.part_id,

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
+import threading
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Callable
 
 from .config import AppConfig, resolve_ffmpeg_binaries
 
@@ -32,13 +36,168 @@ def run_ffprobe_json(path: Path, config: AppConfig | None = None) -> dict:
     return json.loads(result.stdout)
 
 
-def run_ffmpeg(args: list[str], config: AppConfig | None = None) -> subprocess.CompletedProcess:
+def parse_progress_time(line: str, duration: float | None = None) -> float | None:
+    """Parse out_time or out_time_ms/out_time_us from an ffmpeg progress line into seconds.
+
+    Returns seconds as a float, or None if the line does not contain time info.
+    """
+    text = line.strip()
+    if not text or "=" not in text:
+        return None
+    key, val = text.split("=", 1)
+    key = key.strip()
+    val = val.strip()
+
+    if key == "out_time":
+        if val == "N/A":
+            return None
+        if ":" in val:
+            parts = val.split(":")
+            try:
+                if len(parts) == 3:
+                    h = float(parts[0])
+                    m = float(parts[1])
+                    s = float(parts[2])
+                    sign = -1.0 if parts[0].strip().startswith("-") else 1.0
+                    return sign * (abs(h) * 3600 + m * 60 + s)
+                elif len(parts) == 2:
+                    m = float(parts[0])
+                    s = float(parts[1])
+                    sign = -1.0 if parts[0].strip().startswith("-") else 1.0
+                    return sign * (abs(m) * 60 + s)
+            except ValueError:
+                return None
+        try:
+            return float(val)
+        except ValueError:
+            return None
+
+    if key in ("out_time_ms", "out_time_us"):
+        if val == "N/A":
+            return None
+        try:
+            num = float(val)
+        except ValueError:
+            return None
+        if duration is not None and duration > 0:
+            if abs(num) > 1_000_000 or (abs(num) / 1_000.0 > duration * 1.5):
+                return num / 1_000_000.0
+            return num / 1_000.0
+        else:
+            if abs(num) > 1_000_000:
+                return num / 1_000_000.0
+            return num / 1_000.0
+
+    return None
+
+
+def parse_ffmpeg_progress_line(line: str, duration: float) -> float | None:
+    """Extract fraction complete (0.0 to 1.0) from an ffmpeg -progress line against duration."""
+    text = line.strip()
+    if text == "progress=end":
+        return 1.0
+    if duration is None or duration <= 0 or not math.isfinite(duration):
+        return None
+    elapsed = parse_progress_time(text, duration=duration)
+    if elapsed is not None:
+        return round(min(1.0, max(0.0, elapsed / duration)), 4)
+    return None
+
+
+def parse_ffmpeg_progress(lines: Iterable[str], duration: float) -> list[float]:
+    """Parse an iterable of progress lines and return all extracted fractions (0.0 .. 1.0)."""
+    fractions: list[float] = []
+    for line in lines:
+        frac = parse_ffmpeg_progress_line(line, duration)
+        if frac is not None:
+            fractions.append(frac)
+    return fractions
+
+
+def run_ffmpeg(
+    args: list[str],
+    config: AppConfig | None = None,
+    *,
+    duration: float | None = None,
+    progress: Callable[[float], None] | None = None,
+) -> subprocess.CompletedProcess:
+    if progress is not None and duration is not None:
+        return run_ffmpeg_with_progress(args, duration=duration, progress=progress, config=config)
     ffmpeg, _ = resolve_ffmpeg_binaries(config)
     cmd = [str(ffmpeg), "-hide_banner", "-y", *args]
     result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         raise FFmpegError(f"ffmpeg failed: {' '.join(cmd)}\n{result.stderr}")
     return result
+
+
+def run_ffmpeg_with_progress(
+    args: list[str],
+    duration: float,
+    progress: Callable[[float], None] | None = None,
+    config: AppConfig | None = None,
+    stats_period: float | None = 0.01,
+) -> subprocess.CompletedProcess:
+    """Run ffmpeg via Popen with -progress pipe:1 -nostats, streaming fraction-complete (0..1).
+
+    Parses out_time_ms / out_time lines against duration and invokes progress(fraction).
+    """
+    if progress is None or duration is None or duration <= 0:
+        return run_ffmpeg(args, config)
+
+    ffmpeg, _ = resolve_ffmpeg_binaries(config)
+    cmd = [str(ffmpeg), "-hide_banner", "-nostats", "-progress", "pipe:1"]
+    if stats_period is not None and stats_period > 0:
+        cmd.extend(["-stats_period", f"{stats_period:g}"])
+    cmd.extend(["-y", *args])
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    stderr_lines: list[str] = []
+
+    def _collect_stderr():
+        if proc.stderr:
+            for err_line in proc.stderr:
+                stderr_lines.append(err_line)
+
+    err_thread = threading.Thread(target=_collect_stderr, daemon=True)
+    err_thread.start()
+
+    stdout_lines: list[str] = []
+    last_emitted_fraction: float | None = None
+
+    if proc.stdout:
+        for line in proc.stdout:
+            stdout_lines.append(line)
+            frac = parse_ffmpeg_progress_line(line, duration)
+            if frac is not None and frac != last_emitted_fraction:
+                progress(frac)
+                last_emitted_fraction = frac
+
+    proc.wait()
+    err_thread.join()
+    stderr_text = "".join(stderr_lines)
+    stdout_text = "".join(stdout_lines)
+
+    if proc.returncode != 0:
+        raise FFmpegError(f"ffmpeg failed: {' '.join(cmd)}\n{stderr_text}")
+
+    if last_emitted_fraction is None or last_emitted_fraction < 1.0:
+        progress(1.0)
+
+    return subprocess.CompletedProcess(
+        args=cmd,
+        returncode=proc.returncode,
+        stdout=stdout_text,
+        stderr=stderr_text,
+    )
 
 
 def _parse_loudnorm_json(stderr_text: str) -> dict:

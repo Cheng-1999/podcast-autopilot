@@ -398,3 +398,41 @@ def test_render_clips_job_emits_one_progress_event_per_clip(tmp_path, monkeypatc
     # not just once at started/finished.
     assert len(heartbeats) >= 5  # started(clips) + finished(clips) + started(render) + 3x progress + finished(render)
     assert all(later >= earlier for earlier, later in zip(heartbeats, heartbeats[1:]))
+
+
+def test_render_clips_job_streams_intra_clip_progress(tmp_path, monkeypatch):
+    """T-0026-P6: render_clip progress callback streams intra-clip progress events."""
+    part_dir = tmp_path / "part1"
+    part_dir.mkdir()
+    (part_dir / "transcript.json").write_text("{}", encoding="utf-8")
+    audio_path = tmp_path / "clean.wav"
+    audio_path.write_bytes(b"fake-audio")
+
+    candidates = [{"start": 0.0, "end": 2.0}]
+    fake_data = {"segments": []}
+
+    monkeypatch.setattr(jobs_mod.transcribe_mod, "load_transcript", lambda path: fake_data)
+    monkeypatch.setattr(jobs_mod.clips_mod, "build_candidates", lambda data, config: candidates)
+    monkeypatch.setattr(jobs_mod.clips_mod, "rerank_with_llm", lambda cands, config: cands)
+    monkeypatch.setattr(jobs_mod.clips_mod, "write_clips_json", lambda *a, **k: None)
+    monkeypatch.setattr(jobs_mod.clips_mod, "write_clip_srt", lambda *a, **k: None)
+    monkeypatch.setattr(jobs_mod.probe_mod, "probe_audio", lambda path, config: {"duration": 2.0})
+    monkeypatch.setattr(jobs_mod.audit_mod, "sha256_of_file", lambda path: "deadbeef")
+
+    def fake_render_clip(audio, start, end, output_path, config=None, progress=None):
+        if progress is not None:
+            progress(0.5)
+            progress(1.0)
+        return output_path
+
+    monkeypatch.setattr(jobs_mod.clips_mod, "render_clip", fake_render_clip)
+
+    job = jobs_mod.Job(
+        "job2", "ep1", kind="clips", out_dir=tmp_path,
+        part_id="part1", part_dir=part_dir, render=True, audio_path=audio_path,
+    )
+    jobs_mod._run_clips_job(job)
+
+    progress_events = [e for e in job.events_from(0) if e.event == "progress" and e.stage == "render"]
+    assert any(e.progress == pytest.approx(0.5) for e in progress_events)
+    assert any(e.progress == pytest.approx(1.0) for e in progress_events)

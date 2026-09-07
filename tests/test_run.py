@@ -580,3 +580,58 @@ def test_transcribe_stage_forwards_progress_to_emit(monkeypatch, tmp_path):
         "progress": 1.0,
         "current": 11,
     }
+
+
+def test_assemble_stage_forwards_progress_to_emit(monkeypatch, tmp_path):
+    """T-0026-P6: assemble stage wires mp3 export progress to _emit."""
+    episode_yaml = tmp_path / "episode.yaml"
+    episode_yaml.write_text(
+        "schema: podcast-autopilot.episode/v1\ntitle: Ep1\nepisode: 1\nparts:\n  - part1.wav\n",
+        encoding="utf-8",
+    )
+    part_wav = tmp_path / "part1.wav"
+    part_wav.write_bytes(b"dummy")
+
+    def fake_run_part(source, parts_dir, *args, **kwargs):
+        from podcast_autopilot.run import PartReport
+        return PartReport(stem="part1", source=source, part_dir=parts_dir / "part1", edited_wav=source)
+
+    monkeypatch.setattr(run_mod, "run_part", fake_run_part)
+
+    def fake_assemble_from_manifest(manifest, base_dir, out_dir, config, manifest_record=None, progress=None):
+        if progress is not None:
+            progress(0.42)
+            progress(1.0)
+        return {"output": out_dir / "ep01" / "ep01.mp3", "receipt": out_dir / "ep01" / "receipt.json"}
+
+    monkeypatch.setattr(run_mod.assemble_mod, "assemble_from_manifest", fake_assemble_from_manifest)
+
+    events: list[dict] = []
+    run_mod.run_episode(
+        episode_yaml,
+        AppConfig(),
+        profile_name="default",
+        profile_config_path=None,
+        model_size="small",
+        out_dir=tmp_path / "out",
+        skip=["clean", "plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "audit", "apply"],
+        force=True,
+        progress=events.append,
+    )
+
+    assemble_progress_events = [e for e in events if e.get("event") == "progress" and e.get("stage") == "assemble"]
+    assert len(assemble_progress_events) == 2
+    assert assemble_progress_events[0] == {
+        "stage": "assemble",
+        "part": None,
+        "event": "progress",
+        "elapsed": 0.0,
+        "progress": 0.42,
+    }
+    assert assemble_progress_events[1] == {
+        "stage": "assemble",
+        "part": None,
+        "event": "progress",
+        "elapsed": 0.0,
+        "progress": 1.0,
+    }

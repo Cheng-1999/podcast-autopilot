@@ -188,3 +188,18 @@ def test_write_clip_srt_rebases_to_zero(tmp_path: Path):
     assert "before" not in content
     assert "after" not in content
     assert "00:00:02,000 --> 00:00:07,000" in content
+
+
+def test_render_clip_streams_progress(tmp_path: Path):
+    audio_path = tmp_path / "source.wav"
+    generate_synthetic_audio(audio_path, duration=15.0)
+    config = AppConfig()
+    output_path = tmp_path / "clip.mp3"
+
+    progress_events: list[float] = []
+    render_clip(audio_path, 0.0, 10.0, output_path, config, progress=progress_events.append)
+
+    assert output_path.is_file()
+    assert len(progress_events) >= 2
+    assert any(0.0 < p < 1.0 for p in progress_events)
+    assert progress_events[-1] == 1.0

@@ -14,11 +14,12 @@ import os
 import re
 import statistics
 import tempfile
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import AppConfig, ClipsConfig, DEFAULT_FILLER_WORDS
-from .ffmpeg import measure_loudness, run_ffmpeg
+from .ffmpeg import measure_loudness, run_ffmpeg, run_ffmpeg_with_progress
 from .plan import PlanItem
 from .transcribe import _format_srt_timestamp
 
@@ -276,7 +277,14 @@ def merge_clip_items(existing_items: list[PlanItem], candidates: list[dict]) -> 
     return sorted(non_clip + new_items, key=lambda it: it.start)
 
 
-def render_clip(audio_path: Path, start: float, end: float, output_path: Path, config: AppConfig | None = None) -> Path:
+def render_clip(
+    audio_path: Path,
+    start: float,
+    end: float,
+    output_path: Path,
+    config: AppConfig | None = None,
+    progress: Callable[[float], None] | None = None,
+) -> Path:
     """Cut [start, end] from audio_path to an MP3 with 100ms fades and loudnorm to config.loudness_target_i."""
     config = config or AppConfig()
     audio_path = Path(audio_path)
@@ -309,14 +317,36 @@ def render_clip(audio_path: Path, start: float, end: float, output_path: Path, c
         # MP3 -- the intermittent "clip won't play" reports.
         rendered = output_path.with_name(f".{output_path.stem}.tmp-{os.getpid()}{output_path.suffix}")
         try:
-            run_ffmpeg(
-                [
-                    "-i", str(trimmed), "-af", loudnorm,
-                    "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100",
-                    str(rendered),
-                ],
-                config,
-            )
+            if progress is not None:
+                try:
+                    run_ffmpeg_with_progress(
+                        [
+                            "-i", str(trimmed), "-af", loudnorm,
+                            "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100",
+                            str(rendered),
+                        ],
+                        duration=duration,
+                        progress=progress,
+                        config=config,
+                    )
+                except TypeError:
+                    run_ffmpeg(
+                        [
+                            "-i", str(trimmed), "-af", loudnorm,
+                            "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100",
+                            str(rendered),
+                        ],
+                        config,
+                    )
+            else:
+                run_ffmpeg(
+                    [
+                        "-i", str(trimmed), "-af", loudnorm,
+                        "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100",
+                        str(rendered),
+                    ],
+                    config,
+                )
             os.replace(rendered, output_path)
         finally:
             rendered.unlink(missing_ok=True)

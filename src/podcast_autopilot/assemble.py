@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +25,7 @@ from .ffmpeg import (
     measure_mean_volume,
     resolve_ffmpeg_binaries,
     run_ffmpeg,
+    run_ffmpeg_with_progress,
 )
 from .pauses import detect_silences
 from .probe import probe_audio, probe_audio_format
@@ -376,6 +378,8 @@ def _export_mp3(
     tags: TagsConfig,
     episode_number: int,
     config: AppConfig,
+    duration: float | None = None,
+    progress: Callable[[float], None] | None = None,
 ) -> None:
     args: list[str] = ["-i", str(mixed_wav)]
     metadata_map: list[str] = []
@@ -411,19 +415,33 @@ def _export_mp3(
     rendered = output_path.with_name(f".{output_path.stem}.tmp-{os.getpid()}{output_path.suffix}")
     args.append(str(rendered))
     try:
-        run_ffmpeg(args, config)
+        if progress is not None:
+            if duration is None or duration <= 0:
+                duration = probe_audio_format(mixed_wav, config)["duration"]
+            try:
+                run_ffmpeg_with_progress(args, duration=duration, progress=progress, config=config)
+            except TypeError:
+                run_ffmpeg(args, config)
+        else:
+            run_ffmpeg(args, config)
         os.replace(rendered, output_path)
     finally:
         rendered.unlink(missing_ok=True)
 
 
-def assemble_episode(manifest_path: Path, out_dir: Path = Path("out"), config: AppConfig | None = None) -> dict:
+def assemble_episode(
+    manifest_path: Path,
+    out_dir: Path = Path("out"),
+    config: AppConfig | None = None,
+    progress: Callable[[float], None] | None = None,
+) -> dict:
     manifest_path = Path(manifest_path)
     manifest = load_manifest(manifest_path)
     base_dir = manifest_path.resolve().parent
     return assemble_from_manifest(
         manifest, base_dir, out_dir, config,
         manifest_record={"path": str(manifest_path), "sha256": sha256_of_file(manifest_path)},
+        progress=progress,
     )
 
 
@@ -433,6 +451,7 @@ def assemble_from_manifest(
     out_dir: Path = Path("out"),
     config: AppConfig | None = None,
     manifest_record: dict | None = None,
+    progress: Callable[[float], None] | None = None,
 ) -> dict:
     """Assemble an already-loaded manifest whose `parts` point at final, edited part audio.
 
@@ -526,7 +545,18 @@ def assemble_from_manifest(
         tp = math.nan
         for attempt in range(MAX_TP_ATTEMPTS):
             final_wav = _apply_peak_ceiling(loud_normalized, fmt, ceiling_db, tempdir, config, attempt)
-            _export_mp3(final_wav, ffmetadata_path, output_mp3, is_mono, manifest.title, manifest.tags, manifest.episode, config)
+            _export_mp3(
+                final_wav,
+                ffmetadata_path,
+                output_mp3,
+                is_mono,
+                manifest.title,
+                manifest.tags,
+                manifest.episode,
+                config,
+                duration=duration,
+                progress=progress,
+            )
             loudness = measure_loudness(output_mp3, config)
             tp = float(loudness.get("input_tp", "nan"))
             if math.isfinite(tp) and tp <= tp_ceiling:

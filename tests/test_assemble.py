@@ -271,3 +271,32 @@ def test_assemble_rejects_malformed_chapters(tmp_path: Path, config: AppConfig, 
     with pytest.raises(AssembleError, match=message):
         assemble_episode(manifest_path, tmp_path / "out", config)
     assert not (tmp_path / "out" / "ep07" / "chapters.json").exists()
+
+
+def test_export_mp3_streams_progress(tmp_path: Path, config: AppConfig):
+    mixed_wav = tmp_path / "mixed.wav"
+    _make_tone(mixed_wav, 10.0, config)
+    output_mp3 = tmp_path / "out.mp3"
+
+    progress_events: list[float] = []
+    _export_mp3(
+        mixed_wav, None, output_mp3, True, "Test Episode",
+        TagsConfig(), 1, config, duration=10.0, progress=progress_events.append,
+    )
+
+    assert output_mp3.is_file()
+    assert len(progress_events) >= 2
+    assert any(0.0 < p < 1.0 for p in progress_events)
+    assert progress_events[-1] == 1.0
+
+
+def test_assemble_episode_streams_progress(tmp_path: Path, config: AppConfig):
+    _make_tone(tmp_path / "part.wav", 10.0, config)
+    manifest_path = _write_manifest(tmp_path, {
+        "title": "Progress Test", "episode": 8, "parts": ["part.wav"],
+    })
+    progress_events: list[float] = []
+    result = assemble_episode(manifest_path, tmp_path / "out", config, progress=progress_events.append)
+    assert result["output"].is_file()
+    assert len(progress_events) >= 2
+    assert progress_events[-1] == 1.0
