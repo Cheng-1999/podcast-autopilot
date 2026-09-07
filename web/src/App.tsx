@@ -42,31 +42,15 @@ export const App: React.FC = () => {
   // percent/substep in the status bar -- independent of any per-episode
   // SSE connection a detail page may hold for its own stage grid.
   const [progressState, dispatchProgress] = useReducer(runStateReducer, INITIAL_RUN_STATE);
-  const connectedJobIdRef = useRef<string | null>(null);
-  const progressCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    if (connectedJobIdRef.current === activeJobId) return;
-    connectedJobIdRef.current = activeJobId;
-
-    if (progressCleanupRef.current) {
-      progressCleanupRef.current();
-      progressCleanupRef.current = null;
-    }
     dispatchProgress({ type: "RESET", jobId: activeJobId });
-
     if (!activeJobId) return;
     const cleanup = createJobEventSource(activeJobId, (evt) => {
       dispatchProgress({ type: "SSE_EVENT", payload: evt });
     });
-    progressCleanupRef.current = cleanup;
+    return cleanup;
   }, [activeJobId]);
-
-  useEffect(() => {
-    return () => {
-      progressCleanupRef.current?.();
-    };
-  }, []);
 
   const activeStage = findActiveStage(progressState.stages);
   const activeJob = activeEpisode
