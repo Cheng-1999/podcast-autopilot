@@ -348,7 +348,24 @@ def run_part(
         else:
             _emit(progress, stage, report.stem, "started")
             t0 = time.monotonic()
-            data = transcribe_mod.transcribe_audio(clean_wav, model_size=model_size, config=config)
+
+            def on_transcribe_progress(fraction: float, current: int, total: Optional[int]) -> None:
+                _emit(
+                    progress,
+                    stage,
+                    report.stem,
+                    "progress",
+                    progress=fraction,
+                    current=current,
+                    total=total,
+                )
+
+            data = transcribe_mod.transcribe_audio(
+                clean_wav,
+                model_size=model_size,
+                config=config,
+                progress=on_transcribe_progress,
+            )
             transcribe_mod.save_transcript(data, transcript_path)
             transcribe_mod.write_srt(data["segments"], part_dir / "transcript.srt")
             transcribe_mod.write_markdown(data["segments"], part_dir / "transcript.md")

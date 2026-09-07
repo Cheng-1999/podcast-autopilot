@@ -513,3 +513,70 @@ def test_emit_passes_through_progress_current_total_when_given():
         "stage": "transcribe", "part": "part1", "event": "progress", "elapsed": 0.0,
         "progress": 0.5, "current": 5, "total": 10,
     }]
+
+
+def test_transcribe_stage_forwards_progress_to_emit(monkeypatch, tmp_path):
+    """T-0026-P2: transcribe stage wires incremental progress to _emit."""
+    from podcast_autopilot.transcribe import Segment
+
+    part_source = tmp_path / "part1.wav"
+    generate_synthetic_audio(part_source, duration=2.0)
+    parts_dir = tmp_path / "parts"
+    part_dir = parts_dir / "part1"
+    part_dir.mkdir(parents=True)
+    clean_wav = part_dir / f"{part_source.stem}.clean.wav"
+    generate_synthetic_audio(clean_wav, duration=2.0)
+    (part_dir / f"{part_source.stem}.edited.wav").write_bytes(b"dummy")
+    from podcast_autopilot.pauses import build_pause_plan
+    from podcast_autopilot.plan import save_plan
+    save_plan(build_pause_plan(clean_wav, None), part_dir / "plan.json")
+
+    def fake_transcribe_audio(path, model_size="small", config=None, progress=None, **kwargs):
+        if progress is not None:
+            progress(0.5, 5, None)
+            progress(1.0, 11, None)
+        return {
+            "schema": "podcast-autopilot.transcript/v1",
+            "created": "2026-09-07T00:00:00+00:00",
+            "source": {"path": str(path)},
+            "model": {"size": model_size, "compute_type": "int8", "device": "cpu"},
+            "language": "en",
+            "language_probability": 0.99,
+            "opencc_chars_changed": 0,
+            "segments": [Segment(id=0, start=0.0, end=1.0, text="hi")],
+        }
+
+    monkeypatch.setattr(run_mod.transcribe_mod, "transcribe_audio", fake_transcribe_audio)
+    monkeypatch.setattr(run_mod.probe_mod, "probe_audio", lambda *a, **k: {"format": "wav"})
+
+    events: list[dict] = []
+    run_mod.run_part(
+        source=part_source,
+        parts_dir=parts_dir,
+        config=None,
+        profile_sha="profile-sha",
+        model_size="small",
+        skip={"probe", "clean", "plan-pauses", "plan-fillers", "plan-repeats", "audit", "apply"},
+        force=True,
+        dry_run=False,
+        progress=events.append,
+    )
+
+    progress_events = [e for e in events if e.get("event") == "progress"]
+    assert len(progress_events) == 2
+    assert progress_events[0] == {
+        "stage": "transcribe",
+        "part": "part1",
+        "event": "progress",
+        "elapsed": 0.0,
+        "progress": 0.5,
+        "current": 5,
+    }
+    assert progress_events[1] == {
+        "stage": "transcribe",
+        "part": "part1",
+        "event": "progress",
+        "elapsed": 0.0,
+        "progress": 1.0,
+        "current": 11,
+    }
