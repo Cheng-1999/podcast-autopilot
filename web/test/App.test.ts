@@ -18,10 +18,11 @@ import type { EpisodeSummary, HealthResponse } from "../src/api/types";
 vi.mock("../src/api/client", () => ({
   fetchHealth: vi.fn(),
   fetchEpisodes: vi.fn(),
+  fetchJob: vi.fn(),
   createJobEventSource: vi.fn(),
 }));
 
-import { fetchHealth, fetchEpisodes, createJobEventSource } from "../src/api/client";
+import { fetchHealth, fetchEpisodes, fetchJob, createJobEventSource } from "../src/api/client";
 import { App } from "../src/App";
 
 function t(key: MessageKey, params?: Record<string, string | number>) {
@@ -74,6 +75,13 @@ describe("App active-job SSE subscription under StrictMode", () => {
   it("leaves the progress subscription open after the dev-mode mount/cleanup/remount cycle", async () => {
     vi.mocked(fetchHealth).mockResolvedValue(HEALTH);
     vi.mocked(fetchEpisodes).mockResolvedValue([RUNNING_EPISODE]);
+    vi.mocked(fetchJob).mockResolvedValue({
+      id: "job-abc", episode_id: "ep1", status: "running",
+      last_activity_at: new Date(Date.now() - 360000).toISOString(),
+      profile: "default", model: "small", force: false, skip: [], error: null,
+      created_at: 0, started_at: Date.now() / 1000 - 600, finished_at: null,
+      log_path: null, event_count: 1,
+    });
 
     const closeFns: Array<() => void> = [];
     vi.mocked(createJobEventSource).mockImplementation(() => {
@@ -116,5 +124,15 @@ describe("App active-job SSE subscription under StrictMode", () => {
     // one live connection: every extra open has a matching close, and the
     // final open is never closed.
     expect(openCount - closedCount).toBe(1);
+    expect(fetchJob).toHaveBeenCalledWith("job-abc");
+    expect(container.textContent).toContain("No update in 6m — may be stalled");
+    act(() => {
+      queryClient.setQueryData(["job", "job-abc"], {
+        ...queryClient.getQueryData(["job", "job-abc"]),
+        last_activity_at: new Date().toISOString(),
+      });
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="status-bar-stalled"]')).toBeNull();
   });
 });

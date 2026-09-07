@@ -7,6 +7,7 @@ const ja: Record<MessageKey, string> = {
   "nav.episodes": "エピソード",
   "nav.episodesShortcutHint": "キーボードショートカット：g の後に e を押す",
   "status.idle": "待機中",
+  "status.stalled": "{{minutes}}分間更新なし — 停止している可能性があります",
   "status.job": "ジョブ",
   "language.selector.label": "言語",
   "greeting.welcome": "おかえりなさい、{{name}}さん",

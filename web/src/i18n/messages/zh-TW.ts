@@ -7,6 +7,7 @@ const zhTW: Record<MessageKey, string> = {
   "nav.episodes": "集數",
   "nav.episodesShortcutHint": "鍵盤快捷鍵：依序按 g 再按 e",
   "status.idle": "閒置",
+  "status.stalled": "已 {{minutes}} 分鐘無更新 — 可能停滯",
   "status.job": "工作",
   "language.selector.label": "語言",
   "greeting.welcome": "歡迎回來，{{name}}",

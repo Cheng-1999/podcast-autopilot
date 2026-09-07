@@ -7,6 +7,7 @@ const zhCN: Record<MessageKey, string> = {
   "nav.episodes": "剧集",
   "nav.episodesShortcutHint": "键盘快捷键：依次按 g 再按 e",
   "status.idle": "空闲",
+  "status.stalled": "已 {{minutes}} 分钟无更新 — 可能停滞",
   "status.job": "任务",
   "language.selector.label": "语言",
   "greeting.welcome": "欢迎回来，{{name}}",

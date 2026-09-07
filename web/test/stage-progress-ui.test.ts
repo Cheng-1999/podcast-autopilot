@@ -6,7 +6,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { act } from "react";
 import { MemoryRouter } from "react-router-dom";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { LocaleContext, getMessage, interpolate } from "../src/i18n";
 import type { MessageKey } from "../src/i18n/messages";
 import { StageGrid } from "../src/components/StageGrid";
@@ -93,6 +93,46 @@ describe("StageGrid live progress", () => {
 });
 
 describe("StatusBar live progress", () => {
+  it.each([
+    [360, "running", true],
+    [30, "running", false],
+    [360, "done", false],
+    [360, "failed", false],
+    [360, "cancelled", false],
+    [360, "queued", false],
+  ])("heartbeat age %is with status %s: stalled=%s", (age, status, expected) => {
+    const { container, unmount } = mount(React.createElement(StatusBar, {
+      activeJob: { id: "job1", episodeId: "ep1", status,
+        lastActivityAt: new Date(Date.now() - age * 1000).toISOString(),
+        stage: "transcribe", stageProgress: 0.42 },
+    }));
+    try {
+      expect(!!container.querySelector('[data-testid="status-bar-stalled"]')).toBe(expected);
+      if (expected) expect(container.textContent).toContain("No update in 6m — may be stalled");
+    } finally { unmount(); }
+  });
+
+  it("becomes stale as time passes without another render from the parent", () => {
+    vi.useFakeTimers();
+    const { container, unmount } = mount(React.createElement(StatusBar, {
+      activeJob: { id: "job1", episodeId: "ep1", status: "running",
+        lastActivityAt: new Date(Date.now() - 299000).toISOString() },
+    }));
+    try {
+      expect(container.querySelector('[data-testid="status-bar-stalled"]')).toBeNull();
+      act(() => vi.advanceTimersByTime(1000));
+      expect(container.textContent).toContain("No update in 5m — may be stalled");
+    } finally { unmount(); vi.useRealTimers(); }
+  });
+
+  it.each([undefined, "invalid"])("does not infer stalling from an unavailable heartbeat (%s)", (lastActivityAt) => {
+    const { container, unmount } = mount(React.createElement(StatusBar, {
+      activeJob: { id: "job1", episodeId: "ep1", status: "running", lastActivityAt },
+    }));
+    try { expect(container.querySelector('[data-testid="status-bar-stalled"]')).toBeNull(); }
+    finally { unmount(); }
+  });
+
   it("shows the active stage's percent alongside the whole-job elapsed counter", () => {
     const { container, unmount } = mount(
       React.createElement(StatusBar, {

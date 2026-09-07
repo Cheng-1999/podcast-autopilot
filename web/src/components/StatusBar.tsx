@@ -15,6 +15,7 @@ interface StatusBarProps {
     episodeId: string;
     status: string;
     startedAt?: number | null;
+    lastActivityAt?: string | null;
     stage?: string | null;
     stageProgress?: number | null;
     stageCurrent?: number | null;
@@ -26,7 +27,11 @@ interface StatusBarProps {
 export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutdown }) => {
   const { t, locale } = useLocale();
   const tour = useTourOptional();
-  const [elapsed, setElapsed] = useState<number>(0);
+  const [now, setNow] = useState(() => Date.now());
+  const elapsed = activeJob?.startedAt == null ? 0 : Math.max(0, Math.floor(now / 1000 - activeJob.startedAt));
+  const activityAt = Date.parse(activeJob?.lastActivityAt ?? "");
+  const inactiveMs = Math.max(0, now - activityAt);
+  const stalled = activeJob?.status === "running" && Number.isFinite(activityAt) && inactiveMs >= 5 * 60 * 1000;
 
   function handleQuit() {
     const confirmed =
@@ -41,18 +46,12 @@ export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutd
   }
 
   useEffect(() => {
-    if (!activeJob || activeJob.status !== "running" || !activeJob.startedAt) {
-      setElapsed(0);
-      return;
-    }
-    const update = () => {
-      const now = Date.now() / 1000;
-      setElapsed(Math.max(0, Math.floor(now - (activeJob.startedAt || now))));
-    };
+    if (activeJob?.status !== "running") return;
+    const update = () => setNow(Date.now());
     update();
     const timer = setInterval(update, 1000);
     return () => clearInterval(timer);
-  }, [activeJob]);
+  }, [activeJob?.id, activeJob?.status]);
 
   const hasStageProgress =
     activeJob?.stage &&
@@ -144,7 +143,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutd
               borderRadius: "var(--radius-max)",
             }}
           >
-            <span className="status-dot blue" />
+            <span className={`status-dot ${stalled ? "amber" : "blue"}`} />
             <span className="label-caps hide-on-mobile" style={{ color: "var(--semantic-blue)" }}>
               {t("status.job")}:
             </span>
@@ -154,6 +153,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutd
             {stageDisplay && (
               <span data-testid="status-bar-stage-progress" className="mono" style={{ color: "var(--semantic-blue)" }}>
                 {activeJob.stage} {stageDisplay.label}
+              </span>
+            )}
+            {stalled && (
+              <span role="status" data-testid="status-bar-stalled" style={{ color: "var(--semantic-amber)" }}>
+                {t("status.stalled", { minutes: Math.floor(inactiveMs / 60000) })}
               </span>
             )}
             <span className="mono" style={{ color: "var(--text-muted)" }}>

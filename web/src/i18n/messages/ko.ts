@@ -7,6 +7,7 @@ const ko: Record<MessageKey, string> = {
   "nav.episodes": "에피소드",
   "nav.episodesShortcutHint": "키보드 단축키: g 다음 e를 누르세요",
   "status.idle": "대기 중",
+  "status.stalled": "{{minutes}}분 동안 업데이트 없음 — 작업이 멈췄을 수 있습니다",
   "status.job": "작업",
   "language.selector.label": "언어",
   "greeting.welcome": "다시 오신 것을 환영합니다, {{name}}님",

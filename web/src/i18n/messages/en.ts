@@ -6,6 +6,7 @@ const en = {
   "nav.episodes": "Episodes",
   "nav.episodesShortcutHint": "Keyboard shortcut: press g then e",
   "status.idle": "Idle",
+  "status.stalled": "No update in {{minutes}}m — may be stalled",
   "status.job": "Job",
   "language.selector.label": "Language",
   "greeting.welcome": "Welcome back, {{name}}",

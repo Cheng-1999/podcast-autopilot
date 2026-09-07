@@ -94,6 +94,7 @@ export interface JobStateResponse {
   created_at: number;
   started_at: number | null;
   finished_at: number | null;
+  last_activity_at?: string | null; // Server UTC ISO timestamp
   log_path: string | null;
   event_count: number;
 }

@@ -1,7 +1,7 @@
 import React, { useEffect, useReducer, useRef, useState } from "react";
 import { Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { fetchHealth, fetchEpisodes, createJobEventSource } from "./api/client";
+import { fetchHealth, fetchEpisodes, fetchJob, createJobEventSource } from "./api/client";
 import { runStateReducer, INITIAL_RUN_STATE, findActiveStage } from "./api/sse";
 import { StatusBar } from "./components/StatusBar";
 import { EpisodesPage } from "./pages/EpisodesPage";
@@ -37,6 +37,13 @@ export const App: React.FC = () => {
 
   const activeEpisode = episodes?.find((e) => e.status === "running" && e.job_id);
   const activeJobId = activeEpisode?.job_id ?? null;
+  // Read the server heartbeat, including activity before this page was opened.
+  const { data: jobState } = useQuery({
+    queryKey: ["job", activeJobId],
+    queryFn: () => fetchJob(activeJobId!),
+    enabled: !!activeJobId,
+    refetchInterval: 5000,
+  });
 
   // Lightweight SSE subscription purely to surface the active stage's
   // percent/substep in the status bar -- independent of any per-episode
@@ -57,8 +64,9 @@ export const App: React.FC = () => {
     ? {
         id: activeEpisode.job_id!,
         episodeId: activeEpisode.id,
-        status: "running",
-        startedAt: activeEpisode.last_run_time,
+        status: jobState?.status ?? "running",
+        startedAt: jobState?.started_at ?? activeEpisode.last_run_time,
+        lastActivityAt: jobState?.last_activity_at,
         stage: activeStage?.stage ?? null,
         stageProgress: activeStage?.progress ?? null,
         stageCurrent: activeStage?.current ?? null,
