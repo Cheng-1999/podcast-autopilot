@@ -2,7 +2,6 @@ import en, { type MessageKey } from "./en";
 
 const zhTW: Record<MessageKey, string> = {
   ...en,
-  ...editorZhTW,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "儀表板",
   "nav.episodes": "集數",
@@ -206,4 +205,3 @@ const zhTW: Record<MessageKey, string> = {
 };
 
 export default zhTW;
-import { editorZhTW } from "../../editor/messages";
