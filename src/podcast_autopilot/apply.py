@@ -26,8 +26,18 @@ def _carve_filler_cuts(
     filler_items: list[PlanItem],
     padding_start_s: float = 0.0,
     padding_end_s: float = 0.0,
+    unpadded_items: list[PlanItem] | None = None,
 ) -> list[_RenderSegment]:
     """Cut enabled nested-proposal items (filler, repeat, ...) out of the keep items that contain them.
+
+    `filler_items` get `padding_start_s`/`padding_end_s` applied when carving;
+    `unpadded_items` (e.g. repeat items, whose spans come straight from exact
+    transcript segment boundaries) are carved as-is. Containment
+    (`item.start >= keep.start and item.end <= keep.end`) is always checked
+    against each item's *original*, unpadded start/end -- padding is applied
+    only to the cut extent afterwards and clamped to (cursor, keep.end), so a
+    filler near a keep boundary is never dropped just because padding alone
+    would push its cut past that boundary.
 
     Only looks at start/end/enabled, not kind, so it works for any item kind
     that audit.py guarantees nests fully inside some keep item and doesn't
@@ -36,15 +46,19 @@ def _carve_filler_cuts(
     by the cursor-clamped subtraction below, which never emits a negative
     length or duplicate segment.
     """
-    enabled_fillers = sorted((f for f in filler_items if f.enabled), key=lambda f: f.start)
+    enabled = sorted(
+        [(f, padding_start_s, padding_end_s) for f in filler_items if f.enabled]
+        + [(u, 0.0, 0.0) for u in (unpadded_items or []) if u.enabled],
+        key=lambda pair: pair[0].start,
+    )
     segments: list[_RenderSegment] = []
     for keep in sorted(keep_items, key=lambda it: it.start):
         cursor = keep.start
         fade_before = False
-        inside = [f for f in enabled_fillers if f.start >= keep.start and f.end <= keep.end]
-        for filler in inside:
-            cut_start = max(cursor, filler.start - padding_start_s)
-            cut_end = min(keep.end, filler.end + padding_end_s)
+        inside = [pair for pair in enabled if pair[0].start >= keep.start and pair[0].end <= keep.end]
+        for item, pad_start, pad_end in inside:
+            cut_start = max(cursor, item.start - pad_start)
+            cut_end = min(keep.end, item.end + pad_end)
             if cut_start > cursor:
                 segments.append(_RenderSegment(cursor, cut_start, fade_before=fade_before))
                 fade_before = True
@@ -106,24 +120,23 @@ def apply_plan(plan: EditPlan, audio_path: Path, out_dir: Path, config: AppConfi
     # _carve_filler_cuts doesn't look at `.kind`, only start/end/enabled, so a
     # "repeat" item -- audit-guaranteed to nest in a keep span exactly like a
     # filler -- can be carved the same way. Repeat spans come straight from
-    # transcript segment boundaries (no onset-timing slop to correct for), so
-    # only filler items get the configured padding; the padding is baked into
-    # a copy of each filler's start/end before the two kinds are merged into
-    # one globally start-sorted list, which keeps their cursor-based, mutual
-    # overlap-clamping behavior correct regardless of which kind carves first.
+    # exact transcript segment boundaries (no onset-timing slop to correct
+    # for), so only filler items get the configured padding; padding is
+    # applied inside _carve_filler_cuts (after the containment check, clamped
+    # to the containing keep span) rather than baked into each filler's
+    # start/end up front, so a filler whose padded cut would extend past a
+    # keep boundary is still recognized as contained and carved, not dropped.
     filler_items = [item for item in plan.items if item.kind == "filler"]
     repeat_items = [item for item in plan.items if item.kind == "repeat"]
     padding_start = getattr(config, "filler_carve_padding_start_s", 0.0) if config else 0.0
     padding_end = getattr(config, "filler_carve_padding_end_s", 0.0) if config else 0.0
-    padded_fillers = [
-        PlanItem(
-            id=f.id, kind=f.kind, start=f.start - padding_start, end=f.end + padding_end,
-            reason=f.reason, enabled=f.enabled,
-        )
-        for f in filler_items
-    ]
-    nested_proposal_items = padded_fillers + repeat_items
-    segments = _carve_filler_cuts(keep_items, nested_proposal_items)
+    segments = _carve_filler_cuts(
+        keep_items,
+        filler_items,
+        padding_start_s=padding_start,
+        padding_end_s=padding_end,
+        unpadded_items=repeat_items,
+    )
     if not segments:
         raise ValueError("plan has no audio left to render after filler/repeat cuts")
 

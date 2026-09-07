@@ -50,6 +50,72 @@ def test_carve_filler_cuts_with_padding():
     assert len(segments_clamped) == 0
 
 
+def test_carve_filler_cuts_padding_at_keep_start_boundary_still_carves():
+    # Regression for T-0023-P2 review finding: keep [0, 10], filler [0.1, 0.3],
+    # padding_start_s=0.2 pushes the *padded* start to -0.1. Containment must
+    # still be judged on the original [0.1, 0.3] bounds (inside keep), and the
+    # cut extent clamped to the keep start -- not dropped entirely.
+    keep = [PlanItem(id="a", kind="keep", start=0.0, end=10.0)]
+    filler = [PlanItem(id="f1", kind="filler", start=0.1, end=0.3, enabled=True)]
+    segments = _carve_filler_cuts(keep, filler, padding_start_s=0.2, padding_end_s=0.0)
+    assert len(segments) == 1
+    assert (segments[0].start, segments[0].end) == (0.3, 10.0)
+
+
+def test_carve_filler_cuts_padding_at_keep_end_boundary_still_carves():
+    keep = [PlanItem(id="a", kind="keep", start=0.0, end=10.0)]
+    filler = [PlanItem(id="f1", kind="filler", start=9.7, end=9.9, enabled=True)]
+    segments = _carve_filler_cuts(keep, filler, padding_start_s=0.0, padding_end_s=0.2)
+    assert len(segments) == 1
+    assert (segments[0].start, segments[0].end) == (0.0, 9.7)
+
+
+def test_carve_filler_cuts_padding_does_not_apply_to_unpadded_repeat_items():
+    keep = [PlanItem(id="a", kind="keep", start=0.0, end=10.0)]
+    repeat = [PlanItem(id="repeat-0001", kind="repeat", start=0.1, end=0.3, enabled=True)]
+    segments = _carve_filler_cuts(keep, [], padding_start_s=0.2, padding_end_s=0.2, unpadded_items=repeat)
+    assert len(segments) == 2
+    assert (segments[0].start, segments[0].end) == (0.0, 0.1)
+    assert (segments[1].start, segments[1].end) == (0.3, 10.0)
+
+
+def test_apply_plan_carves_enabled_filler_with_padding_at_keep_boundary(tmp_path):
+    from podcast_autopilot.apply import apply_plan
+    from podcast_autopilot.audit import sha256_of_file
+    from podcast_autopilot.config import AppConfig
+    from podcast_autopilot.ffmpeg import generate_synthetic_audio
+    from podcast_autopilot.plan import EditPlan, ProfileInfo, RenderSettings, SourceInfo
+
+    audio_path = tmp_path / "test_padding_boundary.wav"
+    generate_synthetic_audio(audio_path, duration=6.0)
+
+    plan = EditPlan(
+        schema="podcast-autopilot.edit-plan/v1",
+        created="2026-09-07T00:00:00+00:00",
+        source=SourceInfo(path=str(audio_path), sha256=sha256_of_file(audio_path), duration=6.0, sr=44100, channels=1),
+        profile=ProfileInfo(name="test"),
+        items=[
+            PlanItem(id="a", kind="keep", start=0.0, end=6.0),
+            # Filler sits right at the keep start; padding_start would push
+            # the padded start negative if baked in before containment.
+            PlanItem(id="filler-0001", kind="filler", start=0.05, end=0.3, enabled=True),
+        ],
+        render=RenderSettings(),
+    )
+
+    config = AppConfig(filler_carve_padding_start_s=0.2, filler_carve_padding_end_s=0.0)
+    out_dir = tmp_path / "out"
+    out_file = apply_plan(plan, audio_path, out_dir, config=config)
+    assert out_file.is_file()
+
+    from podcast_autopilot.probe import probe_audio
+
+    info = probe_audio(out_file, config)
+    # 6.0s source minus the ~0.25s filler cut (clamped to keep start); if the
+    # filler were silently dropped (the bug), duration would stay near 6.0s.
+    assert info["duration"] < 5.9
+
+
 def test_enabled_repeat_item_is_carved_like_a_filler():
     keep = [PlanItem(id="a", kind="keep", start=0.0, end=10.0)]
     repeat = [PlanItem(id="repeat-0001", kind="repeat", start=4.0, end=4.2, enabled=True)]
