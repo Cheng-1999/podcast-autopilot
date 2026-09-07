@@ -9,11 +9,12 @@ import {
   putPlan,
   addManualCut,
   suggestCutsAI,
+  fetchAiSuggestStatus,
   runEpisode,
   mediaUrl,
   parseReapplyOptions,
 } from "../api/client";
-import type { EpisodeDetail, PlanItem, PlanResponse, TranscriptResponse, PeaksResponse, AISuggestedCut } from "../api/types";
+import type { EpisodeDetail, PlanItem, PlanResponse, TranscriptResponse, PeaksResponse, AISuggestedCut, AISuggestStatus } from "../api/types";
 import { Waveform } from "../components/Waveform";
 import { ItemList } from "../components/ItemList";
 import { TranscriptPane } from "../components/TranscriptPane";
@@ -83,6 +84,26 @@ export const ReviewPage: React.FC = () => {
     queryFn: () => fetchPeaks(id, activePart),
     enabled: Boolean(id && activePart),
   });
+
+  // Same profile resolution as the "Save and reapply" flow (doReapply below),
+  // so AI-suggest setup checks and requests act on the episode's actual
+  // profile instead of silently defaulting to "default".
+  const episodeProfile = useMemo(
+    () => parseReapplyOptions(episode?.reapply_command ?? null).profile,
+    [episode]
+  );
+
+  const {
+    data: aiStatus,
+    isLoading: aiStatusLoading,
+    isFetching: aiStatusFetching,
+    refetch: recheckAiStatus,
+  } = useQuery<AISuggestStatus>({
+    queryKey: ["ai-suggest-status", episodeProfile],
+    queryFn: () => fetchAiSuggestStatus(episodeProfile),
+    enabled: Boolean(episodeProfile),
+  });
+  const aiReady = Boolean(aiStatus?.configured && aiStatus?.executable_available);
 
   const [localItems, setLocalItems] = useState<PlanItem[]>([]);
   const [baselineItems, setBaselineItems] = useState<PlanItem[]>([]);
@@ -216,7 +237,7 @@ export const ReviewPage: React.FC = () => {
     setAiLoading(true);
     setAiError(null);
     try {
-      const result = await suggestCutsAI(id, activePart);
+      const result = await suggestCutsAI(id, activePart, episodeProfile);
       setAiSuggestions(result.suggestions);
     } catch (err) {
       setAiError((err as Error).message);
@@ -224,7 +245,7 @@ export const ReviewPage: React.FC = () => {
     } finally {
       setAiLoading(false);
     }
-  }, [id, activePart]);
+  }, [id, activePart, episodeProfile]);
 
   const acceptAiSuggestion = useCallback(
     async (index: number) => {
@@ -527,15 +548,41 @@ export const ReviewPage: React.FC = () => {
           fontSize: "var(--font-size-sm)",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-          <button type="button" className="dense-btn" onClick={requestAiSuggestions} disabled={aiLoading || !activePart}>
-            {aiLoading ? t("review.aiSuggestLoading") : t("review.aiSuggest")}
-          </button>
-          {aiError && <span style={{ color: "var(--semantic-red)" }}>{aiError}</span>}
-          {aiSuggestions && aiSuggestions.length === 0 && !aiError && (
-            <span style={{ color: "var(--text-muted)" }}>{t("review.aiSuggestNone")}</span>
-          )}
-        </div>
+        {aiStatusLoading ? (
+          <div style={{ color: "var(--text-muted)" }}>{t("review.aiSetupChecking")}</div>
+        ) : !aiReady ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              <span style={{ color: "var(--semantic-amber)" }}>
+                {t("review.aiSetupUnavailable", { profile: episodeProfile })}
+              </span>
+              <button type="button" className="dense-btn" onClick={() => recheckAiStatus()} disabled={aiStatusFetching}>
+                {aiStatusFetching ? t("review.aiSetupRechecking") : t("review.aiSetupRecheck")}
+              </button>
+            </div>
+            {aiStatus && aiStatus.reasons.length > 0 && (
+              <ul style={{ margin: 0, paddingLeft: "18px", color: "var(--text-muted)", fontSize: "var(--font-size-xs)" }}>
+                {aiStatus.reasons.map((reason, i) => (
+                  <li key={i}>{reason}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : (
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <button type="button" className="dense-btn" onClick={requestAiSuggestions} disabled={aiLoading || !activePart}>
+              {aiLoading ? t("review.aiSuggestLoading") : t("review.aiSuggest")}
+            </button>
+            {aiError && (
+              <span style={{ color: "var(--semantic-red)" }}>
+                {t("review.aiInvocationFailedPrefix")} {aiError}
+              </span>
+            )}
+            {aiSuggestions && aiSuggestions.length === 0 && !aiError && (
+              <span style={{ color: "var(--text-muted)" }}>{t("review.aiSuggestNone")}</span>
+            )}
+          </div>
+        )}
         {aiSuggestions && aiSuggestions.length > 0 && (
           <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: "4px" }}>
             {aiSuggestions.map((s, i) => (

@@ -163,6 +163,14 @@ export interface AISuggestResult {
   suggestions: AISuggestedCut[];
 }
 
+export interface AISuggestStatus {
+  profile: string;
+  profile_config_found: boolean;
+  configured: boolean;
+  executable_available: boolean;
+  reasons: string[];
+}
+
 export interface TranscriptWord {
   word: string;
   start: number;

@@ -6,7 +6,7 @@ import type {
   RunRequestBody,
   JobEventPayload,
   UploadResponse, EpisodeCreateBody, ClipsResponse,
-  PlanResponse, PlanPutResult, ManualCutResult, AISuggestResult, TranscriptResponse, PeaksResponse, DeliverablesResponse,
+  PlanResponse, PlanPutResult, ManualCutResult, AISuggestResult, AISuggestStatus, TranscriptResponse, PeaksResponse, DeliverablesResponse,
 } from "./types";
 
 const API_BASE = "/api";
@@ -119,6 +119,13 @@ export function suggestCutsAI(episodeId: string, partId: string, profile = "defa
     `${API_BASE}/episodes/${encodeURIComponent(episodeId)}/parts/${encodeURIComponent(partId)}/plan/ai-suggest`,
     { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ profile }) }
   );
+}
+
+/** Read-only check (never invokes the CLI) of whether `ai_suggest` is usable
+ * for a profile, so the UI can explain missing setup and offer a recheck
+ * before the user tries to actually request suggestions. */
+export function fetchAiSuggestStatus(profile = "default"): Promise<AISuggestStatus> {
+  return jsonRequest(`${API_BASE}/ai-suggest/status?profile=${encodeURIComponent(profile)}`);
 }
 
 export function fetchTranscript(episodeId: string, partId: string): Promise<TranscriptResponse> {

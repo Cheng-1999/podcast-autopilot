@@ -491,6 +491,61 @@ def test_ai_suggest_cuts_returns_validated_candidates(client, monkeypatch):
     assert json.loads(plan_path.read_text(encoding="utf-8")) == plan
 
 
+def test_ai_suggest_full_flow_requires_explicit_acceptance_via_plan_cuts(client, monkeypatch):
+    """End-to-end proof of the review UI's contract: a suggestion request
+    alone must never change plan.json, and the only path from a suggestion to
+    an applied cut is the human explicitly re-submitting it through the same
+    `plan/cuts` endpoint (and same `audit_plan` gate) a hand-drawn cut uses."""
+    c, root = client
+    run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    _wait_for_job(c, run_resp.json()["id"])
+
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": ["fake-cli", "-p"]}}), encoding="utf-8"
+    )
+
+    plan_path = root / "out" / "episode.example" / "parts" / "part1" / "plan.json"
+    plan_before_suggest = json.loads(plan_path.read_text(encoding="utf-8"))
+    keep_item = next(it for it in plan_before_suggest["items"] if it["kind"] == "keep")
+    duration = keep_item["end"] - keep_item["start"]
+    good_end = min(0.1, duration / 4)
+
+    from podcast_autopilot import ai_suggest as ai_suggest_mod
+
+    def fake_run_ai_suggest(command, prompt, timeout_s):
+        return [ai_suggest_mod.CutSuggestion(start=0.0, end=good_end, reason="redundant retake")]
+
+    monkeypatch.setattr(ai_suggest_mod, "run_ai_suggest", fake_run_ai_suggest)
+
+    suggest_resp = c.post("/api/episodes/episode.example/parts/part1/plan/ai-suggest", json={})
+    assert suggest_resp.status_code == 200, suggest_resp.text
+    suggestion = suggest_resp.json()["suggestions"][0]
+    assert suggestion["valid"] is True
+
+    # Suggesting alone must not touch plan.json.
+    assert json.loads(plan_path.read_text(encoding="utf-8")) == plan_before_suggest
+
+    # Accepting goes through the ordinary manual-cut endpoint -- the same
+    # audit_plan validation and persistence path a hand-drawn cut uses, not a
+    # separate "apply AI suggestion" shortcut.
+    accept_resp = c.post(
+        "/api/episodes/episode.example/parts/part1/plan/cuts",
+        json={"start": suggestion["start"], "end": suggestion["end"], "reason": suggestion["reason"]},
+    )
+    assert accept_resp.status_code == 200, accept_resp.text
+    assert accept_resp.json()["ok"] is True
+
+    plan_after_accept = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert plan_after_accept != plan_before_suggest
+    new_cut_items = [
+        it for it in plan_after_accept["items"]
+        if it["kind"] == "cut" and it["start"] == suggestion["start"] and it["end"] == suggestion["end"]
+    ]
+    assert len(new_cut_items) == 1
+    assert new_cut_items[0]["reason"] == "redundant retake"
+
+
 def test_ai_suggest_status_reports_unconfigured_when_no_profile_file(client):
     c, _root = client
     resp = c.get("/api/ai-suggest/status")

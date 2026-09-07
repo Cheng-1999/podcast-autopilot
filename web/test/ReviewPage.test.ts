@@ -14,7 +14,7 @@ import { LocaleContext, getMessage, interpolate } from "../src/i18n";
 import type { MessageKey } from "../src/i18n/messages";
 import { SUPPORTED_LOCALES, type Locale } from "../src/i18n/types";
 import { ReviewPage } from "../src/pages/ReviewPage";
-import type { EpisodeDetail, PlanResponse } from "../src/api/types";
+import type { AISuggestStatus, EpisodeDetail, PlanResponse } from "../src/api/types";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 // jsdom has no layout engine, so scrollIntoView (used by ItemList to keep the
@@ -31,12 +31,31 @@ vi.mock("../src/api/client", () => ({
   putPlan: vi.fn(),
   addManualCut: vi.fn(),
   suggestCutsAI: vi.fn(),
+  fetchAiSuggestStatus: vi.fn(),
   runEpisode: vi.fn(),
   mediaUrl: vi.fn(() => "http://localhost/media.wav"),
-  parseReapplyOptions: vi.fn(() => ({ profile: undefined, model: undefined })),
+  parseReapplyOptions: vi.fn(() => ({ profile: "default", model: undefined })),
 }));
 
-import { fetchEpisode, fetchPlan, fetchTranscript, fetchPeaks, addManualCut, suggestCutsAI, putPlan } from "../src/api/client";
+import {
+  fetchEpisode,
+  fetchPlan,
+  fetchTranscript,
+  fetchPeaks,
+  addManualCut,
+  suggestCutsAI,
+  fetchAiSuggestStatus,
+  putPlan,
+  parseReapplyOptions,
+} from "../src/api/client";
+
+const AI_READY_STATUS: AISuggestStatus = {
+  profile: "default",
+  profile_config_found: true,
+  configured: true,
+  executable_available: true,
+  reasons: [],
+};
 
 function t(key: MessageKey, params?: Record<string, string | number>) {
   return interpolate(getMessage("en", key), params);
@@ -112,6 +131,7 @@ describe("ReviewPage repeat proposals", () => {
     ] });
     vi.mocked(fetchTranscript).mockResolvedValue({ language: "en", duration: 60, segments: [] });
     vi.mocked(fetchPeaks).mockResolvedValue({ wav_sha256: "abc", buckets: 0, peaks: [] });
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue(AI_READY_STATUS);
     vi.mocked(putPlan).mockResolvedValue({ ok: true });
     const view = mountReviewPage(locale);
     try {
@@ -145,6 +165,7 @@ describe("ReviewPage manual cut", () => {
     vi.mocked(fetchPlan).mockResolvedValue(PLAN);
     vi.mocked(fetchTranscript).mockResolvedValue({ language: "en", duration: 60, segments: [] });
     vi.mocked(fetchPeaks).mockResolvedValue({ wav_sha256: "abc", buckets: 0, peaks: [] });
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue(AI_READY_STATUS);
   });
 
   afterEach(() => {
@@ -223,10 +244,59 @@ describe("ReviewPage AI suggest", () => {
     vi.mocked(fetchPlan).mockResolvedValue(PLAN);
     vi.mocked(fetchTranscript).mockResolvedValue({ language: "en", duration: 60, segments: [] });
     vi.mocked(fetchPeaks).mockResolvedValue({ wav_sha256: "abc", buckets: 0, peaks: [] });
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue(AI_READY_STATUS);
+    vi.mocked(parseReapplyOptions).mockReturnValue({ profile: "default", model: undefined });
   });
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("resolves the episode's profile (not a hardcoded default) for both the setup check and the suggestion request", async () => {
+    vi.mocked(parseReapplyOptions).mockReturnValue({ profile: "spotify", model: undefined });
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue({ ...AI_READY_STATUS, profile: "spotify" });
+    vi.mocked(suggestCutsAI).mockResolvedValue({ ok: true, suggestions: [] });
+
+    const view = mountReviewPage();
+    await flush();
+
+    expect(fetchAiSuggestStatus).toHaveBeenCalledWith("spotify");
+
+    act(() => { view.buttonWithText(t("review.aiSuggest"))?.click(); });
+    await flush();
+
+    expect(suggestCutsAI).toHaveBeenCalledWith("ep1", "part1", "spotify");
+
+    view.unmount();
+  });
+
+  it("explains how to recover when AI suggestions are not configured, and rechecks on demand", async () => {
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue({
+      profile: "default",
+      profile_config_found: true,
+      configured: false,
+      executable_available: false,
+      reasons: ["ai_suggest.command is not set for this profile"],
+    });
+
+    const view = mountReviewPage();
+    await flush();
+
+    // No way to trigger a request while unconfigured -- the suggest button itself is hidden.
+    expect(view.buttonWithText(t("review.aiSuggest"))).toBeFalsy();
+    expect(view.container.textContent).toContain(
+      t("review.aiSetupUnavailable", { profile: "default" })
+    );
+    expect(view.container.textContent).toContain("ai_suggest.command is not set for this profile");
+
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue(AI_READY_STATUS);
+    act(() => { view.buttonWithText(t("review.aiSetupRecheck"))?.click(); });
+    await flush();
+
+    expect(fetchAiSuggestStatus).toHaveBeenCalledTimes(2);
+    expect(view.buttonWithText(t("review.aiSuggest"))).toBeTruthy();
+
+    view.unmount();
   });
 
   it("lists suggestions and lets the user accept one via the existing manual-cut endpoint", async () => {
@@ -245,7 +315,7 @@ describe("ReviewPage AI suggest", () => {
     act(() => { view.buttonWithText(t("review.aiSuggest"))?.click(); });
     await flush();
 
-    expect(suggestCutsAI).toHaveBeenCalledWith("ep1", "part1");
+    expect(suggestCutsAI).toHaveBeenCalledWith("ep1", "part1", "default");
     expect(view.container.textContent).toContain("redundant retake");
     expect(view.container.textContent).toContain("off-topic tangent");
 
@@ -286,15 +356,16 @@ describe("ReviewPage AI suggest", () => {
     view.unmount();
   });
 
-  it("shows an inline error when the AI CLI is not configured", async () => {
-    vi.mocked(suggestCutsAI).mockRejectedValue(new Error("ai_suggest is not configured for this profile"));
+  it("shows a distinct invocation-failure message when a configured CLI request fails", async () => {
+    vi.mocked(suggestCutsAI).mockRejectedValue(new Error("the configured CLI exited non-zero"));
 
     const view = mountReviewPage();
     await flush();
     act(() => { view.buttonWithText(t("review.aiSuggest"))?.click(); });
     await flush();
 
-    expect(view.container.textContent).toContain("ai_suggest is not configured for this profile");
+    expect(view.container.textContent).toContain(t("review.aiInvocationFailedPrefix"));
+    expect(view.container.textContent).toContain("the configured CLI exited non-zero");
 
     view.unmount();
   });
