@@ -11,6 +11,7 @@ queued as a duplicate job instead of being rejected.
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -18,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from podcast_autopilot.server import jobs as jobs_mod
+from podcast_autopilot.server import routes as routes_mod
 from podcast_autopilot.server.jobs import EpisodeBusyError, JobManager
 
 
@@ -295,3 +297,44 @@ def test_timeout_marks_episode_abandoned_before_job_goes_terminal(manager, tmp_p
     )
 
     release.set()
+
+
+def test_to_dict_includes_last_activity_at(tmp_path):
+    """T-0026-P1: `last_activity_at` lets the dashboard tell a slow-but-alive
+    stage apart from a genuinely stalled one (see T-0026-P5)."""
+    job = jobs_mod.Job("job1", "ep1", episode_yaml=Path("ep1.yaml"), out_dir=tmp_path)
+    d = job.to_dict()
+    assert "last_activity_at" in d
+    assert d["last_activity_at"] == job.last_activity_at.isoformat()
+
+
+def test_last_activity_at_advances_on_mid_stage_progress_event(tmp_path):
+    job = jobs_mod.Job("job1", "ep1", episode_yaml=Path("ep1.yaml"), out_dir=tmp_path)
+    job.add_event("started", stage="transcribe")
+    first = job.last_activity_at
+
+    time.sleep(0.01)
+    job.add_event("progress", stage="transcribe", progress=0.5, current=5, total=10)
+
+    assert job.last_activity_at > first
+
+
+def test_progress_event_round_trips_through_events_from_and_sse(tmp_path):
+    job = jobs_mod.Job("job1", "ep1", episode_yaml=Path("ep1.yaml"), out_dir=tmp_path)
+    job.add_event("progress", stage="transcribe", part="part1", progress=0.42, current=3, total=7)
+
+    [evt] = job.events_from(0)
+    assert evt.event == "progress"
+    assert evt.stage == "transcribe"
+    assert evt.part == "part1"
+    assert evt.progress == 0.42
+    assert evt.current == 3
+    assert evt.total == 7
+
+    sse_text = routes_mod._sse_format(evt)
+    assert sse_text.startswith("id: 0\nevent: progress\n")
+    data_line = next(line for line in sse_text.splitlines() if line.startswith("data: "))
+    payload = json.loads(data_line[len("data: "):])
+    assert payload["progress"] == 0.42
+    assert payload["current"] == 3
+    assert payload["total"] == 7

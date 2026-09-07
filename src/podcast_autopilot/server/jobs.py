@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -52,12 +53,32 @@ class EpisodeBusyError(RuntimeError):
 
 @dataclass
 class JobEvent:
+    """One entry in a job's event stream, delivered over SSE (see
+    `_sse_format` in routes.py) and appended to the in-memory log a client
+    can page through via `events_from`.
+
+    Most events mark a stage transition (`event in {"started", "finished",
+    "cached", "skipped"}`). A stage may additionally emit any number of
+    `event="progress"` events *between* its own "started" and "finished" to
+    report sub-progress without claiming the stage is done -- `stage`/`part`
+    identify which stage is reporting, `progress` is a 0..1 fraction (or
+    `None` if unknown), and `current`/`total` are an optional discrete count
+    (e.g. clip 3 of 12) a caller can show instead of/alongside the
+    fraction. There is no separate endpoint for this: in-process code emits
+    a progress event the same way it emits "started"/"finished", by calling
+    `Job.add_event("progress", ...)` (or, from run.py's pipeline, `_emit(...,
+    event="progress", progress=..., current=..., total=...)`).
+    """
+
     seq: int
     event: str
     stage: Optional[str] = None
     part: Optional[str] = None
     elapsed: float = 0.0
     message: str = ""
+    progress: Optional[float] = None
+    current: Optional[int] = None
+    total: Optional[int] = None
     ts: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict:
@@ -68,6 +89,9 @@ class JobEvent:
             "part": self.part,
             "elapsed": self.elapsed,
             "message": self.message,
+            "progress": self.progress,
+            "current": self.current,
+            "total": self.total,
             "ts": self.ts,
         }
 
@@ -185,15 +209,21 @@ class Job:
         self.finished_at: Optional[float] = None
         self.cancel_requested = False
         self.log_path: Optional[Path] = None
+        self.last_activity_at: datetime = datetime.now(timezone.utc)
 
         self._events: list[JobEvent] = []
         self._cond = threading.Condition()
 
     def add_event(self, event: str, stage: Optional[str] = None, part: Optional[str] = None,
-                  elapsed: float = 0.0, message: str = "") -> None:
+                  elapsed: float = 0.0, message: str = "", progress: Optional[float] = None,
+                  current: Optional[int] = None, total: Optional[int] = None) -> None:
         with self._cond:
             seq = len(self._events)
-            self._events.append(JobEvent(seq=seq, event=event, stage=stage, part=part, elapsed=elapsed, message=message))
+            self._events.append(JobEvent(
+                seq=seq, event=event, stage=stage, part=part, elapsed=elapsed, message=message,
+                progress=progress, current=current, total=total,
+            ))
+            self.last_activity_at = datetime.now(timezone.utc)
             self._cond.notify_all()
 
     def events_from(self, index: int) -> list[JobEvent]:
@@ -244,6 +274,7 @@ class Job:
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
+            "last_activity_at": self.last_activity_at.isoformat(),
             "log_path": str(self.log_path) if self.log_path else None,
             "event_count": len(self._events),
         }
@@ -448,7 +479,10 @@ class JobManager:
             return
 
         def on_progress(evt: dict) -> None:
-            job.add_event(evt["event"], stage=evt.get("stage"), part=evt.get("part"), elapsed=evt.get("elapsed", 0.0))
+            job.add_event(
+                evt["event"], stage=evt.get("stage"), part=evt.get("part"), elapsed=evt.get("elapsed", 0.0),
+                progress=evt.get("progress"), current=evt.get("current"), total=evt.get("total"),
+            )
 
         try:
             with open(job.log_path, "w", encoding="utf-8") as logf:

@@ -63,12 +63,34 @@ class CancelledError(RunError):
 
 # One event per stage transition: {"stage", "part" (None for the episode-level
 # "assemble" stage), "event" ("started"|"finished"|"cached"|"skipped"), "elapsed"}.
+# A stage may also emit any number of "progress" events between its own
+# "started" and "finished" to report sub-progress mid-stage, adding an
+# optional "progress" (0..1 fraction), "current", and "total" -- see
+# JobEvent's docstring in server/jobs.py for the full contract.
 ProgressFn = Callable[[dict], None]
 
 
-def _emit(progress: Optional[ProgressFn], stage: str, part: Optional[str], event: str, elapsed: float = 0.0) -> None:
+def _emit(
+    progress_fn: Optional[ProgressFn],
+    stage: str,
+    part: Optional[str],
+    event: str,
+    elapsed: float = 0.0,
+    *,
+    progress: Optional[float] = None,
+    current: Optional[int] = None,
+    total: Optional[int] = None,
+) -> None:
+    if progress_fn is None:
+        return
+    payload: dict = {"stage": stage, "part": part, "event": event, "elapsed": elapsed}
     if progress is not None:
-        progress({"stage": stage, "part": part, "event": event, "elapsed": elapsed})
+        payload["progress"] = progress
+    if current is not None:
+        payload["current"] = current
+    if total is not None:
+        payload["total"] = total
+    progress_fn(payload)
 
 
 def _check_cancel(should_cancel: Optional[Callable[[], bool]]) -> None:

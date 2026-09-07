@@ -496,3 +496,20 @@ def test_bundled_example_manifest_chapters_fit_generated_placeholder_parts():
         assert parse_timecode(chapter.start) < total, (
             f"chapter {chapter.title!r} at {chapter.start} is outside the {total:.0f}s placeholder episode"
         )
+
+
+def test_emit_omits_progress_fields_when_absent():
+    """T-0026-P1: existing start/finish call sites pass no progress/current/
+    total, and must keep emitting the same payload shape as before."""
+    events: list[dict] = []
+    run_mod._emit(events.append, "transcribe", "part1", "started")
+    assert events == [{"stage": "transcribe", "part": "part1", "event": "started", "elapsed": 0.0}]
+
+
+def test_emit_passes_through_progress_current_total_when_given():
+    events: list[dict] = []
+    run_mod._emit(events.append, "transcribe", "part1", "progress", progress=0.5, current=5, total=10)
+    assert events == [{
+        "stage": "transcribe", "part": "part1", "event": "progress", "elapsed": 0.0,
+        "progress": 0.5, "current": 5, "total": 10,
+    }]
