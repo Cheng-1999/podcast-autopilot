@@ -299,6 +299,63 @@ describe("ReviewPage AI suggest", () => {
     view.unmount();
   });
 
+  it("gives actionable, localized recovery instructions for each unavailable-setup cause", async () => {
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue({
+      profile: "default",
+      profile_config_found: false,
+      configured: false,
+      executable_available: false,
+      reasons: ["no profiles/default.yaml or profiles/default.example.yaml found under /repo"],
+    });
+    const missingProfile = mountReviewPage();
+    await flush();
+    expect(missingProfile.container.textContent).toContain(t("review.aiSetupMissingProfile", { profile: "default" }));
+    missingProfile.unmount();
+
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue({
+      profile: "default",
+      profile_config_found: true,
+      configured: false,
+      executable_available: false,
+      reasons: ["ai_suggest.command is not set for this profile"],
+    });
+    const missingCommand = mountReviewPage();
+    await flush();
+    expect(missingCommand.container.textContent).toContain(t("review.aiSetupMissingCommand", { profile: "default" }));
+    missingCommand.unmount();
+
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue({
+      profile: "default",
+      profile_config_found: true,
+      configured: true,
+      executable_available: false,
+      reasons: ["configured command 'claude' was not found on PATH"],
+    });
+    const missingExecutable = mountReviewPage();
+    await flush();
+    expect(missingExecutable.container.textContent).toContain(t("review.aiSetupMissingExecutable"));
+    missingExecutable.unmount();
+  });
+
+  it("distinguishes a failed status check from missing configuration, and lets the user retry", async () => {
+    vi.mocked(fetchAiSuggestStatus).mockRejectedValue(new Error("network error"));
+
+    const view = mountReviewPage();
+    await flush();
+
+    // Must not claim "not set up" when the check itself failed.
+    expect(view.container.textContent).not.toContain(t("review.aiSetupUnavailable", { profile: "default" }));
+    expect(view.container.textContent).toContain(t("review.aiSetupCheckFailed", { message: "network error" }));
+
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue(AI_READY_STATUS);
+    act(() => { view.buttonWithText(t("review.aiSetupRetry"))?.click(); });
+    await flush();
+
+    expect(view.buttonWithText(t("review.aiSuggest"))).toBeTruthy();
+
+    view.unmount();
+  });
+
   it("lists suggestions and lets the user accept one via the existing manual-cut endpoint", async () => {
     vi.mocked(suggestCutsAI).mockResolvedValue({
       ok: true,

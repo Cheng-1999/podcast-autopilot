@@ -97,6 +97,8 @@ export const ReviewPage: React.FC = () => {
     data: aiStatus,
     isLoading: aiStatusLoading,
     isFetching: aiStatusFetching,
+    isError: aiStatusIsError,
+    error: aiStatusError,
     refetch: recheckAiStatus,
   } = useQuery<AISuggestStatus>({
     queryKey: ["ai-suggest-status", episodeProfile],
@@ -104,6 +106,24 @@ export const ReviewPage: React.FC = () => {
     enabled: Boolean(episodeProfile),
   });
   const aiReady = Boolean(aiStatus?.configured && aiStatus?.executable_available);
+
+  // Localized, actionable setup guidance derived from the status flags rather
+  // than the raw (English, backend-authored) `reasons` strings, which are
+  // still shown underneath as supplementary technical detail.
+  const aiSetupInstructions = useMemo(() => {
+    if (!aiStatus) return [];
+    const items: string[] = [];
+    if (!aiStatus.profile_config_found) {
+      items.push(t("review.aiSetupMissingProfile", { profile: episodeProfile }));
+    }
+    if (aiStatus.profile_config_found && !aiStatus.configured) {
+      items.push(t("review.aiSetupMissingCommand", { profile: episodeProfile }));
+    }
+    if (aiStatus.configured && !aiStatus.executable_available) {
+      items.push(t("review.aiSetupMissingExecutable"));
+    }
+    return items;
+  }, [aiStatus, episodeProfile, t]);
 
   const [localItems, setLocalItems] = useState<PlanItem[]>([]);
   const [baselineItems, setBaselineItems] = useState<PlanItem[]>([]);
@@ -550,6 +570,17 @@ export const ReviewPage: React.FC = () => {
       >
         {aiStatusLoading ? (
           <div style={{ color: "var(--text-muted)" }}>{t("review.aiSetupChecking")}</div>
+        ) : aiStatusIsError ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              <span style={{ color: "var(--semantic-red)" }}>
+                {t("review.aiSetupCheckFailed", { message: aiStatusError?.message ?? String(aiStatusError) })}
+              </span>
+              <button type="button" className="dense-btn" onClick={() => recheckAiStatus()} disabled={aiStatusFetching}>
+                {aiStatusFetching ? t("review.aiSetupRechecking") : t("review.aiSetupRetry")}
+              </button>
+            </div>
+          </div>
         ) : !aiReady ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
             <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
@@ -560,12 +591,22 @@ export const ReviewPage: React.FC = () => {
                 {aiStatusFetching ? t("review.aiSetupRechecking") : t("review.aiSetupRecheck")}
               </button>
             </div>
-            {aiStatus && aiStatus.reasons.length > 0 && (
-              <ul style={{ margin: 0, paddingLeft: "18px", color: "var(--text-muted)", fontSize: "var(--font-size-xs)" }}>
-                {aiStatus.reasons.map((reason, i) => (
-                  <li key={i}>{reason}</li>
+            {aiSetupInstructions.length > 0 && (
+              <ul style={{ margin: 0, paddingLeft: "18px", color: "var(--text-primary)", fontSize: "var(--font-size-xs)" }}>
+                {aiSetupInstructions.map((instruction, i) => (
+                  <li key={i}>{instruction}</li>
                 ))}
               </ul>
+            )}
+            {aiStatus && aiStatus.reasons.length > 0 && (
+              <div style={{ fontSize: "var(--font-size-xs)", color: "var(--text-muted)" }}>
+                <div>{t("review.aiSetupDetailsLabel")}</div>
+                <ul style={{ margin: 0, paddingLeft: "18px" }}>
+                  {aiStatus.reasons.map((reason, i) => (
+                    <li key={i}>{reason}</li>
+                  ))}
+                </ul>
+              </div>
             )}
           </div>
         ) : (
