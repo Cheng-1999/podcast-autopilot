@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { computeSecondsRemoved, computeEnabledFillerCount, computeSnippetRange } from "../src/lib/planMath";
+import { computeSecondsRemoved, computeEnabledFillerCount, computeEnabledRepeatCount, computeSnippetRange } from "../src/lib/planMath";
 import type { PlanItem } from "../src/api/types";
 
 const fixture: PlanItem[] = [
@@ -35,6 +35,19 @@ describe("computeEnabledFillerCount", () => {
   it("updates when a filler is toggled", () => {
     const toggled = fixture.map((it) => (it.id === "filler-2" ? { ...it, enabled: true } : it));
     expect(computeEnabledFillerCount(toggled)).toBe(2);
+  });
+});
+
+describe("repeat proposal accounting", () => {
+  it("counts only enabled repeats and includes their removal duration", () => {
+    const repeat: PlanItem = { id: "repeat-1", kind: "repeat", start: 8, end: 11, reason: "retake", enabled: false };
+    const disabled = [...fixture, repeat];
+    const enabled = [...fixture, { ...repeat, enabled: true }];
+    expect(computeEnabledRepeatCount(disabled)).toBe(0);
+    expect(computeEnabledRepeatCount(enabled)).toBe(1);
+    expect(computeEnabledFillerCount(enabled)).toBe(1);
+    expect(computeSecondsRemoved(enabled)).toBeCloseTo(computeSecondsRemoved(disabled) + 3);
+    expect(computeEnabledRepeatCount([])).toBe(0);
   });
 });
 

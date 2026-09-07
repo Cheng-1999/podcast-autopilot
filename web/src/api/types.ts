@@ -102,7 +102,7 @@ export interface RunRequestBody {
   skip?: string[];
 }
 
-export type PlanItemKind = "keep" | "cut" | "fade" | "filler" | "clip";
+export type PlanItemKind = "keep" | "cut" | "fade" | "filler" | "repeat" | "clip";
 
 export interface PlanItem {
   id: string;

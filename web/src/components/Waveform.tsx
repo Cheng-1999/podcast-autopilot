@@ -15,6 +15,7 @@ interface WaveformProps {
 const KIND_COLOR: Record<string, string> = {
   cut: "229, 72, 77",
   filler: "245, 165, 36",
+  repeat: "245, 165, 36",
   clip: "76, 141, 255",
 };
 

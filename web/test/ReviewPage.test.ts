@@ -12,6 +12,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { LocaleContext, getMessage, interpolate } from "../src/i18n";
 import type { MessageKey } from "../src/i18n/messages";
+import { SUPPORTED_LOCALES, type Locale } from "../src/i18n/types";
 import { ReviewPage } from "../src/pages/ReviewPage";
 import type { EpisodeDetail, PlanResponse } from "../src/api/types";
 
@@ -35,7 +36,7 @@ vi.mock("../src/api/client", () => ({
   parseReapplyOptions: vi.fn(() => ({ profile: undefined, model: undefined })),
 }));
 
-import { fetchEpisode, fetchPlan, fetchTranscript, fetchPeaks, addManualCut, suggestCutsAI } from "../src/api/client";
+import { fetchEpisode, fetchPlan, fetchTranscript, fetchPeaks, addManualCut, suggestCutsAI, putPlan } from "../src/api/client";
 
 function t(key: MessageKey, params?: Record<string, string | number>) {
   return interpolate(getMessage("en", key), params);
@@ -58,12 +59,12 @@ const PLAN: PlanResponse = {
   items: [{ id: "keep-0001", kind: "keep", start: 0, end: 60, reason: "identity", enabled: true }],
 };
 
-function mountReviewPage() {
+function mountReviewPage(locale: Locale = "en") {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = ReactDOM.createRoot(container);
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const localeValue = { locale: "en" as const, setLocale: () => {}, t };
+  const localeValue = { locale, setLocale: () => {}, t: (key: MessageKey, params?: Record<string, string | number>) => interpolate(getMessage(locale, key), params) };
 
   act(() => {
     root.render(
@@ -100,6 +101,43 @@ async function flush() {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   }
 }
+
+describe("ReviewPage repeat proposals", () => {
+  afterEach(() => { vi.clearAllMocks(); });
+
+  it.each(SUPPORTED_LOCALES)("labels, toggles, summarizes, and saves repeats in %s", async (locale) => {
+    vi.mocked(fetchEpisode).mockResolvedValue(EPISODE);
+    vi.mocked(fetchPlan).mockResolvedValue({ ...PLAN, items: [...PLAN.items,
+      { id: "repeat-0001", kind: "repeat", start: 5, end: 8, reason: "Similar to later take", enabled: false },
+    ] });
+    vi.mocked(fetchTranscript).mockResolvedValue({ language: "en", duration: 60, segments: [] });
+    vi.mocked(fetchPeaks).mockResolvedValue({ wav_sha256: "abc", buckets: 0, peaks: [] });
+    vi.mocked(putPlan).mockResolvedValue({ ok: true });
+    const view = mountReviewPage(locale);
+    try {
+      await flush();
+      const toggle = view.container.querySelector<HTMLInputElement>('[data-testid="item-toggle-repeat-0001"]')!;
+      const row = toggle.closest("tr")!;
+      expect(row.textContent).toContain(getMessage(locale, "review.repeat"));
+      expect(row.textContent).toContain("Similar to later take");
+      expect(toggle.checked).toBe(false);
+      const summary = (count: number) => interpolate(getMessage(locale, "review.repeatSummary"), { count });
+      expect(view.container.textContent).toContain(summary(0));
+      act(() => { toggle.click(); });
+      expect(toggle.checked).toBe(true);
+      expect(view.container.textContent).toContain(summary(1));
+      expect(view.container.textContent).toContain(interpolate(getMessage(locale, "review.fillerSummary"), { count: 0, seconds: "3.0", duration: "01:00.0" }));
+      act(() => { view.container.querySelector<HTMLButtonElement>('[data-testid="save-plan-button"]')!.click(); });
+      await flush();
+      expect(putPlan).toHaveBeenLastCalledWith("ep1", "part1", [
+        { id: "keep-0001", enabled: true }, { id: "repeat-0001", enabled: true },
+      ]);
+      act(() => { toggle.click(); });
+      expect(toggle.checked).toBe(false);
+      expect(view.container.textContent).toContain(summary(0));
+    } finally { view.unmount(); }
+  });
+});
 
 describe("ReviewPage manual cut", () => {
   beforeEach(() => {

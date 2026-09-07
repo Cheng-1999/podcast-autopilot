@@ -127,7 +127,7 @@ const zhTW: Record<MessageKey, string> = {
   "review.failed": "檢視失敗（422）：",
   "review.saveApply": "儲存並套用",
   "review.cut": "剪除",
-  "review.filler": "贅字",
+  "review.filler": "贅字", "review.repeat": "重複語句", "review.repeatSummary": "啟用重複語句：{{count}}",
   "review.clip": "片段候選",
   "review.zoom": "捲動縮放 · 拖曳平移",
   "review.play": "播放",

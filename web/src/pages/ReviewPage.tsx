@@ -17,7 +17,7 @@ import type { EpisodeDetail, PlanItem, PlanResponse, TranscriptResponse, PeaksRe
 import { Waveform } from "../components/Waveform";
 import { ItemList } from "../components/ItemList";
 import { TranscriptPane } from "../components/TranscriptPane";
-import { computeSecondsRemoved, computeEnabledFillerCount, computeSnippetRange } from "../lib/planMath";
+import { computeSecondsRemoved, computeEnabledFillerCount, computeEnabledRepeatCount, computeSnippetRange } from "../lib/planMath";
 import { formatTimeTenths, formatDecimal } from "../lib/format";
 import { registerNavigationGuard, confirmNavigation } from "../lib/navigationGuard";
 import { useLocale } from "../i18n";
@@ -122,6 +122,8 @@ export const ReviewPage: React.FC = () => {
   const duration = plan?.source.duration ?? 0;
   const secondsRemoved = useMemo(() => computeSecondsRemoved(localItems), [localItems]);
   const fillerCount = useMemo(() => computeEnabledFillerCount(localItems), [localItems]);
+
+  const repeatCount = useMemo(() => computeEnabledRepeatCount(localItems), [localItems]);
 
   const knownIds = useMemo(() => new Set(localItems.map((it) => it.id)), [localItems]);
   const errorsByItemId = useMemo(() => extractErrorsByItemId(errors, knownIds), [errors, knownIds]);
@@ -439,7 +441,7 @@ export const ReviewPage: React.FC = () => {
         }}
       >
         <div className="mono tabular-nums" style={{ color: "var(--text-primary)" }}>
-          {t("review.fillerSummary", { count: fillerCount, seconds: formatDecimal(secondsRemoved, locale, 1), duration: formatTimeTenths(duration, locale) })}
+          {t("review.repeatSummary", { count: repeatCount })} · {t("review.fillerSummary", { count: fillerCount, seconds: formatDecimal(secondsRemoved, locale, 1), duration: formatTimeTenths(duration, locale) })}
         </div>
         <div style={{ display: "flex", gap: "6px" }}>
           <button type="button" data-testid="save-plan-button" className="dense-btn" disabled={!dirty || saveState === "saving"} onClick={doSave}>
@@ -497,6 +499,7 @@ export const ReviewPage: React.FC = () => {
           )}
           <span><span style={{ color: "rgb(229,72,77)" }}>■</span> {t("review.legendCut")}</span>
           <span><span style={{ color: "rgb(245,165,36)" }}>■</span> {t("review.legendFiller")}</span>
+          <span><span style={{ color: "rgb(245,165,36)" }}>■</span> {t("review.repeat")}</span>
           <span><span style={{ color: "rgb(76,141,255)" }}>▢</span> {t("review.legendClip")}</span>
           <span>▢ {t("review.legendDisabled")}</span>
           <span style={{ marginLeft: "auto" }}>{t("review.zoom")}</span>

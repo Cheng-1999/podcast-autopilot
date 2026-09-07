@@ -151,7 +151,7 @@ const en = {
   "review.failed": "Review failed (422):",
   "review.saveApply": "Save and reapply",
   "review.cut": "Cut",
-  "review.filler": "Filler",
+  "review.filler": "Filler", "review.repeat": "Repeat", "review.repeatSummary": "Enabled repeats: {{count}}",
   "review.clip": "Clip candidate",
   "review.zoom": "Scroll to zoom · drag to pan",
   "review.play": "Play",
