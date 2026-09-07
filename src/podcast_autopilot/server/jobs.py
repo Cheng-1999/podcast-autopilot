@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextvars
+from contextlib import contextmanager
 import queue
 import sys
 import threading
@@ -289,6 +290,7 @@ class JobManager:
         self._queue: "queue.Queue[str]" = queue.Queue()
         self._lock = threading.Lock()
         self._deleting: set[str] = set()
+        self._editing: set[str] = set()
         # Episodes whose job timed out but whose worker thread is still
         # alive in the background (Python cannot forcibly kill a thread
         # blocked in a native call). Kept "busy" until that thread actually
@@ -369,7 +371,20 @@ class JobManager:
         be writing its output (see `_abandoned_episodes`)."""
         if self._active_job_for_episode_locked(episode_id) is not None:
             return True
-        return episode_id in self._abandoned_episodes
+        return episode_id in self._abandoned_episodes or episode_id in self._editing
+
+    @contextmanager
+    def edit_episode(self, episode_id: str):
+        """Reserve an episode against jobs, deletion and other editor writes."""
+        with self._lock:
+            if episode_id in self._deleting or self._episode_busy_locked(episode_id):
+                raise EpisodeBusyError(episode_id)
+            self._editing.add(episode_id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._editing.discard(episode_id)
 
     def begin_delete(self, episode_id: str) -> bool:
         """Atomically check for an active (or abandoned-but-still-running)
@@ -566,7 +581,12 @@ def _run_clips_job(job: Job) -> None:
         t1 = time.monotonic()
         clips_dir = part_dir / "clips"
         clips_dir.mkdir(parents=True, exist_ok=True)
+        total = len(candidates)
         for idx, c in enumerate(candidates, start=1):
             clips_mod.render_clip(audio_path, c["start"], c["end"], clips_dir / f"{idx}.mp3", job.config)
             clips_mod.write_clip_srt(data["segments"], c["start"], c["end"], clips_dir / f"{idx}.srt")
+            job.add_event(
+                "progress", stage="render", part=job.part_id,
+                progress=(idx / total) if total else None, current=idx, total=total,
+            )
         job.add_event("finished", stage="render", part=job.part_id, elapsed=time.monotonic() - t1)

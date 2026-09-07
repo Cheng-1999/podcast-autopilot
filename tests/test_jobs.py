@@ -338,3 +338,63 @@ def test_progress_event_round_trips_through_events_from_and_sse(tmp_path):
     assert payload["progress"] == 0.42
     assert payload["current"] == 3
     assert payload["total"] == 7
+
+
+def test_render_clips_job_emits_one_progress_event_per_clip(tmp_path, monkeypatch):
+    """T-0026-P3: a batch of 12 clips rendering sequentially gave a single
+    started/finished pair for the whole stage, so a user watching clip 2 of
+    12 render saw no movement. Each `render_clip` call must now emit a
+    "progress" event with the task-1 schema (current/total/progress)."""
+    part_dir = tmp_path / "part1"
+    part_dir.mkdir()
+    (part_dir / "transcript.json").write_text("{}", encoding="utf-8")
+    audio_path = tmp_path / "clean.wav"
+    audio_path.write_bytes(b"fake-audio")
+
+    candidates = [{"start": 0.0, "end": 1.0}, {"start": 1.0, "end": 2.0}, {"start": 2.0, "end": 3.0}]
+    fake_data = {"segments": []}
+
+    monkeypatch.setattr(jobs_mod.transcribe_mod, "load_transcript", lambda path: fake_data)
+    monkeypatch.setattr(jobs_mod.clips_mod, "build_candidates", lambda data, config: candidates)
+    monkeypatch.setattr(jobs_mod.clips_mod, "rerank_with_llm", lambda cands, config: cands)
+    monkeypatch.setattr(jobs_mod.clips_mod, "write_clips_json", lambda *a, **k: None)
+    monkeypatch.setattr(jobs_mod.clips_mod, "write_clip_srt", lambda *a, **k: None)
+    monkeypatch.setattr(jobs_mod.probe_mod, "probe_audio", lambda path, config: {"duration": 3.0})
+    monkeypatch.setattr(jobs_mod.audit_mod, "sha256_of_file", lambda path: "deadbeef")
+
+    render_calls: list[tuple] = []
+
+    def fake_render_clip(audio, start, end, output_path, config):
+        render_calls.append((start, end))
+        return output_path
+
+    monkeypatch.setattr(jobs_mod.clips_mod, "render_clip", fake_render_clip)
+
+    job = jobs_mod.Job(
+        "job1", "ep1", kind="clips", out_dir=tmp_path,
+        part_id="part1", part_dir=part_dir, render=True, audio_path=audio_path,
+    )
+    heartbeats: list = []
+    orig_add_event = job.add_event
+
+    def spying_add_event(*args, **kwargs):
+        orig_add_event(*args, **kwargs)
+        heartbeats.append(job.last_activity_at)
+
+    monkeypatch.setattr(job, "add_event", spying_add_event)
+
+    jobs_mod._run_clips_job(job)
+
+    assert len(render_calls) == 3
+    progress_events = [e for e in job.events_from(0) if e.event == "progress" and e.stage == "render"]
+    assert len(progress_events) == 3
+    for idx, evt in enumerate(progress_events, start=1):
+        assert evt.current == idx
+        assert evt.total == 3
+        assert evt.progress == pytest.approx(idx / 3)
+        assert evt.part == "part1"
+
+    # last_activity_at must have advanced across the per-clip progress events,
+    # not just once at started/finished.
+    assert len(heartbeats) >= 5  # started(clips) + finished(clips) + started(render) + 3x progress + finished(render)
+    assert all(later >= earlier for earlier, later in zip(heartbeats, heartbeats[1:]))
