@@ -46,10 +46,20 @@ def _carve_filler_cuts(
     by the cursor-clamped subtraction below, which never emits a negative
     length or duplicate segment.
     """
+    # Sort by the *padded* cut start (item.start - pad_start), not the raw
+    # plan start: containment is judged on original bounds, but the order in
+    # which cuts are carved must reflect where they'll actually land once
+    # padding is applied. Otherwise a later-starting filler whose padding
+    # pulls its cut earlier than an already-processed item's cut can retain
+    # audio between the two that was supposed to be removed (T-0023-P2-F2
+    # review finding): keep [0,10], repeat [2,2.1], filler [2.15,2.3] with
+    # start padding 0.2 -- sorting by raw start processes the repeat first
+    # and locks in a [0,2) segment before the filler's padded start (1.95)
+    # is even considered.
     enabled = sorted(
         [(f, padding_start_s, padding_end_s) for f in filler_items if f.enabled]
         + [(u, 0.0, 0.0) for u in (unpadded_items or []) if u.enabled],
-        key=lambda pair: pair[0].start,
+        key=lambda pair: pair[0].start - pair[1],
     )
     segments: list[_RenderSegment] = []
     for keep in sorted(keep_items, key=lambda it: it.start):

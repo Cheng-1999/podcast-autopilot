@@ -166,6 +166,23 @@ def test_apply_plan_carves_an_enabled_repeat_item(tmp_path):
     assert info["duration"] < 5.8
 
 
+def test_carve_filler_cuts_mixed_repeat_and_padded_filler_retracts_shared_span():
+    # Regression for T-0023-P2-F2 review finding: keep [0,10], enabled repeat
+    # [2,2.1] (unpadded), filler [2.15,2.3] with start padding 0.2. Sorting by
+    # each item's raw (unpadded) start processes the repeat first and locks in
+    # a [0,2) segment before the filler's *padded* start (2.15-0.2=1.95) is
+    # considered, silently retaining the [1.95,2) span that should be cut.
+    keep = [PlanItem(id="a", kind="keep", start=0.0, end=10.0)]
+    repeat = [PlanItem(id="repeat-0001", kind="repeat", start=2.0, end=2.1, enabled=True)]
+    filler = [PlanItem(id="filler-0001", kind="filler", start=2.15, end=2.3, enabled=True)]
+    segments = _carve_filler_cuts(
+        keep, filler, padding_start_s=0.2, padding_end_s=0.0, unpadded_items=repeat
+    )
+    assert len(segments) == 2
+    assert (segments[0].start, round(segments[0].end, 3)) == (0.0, 1.95)
+    assert (round(segments[1].start, 3), segments[1].end) == (2.3, 10.0)
+
+
 def test_apply_plan_no_enabled_keeps_fallback_renders_full_audio(tmp_path):
     from podcast_autopilot.apply import apply_plan
     from podcast_autopilot.audit import sha256_of_file
