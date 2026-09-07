@@ -415,6 +415,28 @@ def test_add_manual_cut_persists_and_rejects_overlap(client):
     assert invalid_resp.status_code == 422
 
 
+def test_run_rejects_invalid_profile_name(client):
+    """Regression: /run resolved `profile` straight into
+    `_resolve_profile_config_path` without the same validation the status
+    endpoint applies, so `../outside` could select a YAML file outside
+    `profiles/`."""
+    c, _root = client
+    resp = c.post("/api/episodes/episode.example/run", json={"profile": "../secrets"})
+    assert resp.status_code == 400
+
+
+def test_ai_suggest_cuts_rejects_invalid_profile_name(client):
+    c, _root = client
+    run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    _wait_for_job(c, run_resp.json()["id"])
+
+    resp = c.post(
+        "/api/episodes/episode.example/parts/part1/plan/ai-suggest",
+        json={"profile": "../secrets"},
+    )
+    assert resp.status_code == 400
+
+
 def test_ai_suggest_cuts_rejects_when_not_configured(client):
     c, root = client
     run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})

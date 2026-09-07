@@ -132,6 +132,11 @@ def _validate_ai_suggest_command(command: object) -> list[str] | None:
             raise AISuggestConfigError(
                 f"ai_suggest.command entries must be strings; got an entry of type {type(entry).__name__}"
             )
+        if "\x00" in entry:
+            # subprocess.run raises an uncaught ValueError on an embedded NUL
+            # (outside ai_suggest.py's controlled AISuggestError handlers) --
+            # reject it here instead, before it ever reaches a launch attempt.
+            raise AISuggestConfigError("ai_suggest.command entries must not contain NUL characters")
         validated.append(entry)
     if not validated[0].strip():
         raise AISuggestConfigError("ai_suggest.command's first entry (the executable) must be a nonempty string")

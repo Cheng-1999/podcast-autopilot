@@ -106,7 +106,10 @@ def run_ai_suggest(
         raise AISuggestError(f"AI CLI failed to launch ({executable!r}): {exc.__class__.__name__}") from exc
 
     if proc.returncode != 0:
-        raise AISuggestError(f"AI CLI exited {proc.returncode}: {proc.stderr[:500]}")
+        # Never echo stderr: a CLI rejecting a malformed argv entry (e.g. a
+        # bad "--api-key SECRET" flag) can echo that value back, and this
+        # message reaches the ai-suggest endpoint's HTTP error response.
+        raise AISuggestError(f"AI CLI exited {proc.returncode}")
 
     raw = _extract_json_array(proc.stdout)[:MAX_SUGGESTIONS]
     suggestions: list[CutSuggestion] = []

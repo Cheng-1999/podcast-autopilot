@@ -42,6 +42,13 @@ def _job_manager(request: Request) -> JobManager:
     return request.app.state.job_manager
 
 
+def _require_valid_profile_name(profile: str) -> None:
+    """Reject a profile name that could escape `profiles/` via path
+    traversal (e.g. `../outside`) before it reaches `_resolve_profile_config_path`."""
+    if not media_mod._is_safe_segment(profile):
+        raise HTTPException(400, f"invalid profile name: {profile!r}")
+
+
 def _project_root(request: Request) -> Path:
     return request.app.state.project_root
 
@@ -300,6 +307,7 @@ def run_episode(episode_id: str, body: RunRequest, request: Request) -> dict:
     if unknown:
         raise HTTPException(422, f"unknown skip stage(s): {sorted(unknown)}; valid stages are {run_mod.ALL_STAGES}")
 
+    _require_valid_profile_name(body.profile)
     profile_config_path = cli_mod._resolve_profile_config_path(body.profile, base_dir=project_root)
     try:
         config = load_config(profile_config_path)
@@ -575,6 +583,7 @@ def ai_suggest_cuts(episode_id: str, part_id: str, body: AISuggestRequest, reque
     if not clean_wav.is_file():
         raise HTTPException(404, "clean audio not found; run the pipeline first")
 
+    _require_valid_profile_name(body.profile)
     profile_config_path = cli_mod._resolve_profile_config_path(body.profile, base_dir=project_root)
     try:
         config = load_config(profile_config_path)
@@ -625,8 +634,7 @@ def ai_suggest_status(request: Request, profile: str = "default") -> dict:
     Never shells out to the configured CLI, so this cannot confirm the CLI is
     authenticated or that inference will actually succeed -- only that setup
     looks sane before a transcript is ever sent."""
-    if not media_mod._is_safe_segment(profile):
-        raise HTTPException(400, f"invalid profile name: {profile!r}")
+    _require_valid_profile_name(profile)
 
     project_root = _project_root(request)
     profile_config_path = cli_mod._resolve_profile_config_path(profile, base_dir=project_root)

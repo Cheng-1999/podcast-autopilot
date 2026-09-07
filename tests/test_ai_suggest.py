@@ -107,6 +107,21 @@ def test_run_ai_suggest_raises_on_nonzero_exit(monkeypatch):
         run_ai_suggest(["fake-cli"], "prompt")
 
 
+def test_run_ai_suggest_nonzero_exit_never_includes_stderr(monkeypatch):
+    """A CLI rejecting a malformed argv entry (e.g. a bad `--api-key SECRET`
+    flag) can echo that value back on stderr; this error reaches the
+    ai-suggest endpoint's HTTP response, so stderr must never appear in it."""
+    secret = "sk-super-secret-value"
+
+    def fake_run(command, input, capture_output, text, encoding, timeout):
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr=f"error: rejected --api-key={secret}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(AISuggestError) as excinfo:
+        run_ai_suggest(["fake-cli"], "prompt")
+    assert secret not in str(excinfo.value)
+
+
 def test_run_ai_suggest_raises_when_no_json_array_found(monkeypatch):
     def fake_run(command, input, capture_output, text, encoding, timeout):
         return subprocess.CompletedProcess(command, 0, stdout="I don't see anything worth cutting.", stderr="")

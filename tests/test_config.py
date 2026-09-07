@@ -122,6 +122,14 @@ def test_ai_suggest_block_rejects_non_mapping(tmp_path: Path):
         load_config(_write_config(tmp_path, {"ai_suggest": "claude -p"}))
 
 
+def test_ai_suggest_command_rejects_embedded_nul(tmp_path: Path):
+    """An embedded NUL would otherwise reach subprocess.run and raise an
+    uncaught ValueError outside ai_suggest.py's controlled AISuggestError
+    handlers; it must be rejected at config-validation time instead."""
+    with pytest.raises(AISuggestConfigError):
+        load_config(_write_config(tmp_path, {"ai_suggest": {"command": ["claude\x00", "-p"]}}))
+
+
 def test_ai_suggest_command_error_never_echoes_the_configured_value(tmp_path: Path):
     """A malformed `command` may itself be (or contain) a credential, e.g. a
     mistyped bare string "cli --api-key SECRET"; the exception text -- which
