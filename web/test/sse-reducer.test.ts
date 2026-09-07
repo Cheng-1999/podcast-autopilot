@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   runStateReducer,
+  findActiveStage,
   INITIAL_RUN_STATE,
   type RunState,
 } from "../src/api/sse";
@@ -111,6 +112,67 @@ describe("runStateReducer", () => {
 
     expect(state.status).toBe("cancelled");
     expect(state.stages["part1"]["apply"].status).toBe("cancelled");
+  });
+
+  it("handles progress events: keeps status running and records fraction/current/total", () => {
+    let state = runStateReducer(INITIAL_RUN_STATE, {
+      type: "SSE_EVENT",
+      payload: { seq: 1, event: "started", stage: "render", part: "part1" },
+    });
+    expect(state.stages["part1"]["render"].status).toBe("running");
+
+    state = runStateReducer(state, {
+      type: "SSE_EVENT",
+      payload: { seq: 2, event: "progress", stage: "render", part: "part1", progress: 0.25, current: 3, total: 12 },
+    });
+
+    expect(state.stages["part1"]["render"]).toEqual({
+      status: "running",
+      elapsed: undefined,
+      progress: 0.25,
+      current: 3,
+      total: 12,
+      updatedAt: expect.any(Number),
+    });
+
+    // A later progress event without progress/current/total keeps the prior values.
+    state = runStateReducer(state, {
+      type: "SSE_EVENT",
+      payload: { seq: 3, event: "progress", stage: "render", part: "part1" },
+    });
+    expect(state.stages["part1"]["render"].progress).toBe(0.25);
+    expect(state.stages["part1"]["render"].current).toBe(3);
+    expect(state.stages["part1"]["render"].total).toBe(12);
+
+    // finished clears the substep -- a fresh stage lifecycle starts clean.
+    state = runStateReducer(state, {
+      type: "SSE_EVENT",
+      payload: { seq: 4, event: "finished", stage: "render", part: "part1", elapsed: 9.1 },
+    });
+    expect(state.stages["part1"]["render"].status).toBe("ran");
+    expect(state.stages["part1"]["render"].progress).toBeUndefined();
+  });
+
+  it("findActiveStage returns the most recently updated running stage", () => {
+    expect(findActiveStage({})).toBeNull();
+
+    let state = runStateReducer(INITIAL_RUN_STATE, {
+      type: "SSE_EVENT",
+      payload: { seq: 1, event: "started", stage: "transcribe", part: "part1" },
+    });
+    expect(findActiveStage(state.stages)).toEqual({ stage: "transcribe", progress: undefined, current: undefined, total: undefined });
+
+    state = runStateReducer(state, {
+      type: "SSE_EVENT",
+      payload: { seq: 2, event: "progress", stage: "transcribe", part: "part1", progress: 0.5 },
+    });
+    expect(findActiveStage(state.stages)).toEqual({ stage: "transcribe", progress: 0.5, current: null, total: null });
+
+    state = runStateReducer(state, {
+      type: "SSE_EVENT",
+      payload: { seq: 3, event: "finished", stage: "transcribe", part: "part1" },
+    });
+    expect(findActiveStage(state.stages)).toBeNull();
   });
 
   it("maintains at most 200 log entries", () => {

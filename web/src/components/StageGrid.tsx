@@ -56,7 +56,15 @@ export const StageGrid: React.FC<StageGridProps> = ({ parts, stagesState }) => {
 
   const renderCell = (stageInfo?: StageInfo, cellKey?: string) => {
     const isFlashing = cellKey ? flashingKeys[cellKey] : false;
-    const display = getStageDisplay(stageInfo?.status, stageInfo?.elapsed, t, locale);
+    const display = getStageDisplay(
+      stageInfo?.status,
+      stageInfo?.elapsed,
+      t,
+      locale,
+      stageInfo?.progress,
+      stageInfo?.current,
+      stageInfo?.total
+    );
 
     return (
       <td
@@ -89,6 +97,28 @@ export const StageGrid: React.FC<StageGridProps> = ({ parts, stagesState }) => {
           >
             {display.label}
           </span>
+          {display.progressFraction != null && (
+            <span
+              data-testid="stage-progress-bar"
+              style={{
+                display: "inline-block",
+                width: "32px",
+                height: "4px",
+                borderRadius: "2px",
+                backgroundColor: "var(--surface-elevated)",
+                overflow: "hidden",
+              }}
+            >
+              <span
+                style={{
+                  display: "block",
+                  height: "100%",
+                  width: `${Math.max(0, Math.min(100, Math.round(display.progressFraction * 100)))}%`,
+                  backgroundColor: "var(--semantic-blue)",
+                }}
+              />
+            </span>
+          )}
         </div>
       </td>
     );

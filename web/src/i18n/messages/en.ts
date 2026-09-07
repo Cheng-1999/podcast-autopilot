@@ -1,6 +1,7 @@
 // Canonical catalog: the source of truth for MessageKey. Every other locale's
 // catalog is a Partial of this shape -- a key missing there falls back to here.
 const en = {
+  ...editorEn,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "DASHBOARD",
   "nav.episodes": "Episodes",
@@ -125,6 +126,8 @@ const en = {
   "stage.status.skipped": "skipped",
   "stage.status.failed": "failed",
   "stage.status.cancelled": "cancelled",
+  "stage.status.runningPercent": "{{percent}}%",
+  "stage.status.runningCount": "{{current}}/{{total}}",
   "log.heading": "Live log output",
   "log.lines": "({{count}}/200 lines)",
   "log.pause": "PAUSED ON HOVER",
@@ -250,3 +253,4 @@ const en = {
 export default en;
 
 export type MessageKey = keyof typeof en;
+import { editorEn } from "../../editor/messages";

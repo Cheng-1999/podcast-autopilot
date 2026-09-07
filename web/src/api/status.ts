@@ -64,15 +64,34 @@ export function getStageDisplay(
   status: string | null | undefined,
   elapsed?: number | null,
   translate?: Translate,
-  locale = "en"
-): { label: string; color: SemanticColor } {
+  locale = "en",
+  progress?: number | null,
+  current?: number | null,
+  total?: number | null
+): { label: string; color: SemanticColor; progressFraction?: number | null } {
   const hasElapsed = elapsed !== undefined && elapsed !== null;
   const label = (key: MessageKey, fallback: string, params?: Record<string, string | number>) =>
     translate ? translate(key, params) : fallback;
 
   switch (status) {
-    case "running":
+    case "running": {
+      if (typeof progress === "number") {
+        const percent = Math.max(0, Math.min(100, Math.round(progress * 100)));
+        return {
+          label: label("stage.status.runningPercent", `${percent}%`, { percent }),
+          color: "blue",
+          progressFraction: progress,
+        };
+      }
+      if (typeof current === "number" && typeof total === "number" && total > 0) {
+        return {
+          label: label("stage.status.runningCount", `${current}/${total}`, { current, total }),
+          color: "blue",
+          progressFraction: current / total,
+        };
+      }
       return { label: label("stage.status.running", DEFAULT_STAGE_LABELS.running), color: "blue" };
+    }
     case "ran":
       return {
         label: hasElapsed

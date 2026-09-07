@@ -12,6 +12,9 @@ export type StageRunStatus =
 export interface StageInfo {
   status: StageRunStatus;
   elapsed?: number | null;
+  progress?: number | null;
+  current?: number | null;
+  total?: number | null;
   updatedAt?: number;
 }
 
@@ -57,6 +60,34 @@ export const ALL_PART_STAGES = [
 ] as const;
 
 export const ALL_PIPELINE_STAGES = [...ALL_PART_STAGES, "assemble"] as const;
+
+export interface ActiveStageInfo {
+  stage: string;
+  progress?: number | null;
+  current?: number | null;
+  total?: number | null;
+}
+
+/** The most recently updated "running" stage across all parts, if any --
+ * used to show a substep/percent next to the whole-job elapsed counter. */
+export function findActiveStage(stages: RunState["stages"]): ActiveStageInfo | null {
+  let bestStage: string | null = null;
+  let bestInfo: StageInfo | null = null;
+  let bestUpdatedAt = -1;
+  for (const partStages of Object.values(stages)) {
+    for (const [stageName, info] of Object.entries(partStages)) {
+      if (info.status !== "running") continue;
+      const updatedAt = info.updatedAt ?? 0;
+      if (updatedAt >= bestUpdatedAt) {
+        bestStage = stageName;
+        bestInfo = info;
+        bestUpdatedAt = updatedAt;
+      }
+    }
+  }
+  if (!bestStage || !bestInfo) return null;
+  return { stage: bestStage, progress: bestInfo.progress, current: bestInfo.current, total: bestInfo.total };
+}
 
 export function runStateReducer(state: RunState, action: RunAction): RunState {
   switch (action.type) {
@@ -189,15 +220,41 @@ export function runStateReducer(state: RunState, action: RunAction): RunState {
         };
       }
 
-      // Stage events: started, finished, cached, skipped
+      // Stage events: started, finished, cached, skipped, progress
       if (
         eventName === "started" ||
         eventName === "finished" ||
         eventName === "cached" ||
-        eventName === "skipped"
+        eventName === "skipped" ||
+        eventName === "progress"
       ) {
         const stageName = evt.stage || "";
         const partKey = evt.part || (stageName === "assemble" ? "__assemble__" : "unknown");
+        const currentPartStages = state.stages[partKey] || {};
+        const existing = currentPartStages[stageName];
+
+        if (eventName === "progress") {
+          // Sub-progress within a running stage -- does not itself claim the
+          // stage started or finished, so status stays/becomes "running".
+          const updatedPartStages = {
+            ...currentPartStages,
+            [stageName]: {
+              status: "running" as StageRunStatus,
+              elapsed: existing?.elapsed,
+              progress: evt.progress !== undefined ? evt.progress : existing?.progress ?? null,
+              current: evt.current !== undefined ? evt.current : existing?.current ?? null,
+              total: evt.total !== undefined ? evt.total : existing?.total ?? null,
+              updatedAt: Date.now(),
+            },
+          };
+          return {
+            ...state,
+            stages: {
+              ...state.stages,
+              [partKey]: updatedPartStages,
+            },
+          };
+        }
 
         let nextStatus: StageRunStatus = "pending";
         if (eventName === "started") nextStatus = "running";
@@ -205,12 +262,11 @@ export function runStateReducer(state: RunState, action: RunAction): RunState {
         else if (eventName === "cached") nextStatus = "cached";
         else if (eventName === "skipped") nextStatus = "skipped";
 
-        const currentPartStages = state.stages[partKey] || {};
         const updatedPartStages = {
           ...currentPartStages,
           [stageName]: {
             status: nextStatus,
-            elapsed: evt.elapsed !== undefined ? evt.elapsed : currentPartStages[stageName]?.elapsed,
+            elapsed: evt.elapsed !== undefined ? evt.elapsed : existing?.elapsed,
             updatedAt: Date.now(),
           },
         };

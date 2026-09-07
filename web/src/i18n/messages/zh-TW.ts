@@ -2,6 +2,7 @@ import en, { type MessageKey } from "./en";
 
 const zhTW: Record<MessageKey, string> = {
   ...en,
+  ...editorZhTW,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "儀表板",
   "nav.episodes": "集數",
@@ -101,6 +102,8 @@ const zhTW: Record<MessageKey, string> = {
   "stage.status.skipped": "已跳過",
   "stage.status.failed": "失敗",
   "stage.status.cancelled": "已取消",
+  "stage.status.runningPercent": "{{percent}}%",
+  "stage.status.runningCount": "第 {{current}}/{{total}} 項",
   "log.heading": "即時日誌輸出",
   "log.lines": "（{{count}}/200 行）",
   "log.pause": "游標停留時暫停",
@@ -203,3 +206,4 @@ const zhTW: Record<MessageKey, string> = {
 };
 
 export default zhTW;
+import { editorZhTW } from "../../editor/messages";

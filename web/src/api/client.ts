@@ -263,6 +263,7 @@ export function createJobEventSource(
     "finished",
     "cached",
     "skipped",
+    "progress",
   ];
 
   for (const ev of knownEvents) {

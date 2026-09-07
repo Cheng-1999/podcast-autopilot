@@ -76,6 +76,9 @@ export interface JobEventPayload {
   part?: string | null;
   elapsed?: number;
   message?: string;
+  progress?: number | null;
+  current?: number | null;
+  total?: number | null;
   ts?: number;
 }
 

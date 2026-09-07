@@ -1,13 +1,15 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useReducer, useRef, useState } from "react";
 import { Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { fetchHealth, fetchEpisodes } from "./api/client";
+import { fetchHealth, fetchEpisodes, createJobEventSource } from "./api/client";
+import { runStateReducer, INITIAL_RUN_STATE, findActiveStage } from "./api/sse";
 import { StatusBar } from "./components/StatusBar";
 import { EpisodesPage } from "./pages/EpisodesPage";
 import { EpisodeDetailPage } from "./pages/EpisodeDetailPage";
 import { NewEpisodePage } from "./pages/NewEpisodePage";
 import { ClipsPage } from "./pages/ClipsPage";
 import { ReviewPage } from "./pages/ReviewPage";
+import { AudioEditorPage } from "./editor/AudioEditorPage";
 import { DeliverablesPage } from "./pages/DeliverablesPage";
 import { confirmNavigation } from "./lib/navigationGuard";
 import { TourOverlay } from "./tour/TourOverlay";
@@ -35,12 +37,49 @@ export const App: React.FC = () => {
   });
 
   const activeEpisode = episodes?.find((e) => e.status === "running" && e.job_id);
+  const activeJobId = activeEpisode?.job_id ?? null;
+
+  // Lightweight SSE subscription purely to surface the active stage's
+  // percent/substep in the status bar -- independent of any per-episode
+  // SSE connection a detail page may hold for its own stage grid.
+  const [progressState, dispatchProgress] = useReducer(runStateReducer, INITIAL_RUN_STATE);
+  const connectedJobIdRef = useRef<string | null>(null);
+  const progressCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (connectedJobIdRef.current === activeJobId) return;
+    connectedJobIdRef.current = activeJobId;
+
+    if (progressCleanupRef.current) {
+      progressCleanupRef.current();
+      progressCleanupRef.current = null;
+    }
+    dispatchProgress({ type: "RESET", jobId: activeJobId });
+
+    if (!activeJobId) return;
+    const cleanup = createJobEventSource(activeJobId, (evt) => {
+      dispatchProgress({ type: "SSE_EVENT", payload: evt });
+    });
+    progressCleanupRef.current = cleanup;
+  }, [activeJobId]);
+
+  useEffect(() => {
+    return () => {
+      progressCleanupRef.current?.();
+    };
+  }, []);
+
+  const activeStage = findActiveStage(progressState.stages);
   const activeJob = activeEpisode
     ? {
         id: activeEpisode.job_id!,
         episodeId: activeEpisode.id,
         status: "running",
         startedAt: activeEpisode.last_run_time,
+        stage: activeStage?.stage ?? null,
+        stageProgress: activeStage?.progress ?? null,
+        stageCurrent: activeStage?.current ?? null,
+        stageTotal: activeStage?.total ?? null,
       }
     : null;
 
@@ -127,6 +166,7 @@ export const App: React.FC = () => {
           <Route path="/episodes/new" element={<NewEpisodePage />} />
           <Route path="/episodes/:id" element={<EpisodeDetailPage />} />
           <Route path="/episodes/:id/review" element={<ReviewPage />} />
+          <Route path="/episodes/:id/editor" element={<AudioEditorPage />} />
           <Route path="/episodes/:id/clips" element={<ClipsPage />} />
           <Route path="/episodes/:id/deliverables" element={<DeliverablesPage />} />
           <Route path="*" element={<Navigate to="/episodes" replace />} />

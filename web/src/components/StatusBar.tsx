@@ -6,6 +6,7 @@ import { useLocale } from "../i18n";
 import { formatDecimal } from "../lib/format";
 import { useTourOptional } from "../tour/context";
 import { shutdownServer } from "../api/client";
+import { getStageDisplay } from "../api/status";
 
 interface StatusBarProps {
   health?: HealthResponse | null;
@@ -14,6 +15,10 @@ interface StatusBarProps {
     episodeId: string;
     status: string;
     startedAt?: number | null;
+    stage?: string | null;
+    stageProgress?: number | null;
+    stageCurrent?: number | null;
+    stageTotal?: number | null;
   } | null;
   onShutdown?: () => void;
 }
@@ -48,6 +53,21 @@ export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutd
     const timer = setInterval(update, 1000);
     return () => clearInterval(timer);
   }, [activeJob]);
+
+  const hasStageProgress =
+    activeJob?.stage &&
+    (activeJob.stageProgress != null || (activeJob.stageCurrent != null && activeJob.stageTotal != null));
+  const stageDisplay = hasStageProgress
+    ? getStageDisplay(
+        "running",
+        undefined,
+        t,
+        locale,
+        activeJob?.stageProgress,
+        activeJob?.stageCurrent,
+        activeJob?.stageTotal
+      )
+    : null;
 
   const ffmpegOk = health?.ffmpeg_ok ?? false;
   const models = health?.whisper_models || {};
@@ -131,6 +151,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutd
             <span className="mono" style={{ color: "var(--text-primary)" }}>
               {activeJob.episodeId}
             </span>
+            {stageDisplay && (
+              <span data-testid="status-bar-stage-progress" className="mono" style={{ color: "var(--semantic-blue)" }}>
+                {activeJob.stage} {stageDisplay.label}
+              </span>
+            )}
             <span className="mono" style={{ color: "var(--text-muted)" }}>
               +{elapsed}s
             </span>
