@@ -175,6 +175,14 @@ def words_from_transcript(data: dict) -> list[Word]:
     return words
 
 
+def segments_from_transcript(data: dict) -> list[Segment]:
+    """Rebuild `Segment` objects from a loaded transcript.json (see `redundancy.detect_repeats`)."""
+    return [
+        Segment(id=seg["id"], start=seg["start"], end=seg["end"], text=seg["text"])
+        for seg in data["segments"]
+    ]
+
+
 def _format_srt_timestamp(seconds: float) -> str:
     ms_total = max(0, round(seconds * 1000))
     hours, rem = divmod(ms_total, 3_600_000)

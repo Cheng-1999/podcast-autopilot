@@ -15,6 +15,7 @@ from . import clips as clips_mod
 from . import plan as plan_mod
 from . import probe as probe_mod
 from . import receipts as receipts_mod
+from . import redundancy as redundancy_mod
 from . import run as run_mod
 from . import transcribe as transcribe_mod
 from . import voice_chain as voice_chain_mod
@@ -211,6 +212,72 @@ def plan_fillers(
     typer.echo(f"PLAN-FILLERS OK: {len(candidates)} filler proposals (disabled) written to {plan_path}")
 
 
+@app.command("plan-repeats")
+def plan_repeats(
+    audio_path: Path = typer.Argument(..., exists=True, readable=True),
+    model: Optional[str] = typer.Option(None, "--model", help="small|medium|large-v3 (default: config.whisper_model_size, else small)"),
+    out_dir: Path = typer.Option(Path("out"), "--out-dir"),
+    config_path: Optional[Path] = typer.Option(None, "--config", help="Path to a config YAML file"),
+) -> None:
+    """Detect near-duplicate (retake) segments and add disabled 'repeat' proposals to <stem>'s edit plan.
+
+    Reuses out/<stem>/transcript.json if present instead of re-transcribing.
+    """
+    _validate_model_size(model)
+    config = _load_app_config(config_path)
+    model_size = model or config.whisper_model_size
+
+    target_dir = Path(out_dir) / audio_path.stem
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    transcript_path = target_dir / "transcript.json"
+    if transcript_path.is_file():
+        data = transcribe_mod.load_transcript(transcript_path)
+    else:
+        data = transcribe_mod.transcribe_audio(audio_path, model_size=model_size, config=config)
+        transcribe_mod.save_transcript(data, transcript_path)
+        transcribe_mod.write_srt(data["segments"], target_dir / "transcript.srt")
+        transcribe_mod.write_markdown(data["segments"], target_dir / "transcript.md")
+
+    segments = transcribe_mod.segments_from_transcript(data)
+    candidates = redundancy_mod.detect_repeats(
+        segments,
+        min_similarity=config.repeat_min_similarity,
+        window_s=config.repeat_window_s,
+        min_chars=config.repeat_min_chars,
+    )
+
+    source_info = probe_mod.probe_audio(audio_path, config)
+    source = plan_mod.SourceInfo(
+        path=str(audio_path),
+        sha256=audit_mod.sha256_of_file(audio_path),
+        duration=source_info["duration"],
+        sr=source_info["sr"],
+        channels=source_info["channels"],
+    )
+    created = datetime.now(timezone.utc).isoformat()
+
+    plan_path = target_dir / "plan.json"
+    if plan_path.is_file():
+        edit_plan = plan_mod.load_plan(plan_path)
+    else:
+        profile = plan_mod.ProfileInfo(name=config.profile_name, sha256=None)
+        edit_plan = plan_mod.make_identity_keep_plan(source, profile, created)
+
+    # Idempotent: re-running replaces stale disabled proposals instead of
+    # appending duplicates (which would overlap and fail audit); matching
+    # proposals and any human-enabled repeat items are preserved.
+    edit_plan.items = redundancy_mod.merge_repeat_items(edit_plan.items, candidates)
+
+    result = audit_mod.audit_plan(edit_plan, audio_path)
+    if not result.ok:
+        typer.echo("AUDIT FAILED:\n" + "\n".join(result.errors), err=True)
+        raise typer.Exit(code=1)
+
+    plan_mod.save_plan(edit_plan, plan_path)
+    typer.echo(f"PLAN-REPEATS OK: {len(candidates)} repeat proposals (disabled) written to {plan_path}")
+
+
 @app.command()
 def clips(
     audio_path: Path = typer.Argument(..., exists=True, readable=True),
@@ -375,9 +442,9 @@ def run(
     config_path: Optional[Path] = typer.Option(None, "--config"),
 ) -> None:
     """Run the full per-part pipeline (probe->clean->plan-pauses->transcribe->
-    plan-fillers->audit->apply) for every part in an episode manifest, then
-    assemble. Stage outputs are cached; --force reruns everything. Writes
-    <out-dir>/<episode>/RUN_REPORT.md.
+    plan-fillers->plan-repeats->audit->apply) for every part in an episode
+    manifest, then assemble. Stage outputs are cached; --force reruns
+    everything. Writes <out-dir>/<episode>/RUN_REPORT.md.
     """
     _validate_model_size(model)
     profile_config_path = config_path if config_path is not None else _resolve_profile_config_path(profile)

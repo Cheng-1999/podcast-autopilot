@@ -1,5 +1,5 @@
 """Episode `run` orchestration: probe -> clean -> plan-pauses -> transcribe ->
-plan-fillers -> audit -> apply per part, then assemble.
+plan-fillers -> plan-repeats -> audit -> apply per part, then assemble.
 
 Each stage's outputs are cached under a per-part `stage_cache.json`, keyed on
 (source sha256, profile sha256, stage version) as described in the README.
@@ -24,13 +24,14 @@ from . import audit as audit_mod
 from . import plan as plan_mod
 from . import probe as probe_mod
 from . import receipts as receipts_mod
+from . import redundancy as redundancy_mod
 from . import transcribe as transcribe_mod
 from . import voice_chain as voice_chain_mod
 from .config import AppConfig
 from .ffmpeg import measure_loudness
 from .pauses import build_pause_plan
 
-STAGE_ORDER = ["probe", "clean", "plan-pauses", "transcribe", "plan-fillers", "audit", "apply"]
+STAGE_ORDER = ["probe", "clean", "plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "audit", "apply"]
 ALL_STAGES = STAGE_ORDER + ["assemble"]
 
 # Bump a stage's version to force every run to treat existing cache entries
@@ -45,6 +46,7 @@ STAGE_VERSIONS: dict[str, int] = {
     "transcribe": 1,
     # v2: energy-onset snapping + pre/post-roll padding to capture word start.
     "plan-fillers": 2,
+    "plan-repeats": 1,
     "audit": 1,
     "apply": 1,
     "assemble": 1,
@@ -265,7 +267,7 @@ def run_part(
 
     if dry_run and not clean_wav.is_file():
         # Nothing downstream can be previewed without the cleaned audio.
-        for name in ("plan-pauses", "transcribe", "plan-fillers", "audit", "apply"):
+        for name in ("plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "audit", "apply"):
             report.stages.append(StageOutcome(name, "planned"))
         return report
 
@@ -375,6 +377,51 @@ def run_part(
             result = audit_mod.audit_plan(edit_plan, clean_wav)
             if not result.ok:
                 raise RunError(f"plan-fillers produced an invalid plan for {source}: {'; '.join(result.errors)}")
+            plan_mod.save_plan(edit_plan, plan_path)
+            _record(cache, stage, key, profile_sha, {"candidates": len(valid_candidates)})
+            _save_cache(cache_path, cache)
+            elapsed = time.monotonic() - t0
+            report.stages.append(StageOutcome(stage, "ran", elapsed))
+            _emit(progress, stage, report.stem, "finished", elapsed)
+
+    # --- plan-repeats ---
+    stage = "plan-repeats"
+    _check_cancel(should_cancel)
+    if stage in skip:
+        report.stages.append(StageOutcome(stage, "skipped"))
+        _emit(progress, stage, report.stem, "skipped")
+    else:
+        key = _hash_files(clean_wav, transcript_path) if clean_wav.is_file() and transcript_path.is_file() else "missing"
+        # plan-repeats merges into plan.json, so its key cannot include that
+        # file; instead it must rerun whenever plan-pauses just rewrote it
+        # (a fresh pause-only plan holds none of the earlier proposals).
+        if dry_run:
+            status = "cached" if clean_wav.is_file() and transcript_path.is_file() and _cache_hit(cache, stage, key, profile_sha, [plan_path]) else "planned"
+            report.stages.append(StageOutcome(stage, status))
+        elif not pauses_reran and _cache_hit(cache, stage, key, profile_sha, [plan_path]):
+            report.stages.append(StageOutcome(stage, "cached"))
+            _emit(progress, stage, report.stem, "cached")
+        else:
+            _emit(progress, stage, report.stem, "started")
+            t0 = time.monotonic()
+            transcript_data = transcribe_mod.load_transcript(transcript_path)
+            segments = transcribe_mod.segments_from_transcript(transcript_data)
+            candidates = redundancy_mod.detect_repeats(
+                segments,
+                min_similarity=config.repeat_min_similarity,
+                window_s=config.repeat_window_s,
+                min_chars=config.repeat_min_chars,
+            )
+            edit_plan = plan_mod.load_plan(plan_path)
+            keep_spans = audit_mod._effective_keep_spans(edit_plan)
+            valid_candidates = [
+                c for c in candidates
+                if any(ks <= c["start"] and c["end"] <= ke for ks, ke in keep_spans)
+            ]
+            edit_plan.items = redundancy_mod.merge_repeat_items(edit_plan.items, valid_candidates)
+            result = audit_mod.audit_plan(edit_plan, clean_wav)
+            if not result.ok:
+                raise RunError(f"plan-repeats produced an invalid plan for {source}: {'; '.join(result.errors)}")
             plan_mod.save_plan(edit_plan, plan_path)
             _record(cache, stage, key, profile_sha, {"candidates": len(valid_candidates)})
             _save_cache(cache_path, cache)
@@ -576,8 +623,9 @@ def reapply_command(report: RunReport) -> str:
     """A copy-pasteable command that re-renders after a human edits a part's plan.json.
 
     Caching means this is exactly the original command: unchanged stages
-    (clean/plan-pauses/transcribe/plan-fillers) are skipped automatically,
-    only audit/apply/assemble re-run for the parts whose plan.json changed.
+    (clean/plan-pauses/transcribe/plan-fillers/plan-repeats) are skipped
+    automatically, only audit/apply/assemble re-run for the parts whose
+    plan.json changed.
     """
     parts = [
         f'python -m podcast_autopilot run "{report.episode_yaml}"',

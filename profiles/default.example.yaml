@@ -55,14 +55,11 @@ filler_post_roll_s: 0.05
 filler_carve_padding_start_s: 0.0
 filler_carve_padding_end_s: 0.0
 
-# Repeated/redundant speech (retake) detection: segments whose start times fall
-# within window_s of each other are compared by character-shingle similarity;
-# a pair only counts when both segments are at least min_chars long, so short
-# emphasis repeats (e.g. "對對對") are never flagged.
+# Repeated/redundant speech (retake) detection (see `plan-repeats`).
 repeats:
-  min_similarity: 0.6
-  window_s: 120.0
-  min_chars: 6
+  min_similarity: 0.6  # char 4-gram Jaccard threshold to call two segments a retake; default 0.6; lower catches more retakes but risks flagging distinct lines that merely share phrasing
+  window_s: 120.0  # only compare segments started within this many seconds of each other; default 120.0; larger widens retake detection across the episode at the cost of more comparisons and stray cross-topic matches
+  min_chars: 6  # segments shorter than this are never flagged; default 6; keeps short emphasis repeats like "對對對" from being proposed as cuts
 
 # Silence tightening (used by `plan-pauses`).
 # `noise` is the silencedetect threshold. "<n>LU" is relative to the file's

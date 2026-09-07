@@ -145,6 +145,77 @@ def test_enabled_filler_is_reported_as_cut_duration(audio_file: Path):
     assert result.total_keep_duration == pytest.approx(9.5)
 
 
+def test_repeat_item_inside_keep_span_passes(audio_file: Path):
+    source = SourceInfo(path=str(audio_file), sha256=sha256_of_file(audio_file), duration=10.0, sr=44100, channels=1)
+    items = [
+        PlanItem(id="a", kind="keep", start=0.0, end=10.0),
+        PlanItem(id="repeat-0001", kind="repeat", start=1.0, end=2.0, enabled=False),
+    ]
+    result = audit_plan(_make_plan(source, items), audio_file)
+    assert result.ok, result.errors
+
+
+def test_repeat_item_outside_keep_span_fails_with_clear_message(audio_file: Path):
+    source = SourceInfo(path=str(audio_file), sha256=sha256_of_file(audio_file), duration=10.0, sr=44100, channels=1)
+    items = [
+        PlanItem(id="cut-0001", kind="cut", start=4.0, end=5.0, enabled=False),
+        PlanItem(id="repeat-0001", kind="repeat", start=4.5, end=5.5, enabled=False),
+    ]
+    result = audit_plan(_make_plan(source, items), audio_file)
+    assert not result.ok
+    assert any("repeat item repeat-0001" in e and "not inside any keep span" in e for e in result.errors)
+
+
+def test_rejects_overlapping_repeat_items(audio_file: Path):
+    source = SourceInfo(path=str(audio_file), sha256=sha256_of_file(audio_file), duration=10.0, sr=44100, channels=1)
+    items = [
+        PlanItem(id="a", kind="keep", start=0.0, end=10.0),
+        PlanItem(id="repeat-0001", kind="repeat", start=1.0, end=4.0, enabled=False),
+        PlanItem(id="repeat-0002", kind="repeat", start=3.0, end=5.0, enabled=False),
+    ]
+    result = audit_plan(_make_plan(source, items), audio_file)
+    assert not result.ok
+    assert any("repeat items repeat-0001 and repeat-0002 overlap" in e for e in result.errors)
+
+
+def test_enabled_repeat_pushes_total_cut_same_as_equivalent_filler(audio_file: Path):
+    source = SourceInfo(path=str(audio_file), sha256=sha256_of_file(audio_file), duration=10.0, sr=44100, channels=1)
+    repeat_items = [
+        PlanItem(id="a", kind="keep", start=0.0, end=10.0),
+        PlanItem(id="repeat-0001", kind="repeat", start=1.0, end=2.0, enabled=True),
+    ]
+    filler_items = [
+        PlanItem(id="a", kind="keep", start=0.0, end=10.0),
+        PlanItem(id="filler-0001", kind="filler", start=1.0, end=2.0, enabled=True),
+    ]
+    repeat_result = audit_plan(_make_plan(source, repeat_items), audio_file)
+    filler_result = audit_plan(_make_plan(source, filler_items), audio_file)
+    assert repeat_result.ok, repeat_result.errors
+    assert filler_result.ok, filler_result.errors
+    assert repeat_result.total_cut_duration == pytest.approx(filler_result.total_cut_duration)
+    assert repeat_result.total_keep_duration == pytest.approx(filler_result.total_keep_duration)
+    assert repeat_result.coverage_ratio == pytest.approx(filler_result.coverage_ratio)
+
+    over_limit_repeat_items = [
+        PlanItem(id="a", kind="keep", start=0.0, end=10.0),
+        PlanItem(id="repeat-0001", kind="repeat", start=1.0, end=4.0, enabled=True),
+    ]
+    over_limit_filler_items = [
+        PlanItem(id="a", kind="keep", start=0.0, end=10.0),
+        PlanItem(id="filler-0001", kind="filler", start=1.0, end=4.0, enabled=True),
+    ]
+    repeat_plan = _make_plan(source, over_limit_repeat_items)
+    repeat_plan.profile.max_removed_fraction = 0.25
+    filler_plan = _make_plan(source, over_limit_filler_items)
+    filler_plan.profile.max_removed_fraction = 0.25
+    repeat_over_limit = audit_plan(repeat_plan, audio_file)
+    filler_over_limit = audit_plan(filler_plan, audio_file)
+    assert not repeat_over_limit.ok
+    assert not filler_over_limit.ok
+    assert any("remove" in e for e in repeat_over_limit.errors)
+    assert any("remove" in e for e in filler_over_limit.errors)
+
+
 def test_filler_in_cut_only_plan_must_sit_in_the_cut_complement(audio_file: Path):
     # Pause plans store only "cut" items; apply.py renders the complement, so
     # audit accepts fillers inside the complement and rejects ones overlapping a cut.

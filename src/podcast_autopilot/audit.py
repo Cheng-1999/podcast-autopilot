@@ -7,16 +7,23 @@ from pathlib import Path
 
 from .plan import EditPlan
 
-ALLOWED_KINDS = {"keep", "cut", "fade", "filler", "clip"}
+ALLOWED_KINDS = {"keep", "cut", "fade", "filler", "repeat", "clip"}
 
-# "filler" items are proposal annotations nested inside a "keep" span (a human
-# flips enabled=true to turn one into an actual cut at apply time); they are
-# exempt from the partition-style ordering/overlap check below, which only
-# makes sense for kinds that tile the timeline. "clip" items are read-only
-# social-cut candidates from clips.py (always enabled=false): they never
-# affect the render, so they are exempt from the same ordering/overlap check
-# and never count toward the keep/cut totals below.
+# "filler" and "repeat" items are proposal annotations nested inside a "keep"
+# span (a human flips enabled=true to turn one into an actual cut at apply
+# time); they are exempt from the partition-style ordering/overlap check
+# below, which only makes sense for kinds that tile the timeline. "clip"
+# items are read-only social-cut candidates from clips.py (always
+# enabled=false): they never affect the render, so they are exempt from the
+# same ordering/overlap check and never count toward the keep/cut totals
+# below. An enabled "repeat" counts toward max_removed_fraction exactly like
+# an enabled "filler" -- both are rendered as a cut by apply.py once a human
+# turns them on, so both must be charged against the removal budget.
 PARTITION_KINDS = {"keep", "cut", "fade"}
+
+# Kinds that nest proposals inside a keep span (see comment above); the
+# containment and same-kind-overlap checks below run once per kind here.
+NESTED_PROPOSAL_KINDS = ("filler", "repeat")
 
 
 @dataclass
@@ -99,8 +106,8 @@ def audit_plan(plan: EditPlan, audio_path: Path) -> AuditResult:
     # Ordering and overlap are contract-level properties of the whole plan:
     # disabled items must still be sorted and non-overlapping so that
     # toggling `enabled` can never turn a valid plan into an invalid one.
-    # Only partition kinds (keep/cut/fade) are checked here; filler items
-    # intentionally nest inside a keep item's span (see PARTITION_KINDS).
+    # Only partition kinds (keep/cut/fade) are checked here; filler and repeat
+    # items intentionally nest inside a keep item's span (see PARTITION_KINDS).
     partition_items = [it for it in plan.items if it.kind in PARTITION_KINDS]
     sorted_items = sorted(partition_items, key=lambda it: it.start)
     if [it.id for it in partition_items] != [it.id for it in sorted_items]:
@@ -113,37 +120,39 @@ def audit_plan(plan: EditPlan, audio_path: Path) -> AuditResult:
                 f"[{prev.start}, {prev.end}) vs [{curr.start}, {curr.end})"
             )
 
-    # Filler proposals may not overlap each other, and each one must fall
-    # fully inside some "keep" item: a filler cut can only trim audio that
-    # would otherwise be kept, never expand what a "cut" item already removes.
-    filler_items = [it for it in plan.items if it.kind == "filler"]
-    sorted_fillers = sorted(filler_items, key=lambda it: it.start)
-    for prev, curr in zip(sorted_fillers, sorted_fillers[1:]):
-        if curr.start < prev.end:
-            errors.append(
-                f"filler items {prev.id} and {curr.id} overlap: "
-                f"[{prev.start}, {prev.end}) vs [{curr.start}, {curr.end})"
-            )
-
+    # Filler and repeat proposals may not overlap another proposal of the same
+    # kind, and each one must fall fully inside some "keep" item: a proposal
+    # cut can only trim audio that would otherwise be kept, never expand what
+    # a "cut" item already removes.
     keep_spans = _effective_keep_spans(plan)
-    for filler in filler_items:
-        if not any(ks <= filler.start and filler.end <= ke for ks, ke in keep_spans):
-            errors.append(f"filler item {filler.id}: [{filler.start}, {filler.end}] is not inside any keep span")
+    for kind in NESTED_PROPOSAL_KINDS:
+        kind_items = [it for it in plan.items if it.kind == kind]
+        sorted_kind_items = sorted(kind_items, key=lambda it: it.start)
+        for prev, curr in zip(sorted_kind_items, sorted_kind_items[1:]):
+            if curr.start < prev.end:
+                errors.append(
+                    f"{kind} items {prev.id} and {curr.id} overlap: "
+                    f"[{prev.start}, {prev.end}) vs [{curr.start}, {curr.end})"
+                )
+
+        for item in kind_items:
+            if not any(ks <= item.start and item.end <= ke for ks, ke in keep_spans):
+                errors.append(f"{kind} item {item.id}: [{item.start}, {item.end}] is not inside any keep span")
 
     if errors:
         return AuditResult(ok=False, errors=errors)
 
     enabled_items = [item for item in plan.items if item.enabled]
     total_keep = sum(it.end - it.start for it in enabled_items if it.kind == "keep")
-    # An enabled filler is rendered as a cut by apply.py, so it must count
-    # toward the removal budget exactly like a "cut" item; otherwise a plan
-    # could pass audit and still remove more audio than max_removed_fraction.
-    total_cut = sum(it.end - it.start for it in enabled_items if it.kind in ("cut", "filler"))
+    # An enabled filler or repeat is rendered as a cut by apply.py, so it must
+    # count toward the removal budget exactly like a "cut" item; otherwise a
+    # plan could pass audit and still remove more audio than max_removed_fraction.
+    total_cut = sum(it.end - it.start for it in enabled_items if it.kind in ("cut", "filler", "repeat"))
     enabled_keeps = [it for it in enabled_items if it.kind == "keep"]
     total_keep -= sum(
         f.end - f.start
         for f in enabled_items
-        if f.kind == "filler" and any(k.start <= f.start and f.end <= k.end for k in enabled_keeps)
+        if f.kind in NESTED_PROPOSAL_KINDS and any(k.start <= f.start and f.end <= k.end for k in enabled_keeps)
     )
     max_fraction = plan.profile.max_removed_fraction
     if not math.isfinite(max_fraction) or max_fraction < 0 or max_fraction > 1:

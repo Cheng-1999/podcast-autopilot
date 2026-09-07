@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 
 from podcast_autopilot import run as run_mod
@@ -292,6 +293,55 @@ def test_run_episode_plan_fillers_reruns_when_plan_pauses_was_invalidated(tmp_pa
         assert statuses["plan-pauses"] == "ran"
         assert statuses["plan-fillers"] == "ran"
         assert statuses["apply"] == "ran"
+
+
+def test_run_episode_produces_disabled_repeat_proposal_for_duplicated_sentence(tmp_path: Path, monkeypatch):
+    """A retake (near-duplicate sentence spoken twice) in the transcript must
+    surface as a disabled 'repeat' proposal in the final plan.json, mirroring
+    how plan-fillers surfaces filler words."""
+    from podcast_autopilot.transcribe import Segment
+
+    generate_synthetic_audio(tmp_path / "part1.wav", duration=6.0)
+    manifest = {"title": "Repeat Episode", "episode": 1, "parts": ["part1.wav"]}
+    episode_yaml = tmp_path / "episode.yaml"
+    episode_yaml.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    duplicated_text = "這是一段重複又重複的句子內容"
+
+    def fake_transcribe_audio(audio_path, model_size="small", config=None, **kwargs):
+        return {
+            "schema": "podcast-autopilot.transcript/v1",
+            "created": "2026-09-07T00:00:00+00:00",
+            "source": {"path": str(audio_path)},
+            "model": {"size": model_size, "compute_type": "int8", "device": "cpu"},
+            "language": "zh",
+            "language_probability": 1.0,
+            "opencc_chars_changed": 0,
+            "segments": [
+                Segment(id=0, start=0.5, end=1.5, text=duplicated_text),
+                Segment(id=1, start=2.0, end=3.0, text=duplicated_text),
+            ],
+        }
+
+    monkeypatch.setattr(run_mod.transcribe_mod, "transcribe_audio", fake_transcribe_audio)
+
+    config = AppConfig()
+    out_dir = tmp_path / "out"
+    report = run_mod.run_episode(
+        episode_yaml, config, profile_name="default", profile_config_path=None,
+        model_size="small", out_dir=out_dir,
+    )
+
+    part = report.parts[0]
+    statuses = {s.name: s.status for s in part.stages}
+    assert statuses["plan-repeats"] == "ran"
+
+    plan_data = json.loads((part.part_dir / "plan.json").read_text(encoding="utf-8"))
+    repeat_items = [it for it in plan_data["items"] if it["kind"] == "repeat"]
+    assert len(repeat_items) == 1
+    assert repeat_items[0]["enabled"] is False
+    assert repeat_items[0]["start"] == pytest.approx(0.5)
+    assert repeat_items[0]["end"] == pytest.approx(1.5)
 
 
 def test_plan_fillers_stage_version_v2_invalidates_v1_cache(tmp_path: Path):

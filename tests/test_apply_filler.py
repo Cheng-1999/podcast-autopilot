@@ -50,6 +50,56 @@ def test_carve_filler_cuts_with_padding():
     assert len(segments_clamped) == 0
 
 
+def test_enabled_repeat_item_is_carved_like_a_filler():
+    keep = [PlanItem(id="a", kind="keep", start=0.0, end=10.0)]
+    repeat = [PlanItem(id="repeat-0001", kind="repeat", start=4.0, end=4.2, enabled=True)]
+    segments = _carve_filler_cuts(keep, repeat)
+    assert len(segments) == 2
+    assert (segments[0].start, segments[0].end) == (0.0, 4.0)
+    assert (segments[1].start, segments[1].end) == (4.2, 10.0)
+
+
+def test_disabled_repeat_leaves_keep_segment_untouched():
+    keep = [PlanItem(id="a", kind="keep", start=0.0, end=10.0)]
+    repeat = [PlanItem(id="repeat-0001", kind="repeat", start=4.0, end=4.2, enabled=False)]
+    segments = _carve_filler_cuts(keep, repeat)
+    assert len(segments) == 1
+    assert segments[0].start == 0.0 and segments[0].end == 10.0
+
+
+def test_apply_plan_carves_an_enabled_repeat_item(tmp_path):
+    from podcast_autopilot.apply import apply_plan
+    from podcast_autopilot.audit import sha256_of_file
+    from podcast_autopilot.ffmpeg import generate_synthetic_audio
+    from podcast_autopilot.plan import EditPlan, ProfileInfo, RenderSettings, SourceInfo
+
+    audio_path = tmp_path / "test_repeat.wav"
+    generate_synthetic_audio(audio_path, duration=6.0)
+
+    plan = EditPlan(
+        schema="podcast-autopilot.edit-plan/v1",
+        created="2026-09-07T00:00:00+00:00",
+        source=SourceInfo(path=str(audio_path), sha256=sha256_of_file(audio_path), duration=6.0, sr=44100, channels=1),
+        profile=ProfileInfo(name="test"),
+        items=[
+            PlanItem(id="a", kind="keep", start=0.0, end=6.0),
+            PlanItem(id="repeat-0001", kind="repeat", start=2.0, end=2.5, enabled=True),
+        ],
+        render=RenderSettings(),
+    )
+
+    out_dir = tmp_path / "out"
+    out_file = apply_plan(plan, audio_path, out_dir)
+    assert out_file.is_file()
+
+    from podcast_autopilot.probe import probe_audio
+    from podcast_autopilot.config import AppConfig
+
+    info = probe_audio(out_file, AppConfig())
+    # 6.0s source minus the 0.5s enabled repeat cut, allowing for crossfade overlap.
+    assert info["duration"] < 5.8
+
+
 def test_apply_plan_no_enabled_keeps_fallback_renders_full_audio(tmp_path):
     from podcast_autopilot.apply import apply_plan
     from podcast_autopilot.audit import sha256_of_file

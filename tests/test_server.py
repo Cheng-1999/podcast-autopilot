@@ -225,7 +225,7 @@ def test_run_job_completes_and_sse_covers_every_stage(client):
 
     started = {e["stage"] for e in events if e["event"] == "started"}
     finished = {e["stage"] for e in events if e["event"] == "finished"}
-    for stage in ("probe", "clean", "plan-pauses", "transcribe", "plan-fillers", "audit", "apply", "assemble"):
+    for stage in ("probe", "clean", "plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "audit", "apply", "assemble"):
         assert stage in started, (stage, events)
         assert stage in finished, (stage, events)
 
