@@ -56,6 +56,18 @@ def _write_config(tmp_path: Path, data: dict) -> Path:
     return path
 
 
+@pytest.mark.parametrize("source", [
+    "ai_suggest: {command: [claude, SECRET-VALUE",
+    "ai_suggest:\n  command: \"\\qSECRET-VALUE\"",
+])
+def test_malformed_yaml_has_sanitized_config_error(tmp_path: Path, source: str):
+    path = tmp_path / "profile.yaml"
+    path.write_text(source, encoding="utf-8")
+    with pytest.raises(AISuggestConfigError, match="Profile YAML is invalid") as excinfo:
+        load_config(path)
+    assert "SECRET-VALUE" not in str(excinfo.value)
+
+
 def test_ai_suggest_command_accepts_nonempty_argv_list(tmp_path: Path):
     config = load_config(_write_config(tmp_path, {"ai_suggest": {"command": ["claude", "-p"]}}))
     assert config.ai_suggest_command == ["claude", "-p"]

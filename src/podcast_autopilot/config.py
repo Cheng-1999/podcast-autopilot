@@ -23,7 +23,7 @@ class FFmpegNotFoundError(RuntimeError):
 
 
 class AISuggestConfigError(ValueError):
-    """Raised when a profile's `ai_suggest` block is present but malformed."""
+    """Raised when profile YAML cannot be parsed or its AI settings are malformed."""
 
 
 @dataclass
@@ -158,7 +158,13 @@ def _validate_ai_suggest_timeout(value: object) -> float:
 def load_config(config_path: Path | None = None) -> AppConfig:
     if config_path is None or not config_path.is_file():
         return AppConfig()
-    data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError:
+        # Parser diagnostics include source lines, which may contain credentials.
+        raise AISuggestConfigError(
+            "Profile YAML is invalid; fix the YAML syntax in the selected profile file"
+        ) from None
     pauses = data.get("pauses") or {}
     voice = data.get("voice_chain") or {}
     clips = data.get("clips") or {}

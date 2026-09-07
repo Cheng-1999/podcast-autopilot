@@ -575,6 +575,39 @@ def test_ai_suggest_status_does_not_invoke_the_configured_cli(client, monkeypatc
     assert resp.status_code == 200, resp.text
 
 
+def test_malformed_profile_yaml_returns_controlled_responses(client, monkeypatch):
+    c, root = client
+    run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    _wait_for_job(c, run_resp.json()["id"])
+    plan_path = root / "out" / "episode.example" / "parts" / "part1" / "plan.json"
+    original_plan = plan_path.read_bytes()
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        "ai_suggest: {command: [claude, SECRET-VALUE", encoding="utf-8"
+    )
+
+    def fail_if_called(*args, **kwargs):
+        pytest.fail("Malformed YAML must not invoke inference")
+
+    monkeypatch.setattr("podcast_autopilot.ai_suggest.run_ai_suggest", fail_if_called)
+    status = c.get("/api/ai-suggest/status")
+    assert status.status_code == 200
+    assert status.json()["profile_config_found"] is True
+    assert status.json()["configured"] is False
+    assert status.json()["executable_available"] is False
+    assert any("Profile YAML is invalid" in reason for reason in status.json()["reasons"])
+    for endpoint in (
+        "/api/episodes/episode.example/run",
+        "/api/episodes/episode.example/parts/part1/plan/ai-suggest",
+    ):
+        response = c.post(endpoint, json={})
+        assert response.status_code == 400
+        assert "Profile YAML is invalid" in response.json()["detail"]
+        assert "SECRET-VALUE" not in response.text
+    assert "SECRET-VALUE" not in status.text
+    assert plan_path.read_bytes() == original_plan
+
+
 def test_run_episode_rejects_malformed_ai_suggest_config(client):
     c, root = client
     (root / "profiles").mkdir(exist_ok=True)
