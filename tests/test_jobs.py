@@ -365,6 +365,7 @@ def test_render_clips_job_emits_one_progress_event_per_clip(tmp_path, monkeypatc
     render_calls: list[tuple] = []
 
     def fake_render_clip(audio, start, end, output_path, config=None, progress=None):
+        time.sleep(0.005)
         render_calls.append((start, end))
         return output_path
 
@@ -398,6 +399,9 @@ def test_render_clips_job_emits_one_progress_event_per_clip(tmp_path, monkeypatc
     # not just once at started/finished.
     assert len(heartbeats) >= 5  # started(clips) + finished(clips) + started(render) + 3x progress + finished(render)
     assert all(later >= earlier for earlier, later in zip(heartbeats, heartbeats[1:]))
+    clip_heartbeats = [h for evt, h in zip(job.events_from(0), heartbeats) if evt.event == "progress" and evt.stage == "render"]
+    assert len(clip_heartbeats) == 3
+    assert clip_heartbeats[0] < clip_heartbeats[1] < clip_heartbeats[2]
 
 
 def test_render_clips_job_streams_intra_clip_progress(tmp_path, monkeypatch):
