@@ -53,6 +53,42 @@ def test_run_ai_suggest_raises_on_missing_cli(monkeypatch):
         run_ai_suggest(["nonexistent-cli"], "prompt")
 
 
+def test_run_ai_suggest_raises_on_permission_error(monkeypatch):
+    def fake_run(*args, **kwargs):
+        raise PermissionError()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(AISuggestError, match="not permitted to run"):
+        run_ai_suggest(["fake-cli"], "prompt")
+
+
+def test_run_ai_suggest_raises_on_other_os_error(monkeypatch):
+    """e.g. Windows' "[WinError 193] %1 is not a valid Win32 application" for
+    an executable of the wrong format -- previously an uncaught OSError."""
+
+    def fake_run(*args, **kwargs):
+        raise OSError("not a valid Win32 application")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(AISuggestError, match="failed to launch"):
+        run_ai_suggest(["fake-cli"], "prompt")
+
+
+def test_run_ai_suggest_launch_errors_never_include_full_argv(monkeypatch):
+    """Only the executable name may appear in a launch-failure message -- a
+    later argv entry can carry a flag value (e.g. an API key) that must not
+    reach an HTTP error response."""
+    secret_arg = "--api-key=SECRET-VALUE"
+
+    def fake_run(*args, **kwargs):
+        raise FileNotFoundError()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(AISuggestError) as excinfo:
+        run_ai_suggest(["nonexistent-cli", secret_arg], "prompt")
+    assert secret_arg not in str(excinfo.value)
+
+
 def test_run_ai_suggest_raises_on_timeout(monkeypatch):
     def fake_run(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd="fake-cli", timeout=1.0)

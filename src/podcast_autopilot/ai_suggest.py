@@ -82,6 +82,7 @@ def run_ai_suggest(
     prompt: str,
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> list[CutSuggestion]:
+    executable = command[0] if command else "(empty)"
     try:
         proc = subprocess.run(
             list(command),
@@ -92,9 +93,17 @@ def run_ai_suggest(
             timeout=timeout_s,
         )
     except FileNotFoundError as exc:
-        raise AISuggestError(f"AI CLI command not found: {command!r}") from exc
+        raise AISuggestError(f"AI CLI executable not found: {executable!r}") from exc
+    except PermissionError as exc:
+        raise AISuggestError(f"AI CLI executable is not permitted to run: {executable!r}") from exc
     except subprocess.TimeoutExpired as exc:
         raise AISuggestError(f"AI CLI timed out after {timeout_s}s") from exc
+    except OSError as exc:
+        # Covers e.g. invalid executable format ("[WinError 193]") -- any other
+        # launch failure the two specific branches above don't already name.
+        # Never include the full argv here: later entries may carry flags or
+        # values (e.g. an API key) that shouldn't reach an HTTP error response.
+        raise AISuggestError(f"AI CLI failed to launch ({executable!r}): {exc.__class__.__name__}") from exc
 
     if proc.returncode != 0:
         raise AISuggestError(f"AI CLI exited {proc.returncode}: {proc.stderr[:500]}")

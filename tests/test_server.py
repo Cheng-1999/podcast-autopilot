@@ -579,6 +579,43 @@ def test_ai_suggest_cuts_rejects_malformed_ai_suggest_config(client):
     assert "ai_suggest" in resp.json()["detail"]
 
 
+def test_run_and_status_resolve_the_same_profile_regardless_of_cwd(tmp_path, monkeypatch):
+    # Regression test: status previously resolved a profile against
+    # project_root while run/ai-suggest resolved against the process CWD, so
+    # the two could disagree about which profile file is in effect whenever
+    # they differ (the dashboard's real deployment keeps them equal, but
+    # nothing enforced that). Give each directory a different, mutually
+    # exclusive ai_suggest.command and confirm the server always acts on the
+    # project_root's version.
+    real_root = tmp_path / "project"
+    real_root.mkdir()
+    _make_project(real_root)
+    (real_root / "profiles").mkdir()
+    (real_root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": ["fake-cli"]}}), encoding="utf-8"
+    )
+
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    (other_cwd / "profiles").mkdir()
+    (other_cwd / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": "claude -p"}}), encoding="utf-8"
+    )
+    monkeypatch.chdir(other_cwd)
+
+    app = create_app(project_root=real_root)
+    with TestClient(app) as c:
+        status_resp = c.get("/api/ai-suggest/status")
+        assert status_resp.status_code == 200, status_resp.text
+        # other_cwd's config is malformed (a bare string); if status read it,
+        # this would report "invalid" instead of a well-formed command.
+        assert status_resp.json()["configured"] is True
+
+        # If run_episode read other_cwd's malformed config it would 400 here.
+        run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+        assert run_resp.status_code == 200, run_resp.text
+
+
 def test_media_range_request_returns_partial_content(client):
     c, root = client
     run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})

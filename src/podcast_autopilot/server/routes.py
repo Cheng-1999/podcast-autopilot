@@ -32,7 +32,6 @@ from ..config import AISuggestConfigError, DEFAULT_MODELS_DIR, FFmpegNotFoundErr
 from . import episodes as episodes_mod
 from . import media as media_mod
 from .jobs import EpisodeBusyError, EpisodeDeletingError, Job, JobManager
-from .edit_guard import exclusive_edit
 
 ALLOWED_UPLOAD_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a"}
 
@@ -301,7 +300,7 @@ def run_episode(episode_id: str, body: RunRequest, request: Request) -> dict:
     if unknown:
         raise HTTPException(422, f"unknown skip stage(s): {sorted(unknown)}; valid stages are {run_mod.ALL_STAGES}")
 
-    profile_config_path = cli_mod._resolve_profile_config_path(body.profile)
+    profile_config_path = cli_mod._resolve_profile_config_path(body.profile, base_dir=project_root)
     try:
         config = load_config(profile_config_path)
     except AISuggestConfigError as exc:
@@ -439,7 +438,6 @@ class PlanItemFlag(BaseModel):
 
 
 @router.put("/episodes/{episode_id}/parts/{part_id}/plan")
-@exclusive_edit
 def put_plan(episode_id: str, part_id: str, body: list[PlanItemFlag], request: Request):
     project_root = _project_root(request)
     ref = _ref_or_404(project_root, episode_id)
@@ -509,7 +507,6 @@ def _carve_manual_cut(items: list[plan_mod.PlanItem], start: float, end: float) 
 
 
 @router.post("/episodes/{episode_id}/parts/{part_id}/plan/cuts")
-@exclusive_edit
 def add_manual_cut(episode_id: str, part_id: str, body: ManualCutRequest, request: Request) -> dict:
     """Add a human-drawn cut to a part's plan -- the only way to remove audio
     that the automatic pause/filler detectors did not flag (e.g. an off-topic
@@ -578,7 +575,7 @@ def ai_suggest_cuts(episode_id: str, part_id: str, body: AISuggestRequest, reque
     if not clean_wav.is_file():
         raise HTTPException(404, "clean audio not found; run the pipeline first")
 
-    profile_config_path = cli_mod._resolve_profile_config_path(body.profile)
+    profile_config_path = cli_mod._resolve_profile_config_path(body.profile, base_dir=project_root)
     try:
         config = load_config(profile_config_path)
     except AISuggestConfigError as exc:

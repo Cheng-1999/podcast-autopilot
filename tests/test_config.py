@@ -112,3 +112,23 @@ def test_ai_suggest_timeout_rejects_non_finite(tmp_path: Path):
 def test_ai_suggest_timeout_accepts_positive_number(tmp_path: Path):
     config = load_config(_write_config(tmp_path, {"ai_suggest": {"command": ["claude"], "timeout_s": 30}}))
     assert config.ai_suggest_timeout_s == 30.0
+
+
+def test_ai_suggest_block_rejects_non_mapping(tmp_path: Path):
+    """`ai_suggest: "claude -p"` (a scalar instead of a mapping) used to hit
+    `.get()` on a string and raise an uncaught AttributeError (-> HTTP 500);
+    it must now be a controlled AISuggestConfigError."""
+    with pytest.raises(AISuggestConfigError):
+        load_config(_write_config(tmp_path, {"ai_suggest": "claude -p"}))
+
+
+def test_ai_suggest_command_error_never_echoes_the_configured_value(tmp_path: Path):
+    """A malformed `command` may itself be (or contain) a credential, e.g. a
+    mistyped bare string "cli --api-key SECRET"; the exception text -- which
+    can reach an HTTP response via /api/ai-suggest/status -- must not repeat
+    it back."""
+    secret = "cli --api-key SECRET-VALUE"
+    with pytest.raises(AISuggestConfigError) as excinfo:
+        load_config(_write_config(tmp_path, {"ai_suggest": {"command": secret}}))
+    assert secret not in str(excinfo.value)
+    assert "SECRET-VALUE" not in str(excinfo.value)

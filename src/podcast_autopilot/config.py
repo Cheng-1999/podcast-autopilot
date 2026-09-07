@@ -113,17 +113,25 @@ def _validate_ai_suggest_command(command: object) -> list[str] | None:
     "words", so a bare string is rejected rather than coerced -- but a later
     entry may legitimately be `""` (e.g. Claude Code's `--tools ""` disables
     built-in tools; see profiles/default.example.yaml), so only the
-    executable itself is required to be non-blank."""
+    executable itself is required to be non-blank.
+
+    Error messages never echo the configured value back: `command` may carry
+    a credential (e.g. a mistyped bare string `"cli --api-key SECRET"`), and
+    these messages can reach an HTTP response (see the ai-suggest/status
+    endpoint in server/routes.py)."""
     if command is None:
         return None
     if not isinstance(command, list) or not command:
         raise AISuggestConfigError(
-            f"ai_suggest.command must be a nonempty list of strings, e.g. [\"claude\", \"-p\"]; got {command!r}"
+            "ai_suggest.command must be a nonempty list of strings, e.g. [\"claude\", \"-p\"]; "
+            f"got a {type(command).__name__}"
         )
     validated: list[str] = []
     for entry in command:
         if not isinstance(entry, str):
-            raise AISuggestConfigError(f"ai_suggest.command entries must be strings; got {entry!r}")
+            raise AISuggestConfigError(
+                f"ai_suggest.command entries must be strings; got an entry of type {type(entry).__name__}"
+            )
         validated.append(entry)
     if not validated[0].strip():
         raise AISuggestConfigError("ai_suggest.command's first entry (the executable) must be a nonempty string")
@@ -134,9 +142,11 @@ def _validate_ai_suggest_timeout(value: object) -> float:
     try:
         timeout = float(value)
     except (TypeError, ValueError) as exc:
-        raise AISuggestConfigError(f"ai_suggest.timeout_s must be a positive finite number; got {value!r}") from exc
+        raise AISuggestConfigError(
+            f"ai_suggest.timeout_s must be a positive finite number; got a {type(value).__name__}"
+        ) from exc
     if not math.isfinite(timeout) or timeout <= 0:
-        raise AISuggestConfigError(f"ai_suggest.timeout_s must be a positive finite number; got {value!r}")
+        raise AISuggestConfigError("ai_suggest.timeout_s must be a positive finite number")
     return timeout
 
 
@@ -151,6 +161,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     denoise = data.get("denoise") or {}
     engine = str(denoise.get("engine", voice.get("denoise_engine", "auto")))
     ai_suggest = data.get("ai_suggest") or {}
+    if not isinstance(ai_suggest, dict):
+        raise AISuggestConfigError(f"ai_suggest must be a mapping; got a {type(ai_suggest).__name__}")
     ai_suggest_command = _validate_ai_suggest_command(ai_suggest.get("command"))
     ai_suggest_timeout_s = _validate_ai_suggest_timeout(ai_suggest.get("timeout_s", 120.0))
     return AppConfig(
