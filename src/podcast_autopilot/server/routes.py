@@ -28,10 +28,11 @@ from .. import ffmpeg as ffmpeg_mod
 from .. import plan as plan_mod
 from .. import probe as probe_mod
 from .. import run as run_mod
-from ..config import DEFAULT_MODELS_DIR, FFmpegNotFoundError, load_config, resolve_ffmpeg_binaries
+from ..config import AISuggestConfigError, DEFAULT_MODELS_DIR, FFmpegNotFoundError, load_config, resolve_ffmpeg_binaries
 from . import episodes as episodes_mod
 from . import media as media_mod
 from .jobs import EpisodeBusyError, EpisodeDeletingError, Job, JobManager
+from .edit_guard import exclusive_edit
 
 ALLOWED_UPLOAD_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a"}
 
@@ -301,7 +302,10 @@ def run_episode(episode_id: str, body: RunRequest, request: Request) -> dict:
         raise HTTPException(422, f"unknown skip stage(s): {sorted(unknown)}; valid stages are {run_mod.ALL_STAGES}")
 
     profile_config_path = cli_mod._resolve_profile_config_path(body.profile)
-    config = load_config(profile_config_path)
+    try:
+        config = load_config(profile_config_path)
+    except AISuggestConfigError as exc:
+        raise HTTPException(400, f"invalid ai_suggest config for profile {body.profile!r}: {exc}")
     model_size = body.model or config.whisper_model_size
 
     try:
@@ -435,6 +439,7 @@ class PlanItemFlag(BaseModel):
 
 
 @router.put("/episodes/{episode_id}/parts/{part_id}/plan")
+@exclusive_edit
 def put_plan(episode_id: str, part_id: str, body: list[PlanItemFlag], request: Request):
     project_root = _project_root(request)
     ref = _ref_or_404(project_root, episode_id)
@@ -504,6 +509,7 @@ def _carve_manual_cut(items: list[plan_mod.PlanItem], start: float, end: float) 
 
 
 @router.post("/episodes/{episode_id}/parts/{part_id}/plan/cuts")
+@exclusive_edit
 def add_manual_cut(episode_id: str, part_id: str, body: ManualCutRequest, request: Request) -> dict:
     """Add a human-drawn cut to a part's plan -- the only way to remove audio
     that the automatic pause/filler detectors did not flag (e.g. an off-topic
@@ -573,7 +579,10 @@ def ai_suggest_cuts(episode_id: str, part_id: str, body: AISuggestRequest, reque
         raise HTTPException(404, "clean audio not found; run the pipeline first")
 
     profile_config_path = cli_mod._resolve_profile_config_path(body.profile)
-    config = load_config(profile_config_path)
+    try:
+        config = load_config(profile_config_path)
+    except AISuggestConfigError as exc:
+        raise HTTPException(400, f"invalid ai_suggest config for profile {body.profile!r}: {exc}")
     if not config.ai_suggest_command:
         raise HTTPException(400, "ai_suggest is not configured for this profile; set ai_suggest.command")
 
@@ -609,6 +618,57 @@ def ai_suggest_cuts(episode_id: str, part_id: str, body: AISuggestRequest, reque
             }
         )
     return {"ok": True, "suggestions": suggestions}
+
+
+@router.get("/ai-suggest/status")
+def ai_suggest_status(request: Request, profile: str = "default") -> dict:
+    """Read-only check of whether `ai_suggest` is usable for a profile: which
+    config file (if any) it resolved to, whether `ai_suggest.command` is set
+    and well-formed, and whether that command's executable can be located.
+    Never shells out to the configured CLI, so this cannot confirm the CLI is
+    authenticated or that inference will actually succeed -- only that setup
+    looks sane before a transcript is ever sent."""
+    if not media_mod._is_safe_segment(profile):
+        raise HTTPException(400, f"invalid profile name: {profile!r}")
+
+    project_root = _project_root(request)
+    profile_config_path = cli_mod._resolve_profile_config_path(profile, base_dir=project_root)
+    reasons: list[str] = []
+    if profile_config_path is None:
+        reasons.append(
+            f"no profiles/{profile}.yaml or profiles/{profile}.example.yaml found under {project_root}; "
+            "reporting built-in defaults, not a saved profile -- check for a typo in the profile name"
+        )
+
+    try:
+        config = load_config(profile_config_path)
+    except AISuggestConfigError as exc:
+        return {
+            "profile": profile,
+            "profile_config_found": profile_config_path is not None,
+            "configured": False,
+            "executable_available": False,
+            "reasons": [*reasons, f"ai_suggest config is invalid: {exc}"],
+        }
+
+    command = config.ai_suggest_command
+    configured = command is not None
+    if not configured:
+        reasons.append("ai_suggest.command is not set for this profile")
+
+    executable_available = False
+    if configured:
+        executable_available = ai_suggest_mod.command_executable_available(command)
+        if not executable_available:
+            reasons.append(f"configured command {command[0]!r} was not found on PATH")
+
+    return {
+        "profile": profile,
+        "profile_config_found": profile_config_path is not None,
+        "configured": configured,
+        "executable_available": executable_available,
+        "reasons": reasons,
+    }
 
 
 @router.get("/episodes/{episode_id}/parts/{part_id}/transcript")

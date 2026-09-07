@@ -257,6 +257,21 @@ Local acceptance verification on 2026-09-08 used isolated synthetic audio, trans
 and plan fixtures with the real configured CLI through FastAPI TestClient: the clean
 transcript returned HTTP 200 with `[]`; an immediate correction returned HTTP 200
 with a valid cut at 0–2 seconds. Both requests preserved `plan.json` byte for byte.
+
+#### Checking setup before sending a transcript
+
+`GET /api/ai-suggest/status?profile=default` reports whether a profile is ready without
+invoking the CLI or a transcript ever leaving the machine: whether a `profiles/<name>.yaml`
+or `.example.yaml` file was found (relative to the server's project root -- an unknown
+profile name is reported as such, not silently treated as if it were `default`),
+whether `ai_suggest.command` is set and well-formed, and whether that command's
+executable can be located on `PATH`. A malformed `command` (e.g. a bare string instead
+of an argv array -- the historical `list("claude -p")` bug that silently split it into
+one-character arguments) is reported in `reasons` rather than raised as a 500, and the
+same profile config is what `run` and `plan/ai-suggest` now reject with 400 if it fails
+validation. `executable_available: true` is a presence check only: it does not confirm
+the CLI is authenticated or that inference will succeed, and the response never includes
+the full configured command or anything about credentials.
 No real episode audio or plans were changed by that check.
 
 ## 5. Translation Contribution Rules

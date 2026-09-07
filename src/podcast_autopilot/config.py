@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import shutil
 from dataclasses import dataclass, field
@@ -19,6 +20,10 @@ DEFAULT_FILLER_WORDS: tuple[str, ...] = ("嗯", "呃", "啊", "那個", "就是�
 
 class FFmpegNotFoundError(RuntimeError):
     pass
+
+
+class AISuggestConfigError(ValueError):
+    """Raised when a profile's `ai_suggest` block is present but malformed."""
 
 
 @dataclass
@@ -101,6 +106,40 @@ class VoiceChainConfig:
     adeclip: bool = False
 
 
+def _validate_ai_suggest_command(command: object) -> list[str] | None:
+    """`None` (unset) disables ai_suggest; otherwise it must be a nonempty
+    argv list of strings, its first entry (the executable) nonblank.
+    `list("claude -p")` would silently split a string into one-character
+    "words", so a bare string is rejected rather than coerced -- but a later
+    entry may legitimately be `""` (e.g. Claude Code's `--tools ""` disables
+    built-in tools; see profiles/default.example.yaml), so only the
+    executable itself is required to be non-blank."""
+    if command is None:
+        return None
+    if not isinstance(command, list) or not command:
+        raise AISuggestConfigError(
+            f"ai_suggest.command must be a nonempty list of strings, e.g. [\"claude\", \"-p\"]; got {command!r}"
+        )
+    validated: list[str] = []
+    for entry in command:
+        if not isinstance(entry, str):
+            raise AISuggestConfigError(f"ai_suggest.command entries must be strings; got {entry!r}")
+        validated.append(entry)
+    if not validated[0].strip():
+        raise AISuggestConfigError("ai_suggest.command's first entry (the executable) must be a nonempty string")
+    return validated
+
+
+def _validate_ai_suggest_timeout(value: object) -> float:
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError) as exc:
+        raise AISuggestConfigError(f"ai_suggest.timeout_s must be a positive finite number; got {value!r}") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise AISuggestConfigError(f"ai_suggest.timeout_s must be a positive finite number; got {value!r}")
+    return timeout
+
+
 def load_config(config_path: Path | None = None) -> AppConfig:
     if config_path is None or not config_path.is_file():
         return AppConfig()
@@ -112,7 +151,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     denoise = data.get("denoise") or {}
     engine = str(denoise.get("engine", voice.get("denoise_engine", "auto")))
     ai_suggest = data.get("ai_suggest") or {}
-    ai_suggest_command = ai_suggest.get("command")
+    ai_suggest_command = _validate_ai_suggest_command(ai_suggest.get("command"))
+    ai_suggest_timeout_s = _validate_ai_suggest_timeout(ai_suggest.get("timeout_s", 120.0))
     return AppConfig(
         ffmpeg_path=data.get("ffmpeg_path"),
         loudness_target_i=float(data.get("loudness_target_i", -16.0)),
@@ -131,8 +171,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         repeat_window_s=float(repeats.get("window_s", 120.0)),
         repeat_min_chars=int(repeats.get("min_chars", 6)),
         denoise_engine=engine,
-        ai_suggest_command=list(ai_suggest_command) if ai_suggest_command else None,
-        ai_suggest_timeout_s=float(ai_suggest.get("timeout_s", 120.0)),
+        ai_suggest_command=ai_suggest_command,
+        ai_suggest_timeout_s=ai_suggest_timeout_s,
         clips=ClipsConfig(
             keywords=list(clips.get("keywords", [])),
             min_duration=float(clips.get("min_duration", 30.0)),

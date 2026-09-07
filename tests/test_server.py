@@ -469,6 +469,116 @@ def test_ai_suggest_cuts_returns_validated_candidates(client, monkeypatch):
     assert json.loads(plan_path.read_text(encoding="utf-8")) == plan
 
 
+def test_ai_suggest_status_reports_unconfigured_when_no_profile_file(client):
+    c, _root = client
+    resp = c.get("/api/ai-suggest/status")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["profile"] == "default"
+    assert body["profile_config_found"] is False
+    assert body["configured"] is False
+    assert body["executable_available"] is False
+    assert any("no profiles/default.yaml" in r for r in body["reasons"])
+
+
+def test_ai_suggest_status_reports_configured_and_executable(client):
+    c, root = client
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": [sys.executable, "-p"]}}), encoding="utf-8"
+    )
+
+    resp = c.get("/api/ai-suggest/status")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["profile_config_found"] is True
+    assert body["configured"] is True
+    assert body["executable_available"] is True
+    assert body["reasons"] == []
+    # No credentials, and no full argv (which could carry secrets like API keys
+    # in a flag value), ever cross into the response.
+    assert sys.executable not in json.dumps(body)
+
+
+def test_ai_suggest_status_reports_missing_executable(client):
+    c, root = client
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": ["definitely-not-a-real-cli-xyz"]}}), encoding="utf-8"
+    )
+
+    resp = c.get("/api/ai-suggest/status")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["configured"] is True
+    assert body["executable_available"] is False
+    assert any("not found on PATH" in r for r in body["reasons"])
+
+
+def test_ai_suggest_status_reports_malformed_command_config(client):
+    c, root = client
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": "claude -p"}}), encoding="utf-8"
+    )
+
+    resp = c.get("/api/ai-suggest/status")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["profile_config_found"] is True
+    assert body["configured"] is False
+    assert any("ai_suggest config is invalid" in r for r in body["reasons"])
+
+
+def test_ai_suggest_status_rejects_invalid_profile_name(client):
+    c, _root = client
+    resp = c.get("/api/ai-suggest/status", params={"profile": "../secrets"})
+    assert resp.status_code == 400
+
+
+def test_ai_suggest_status_does_not_invoke_the_configured_cli(client, monkeypatch):
+    c, root = client
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": [sys.executable]}}), encoding="utf-8"
+    )
+
+    from podcast_autopilot import ai_suggest as ai_suggest_mod
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("status check must not run inference")
+
+    monkeypatch.setattr(ai_suggest_mod, "run_ai_suggest", fail_if_called)
+    resp = c.get("/api/ai-suggest/status")
+    assert resp.status_code == 200, resp.text
+
+
+def test_run_episode_rejects_malformed_ai_suggest_config(client):
+    c, root = client
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": "claude -p"}}), encoding="utf-8"
+    )
+    resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    assert resp.status_code == 400
+    assert "ai_suggest" in resp.json()["detail"]
+
+
+def test_ai_suggest_cuts_rejects_malformed_ai_suggest_config(client):
+    c, root = client
+    run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    _wait_for_job(c, run_resp.json()["id"])
+
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": "claude -p"}}), encoding="utf-8"
+    )
+
+    resp = c.post("/api/episodes/episode.example/parts/part1/plan/ai-suggest", json={})
+    assert resp.status_code == 400
+    assert "ai_suggest" in resp.json()["detail"]
+
+
 def test_media_range_request_returns_partial_content(client):
     c, root = client
     run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})

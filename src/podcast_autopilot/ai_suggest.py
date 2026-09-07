@@ -13,6 +13,7 @@ detectors already in this pipeline.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from dataclasses import dataclass
 
@@ -51,6 +52,15 @@ def build_prompt(segments: list[dict], duration: float) -> str:
         "per span you recommend cutting. Reply with [] if nothing stands out."
     )
     return "\n".join(lines)
+
+
+def command_executable_available(command: list[str]) -> bool:
+    """Whether the configured command's executable can be located, without
+    running it. A presence check only -- it cannot confirm the CLI is
+    authenticated or that inference will actually succeed."""
+    if not command:
+        return False
+    return shutil.which(command[0]) is not None
 
 
 def _extract_json_array(text: str) -> list:

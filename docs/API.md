@@ -29,6 +29,7 @@ When `web/dist` exists, all other non-API routes serve static assets with an SPA
   - [`PUT /api/episodes/{id}/parts/{part}/plan`](#put-apiepisodesidpartspartplan)
   - [`POST /api/episodes/{id}/parts/{part}/plan/cuts`](#post-apiepisodesidpartspartplancuts)
   - [`POST /api/episodes/{id}/parts/{part}/plan/ai-suggest`](#post-apiepisodesidpartspartplanai-suggest)
+  - [`GET /api/ai-suggest/status`](#get-apiai-suggeststatus)
   - [`GET /api/episodes/{id}/parts/{part}/transcript`](#get-apiepisodesidpartsparttranscript)
   - [`GET /api/episodes/{id}/parts/{part}/peaks`](#get-apiepisodesidpartspartpeaks)
 - [Clips](#clips)
@@ -707,9 +708,43 @@ by calling `POST .../plan/cuts` with its `start`/`end`/`reason`.
 ```
 
 #### Error Responses
-- `400 Bad Request`: `ai_suggest.command` is not set for the resolved profile.
+- `400 Bad Request`: `ai_suggest.command` is not set for the resolved profile, or the profile's `ai_suggest` config is malformed (e.g. `command` is a string instead of an argv list).
 - `404 Not Found`: `plan.json`, `transcript.json`, or the part's clean audio not found.
 - `502 Bad Gateway`: the configured CLI was not found, timed out, exited non-zero, or did not reply with a JSON array.
+
+---
+
+### `GET /api/ai-suggest/status`
+
+Read-only check of whether `ai_suggest` is usable for a profile, meant to be called *before* sending a transcript
+so the UI can distinguish "not set up" from "set up but broken" from "ready." Never shells out to the configured
+CLI: it cannot confirm the CLI is authenticated or that inference will actually succeed, only that the profile
+config resolves, `ai_suggest.command` is set and well-formed, and that command's executable can be located.
+
+#### Query Parameters
+- `profile` (optional, default `"default"`): resolved the same way as other endpoints' `profile` field, but
+  relative to the server's project root rather than its working directory, and rejected outright if it isn't a
+  plain filename-safe segment (no `/`, `..`, etc.) rather than silently falling back to built-in defaults.
+
+#### Response (200 OK)
+
+```json
+{
+  "profile": "default",
+  "profile_config_found": true,
+  "configured": true,
+  "executable_available": true,
+  "reasons": []
+}
+```
+
+`reasons` is a list of actionable, human-readable strings explaining any gap (e.g. no profile file found for that
+name, `ai_suggest.command` unset, the config is malformed, or the configured executable isn't on `PATH`). The
+response never includes the full configured command (only, when relevant, its executable name in a `reasons`
+string) or anything about authentication -- a passing `executable_available` is not proof the CLI is logged in.
+
+#### Error Responses
+- `400 Bad Request`: `profile` is not a valid profile name (contains a path separator, is `.`/`..`, or is empty).
 
 ---
 

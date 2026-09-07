@@ -4,8 +4,16 @@ import os
 from pathlib import Path
 
 import pytest
+import yaml
 
-from podcast_autopilot.config import AppConfig, FFmpegNotFoundError, resolve_binary, resolve_ffmpeg_binaries
+from podcast_autopilot.config import (
+    AISuggestConfigError,
+    AppConfig,
+    FFmpegNotFoundError,
+    load_config,
+    resolve_binary,
+    resolve_ffmpeg_binaries,
+)
 
 EXE = ".exe" if os.name == "nt" else ""
 
@@ -40,3 +48,67 @@ def test_ffmpeg_path_exe_without_sibling_falls_through(tmp_path: Path, monkeypat
     assert resolve_binary("ffmpeg", str(lonely)) == lonely
     with pytest.raises(FFmpegNotFoundError):
         resolve_binary("ffprobe", str(lonely))
+
+
+def _write_config(tmp_path: Path, data: dict) -> Path:
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return path
+
+
+def test_ai_suggest_command_accepts_nonempty_argv_list(tmp_path: Path):
+    config = load_config(_write_config(tmp_path, {"ai_suggest": {"command": ["claude", "-p"]}}))
+    assert config.ai_suggest_command == ["claude", "-p"]
+
+
+def test_ai_suggest_command_none_when_unset(tmp_path: Path):
+    config = load_config(_write_config(tmp_path, {}))
+    assert config.ai_suggest_command is None
+
+
+def test_ai_suggest_command_rejects_bare_string(tmp_path: Path):
+    """A bare string used to be silently split into one-character argv
+    entries by `list("claude -p")`; it must now be rejected instead."""
+    with pytest.raises(AISuggestConfigError):
+        load_config(_write_config(tmp_path, {"ai_suggest": {"command": "claude -p"}}))
+
+
+def test_ai_suggest_command_rejects_empty_list(tmp_path: Path):
+    with pytest.raises(AISuggestConfigError):
+        load_config(_write_config(tmp_path, {"ai_suggest": {"command": []}}))
+
+
+def test_ai_suggest_command_rejects_non_string_entries(tmp_path: Path):
+    with pytest.raises(AISuggestConfigError):
+        load_config(_write_config(tmp_path, {"ai_suggest": {"command": ["claude", 1]}}))
+
+
+def test_ai_suggest_command_rejects_blank_executable(tmp_path: Path):
+    with pytest.raises(AISuggestConfigError):
+        load_config(_write_config(tmp_path, {"ai_suggest": {"command": ["  "]}}))
+
+
+def test_ai_suggest_command_allows_blank_trailing_argv_entry(tmp_path: Path):
+    """A later argv entry may legitimately be "" -- e.g. Claude Code's
+    `--tools ""` disables built-in tools (see profiles/default.example.yaml)."""
+    config = load_config(
+        _write_config(tmp_path, {"ai_suggest": {"command": ["claude", "-p", "--tools", ""]}})
+    )
+    assert config.ai_suggest_command == ["claude", "-p", "--tools", ""]
+
+
+def test_ai_suggest_timeout_rejects_zero_or_negative(tmp_path: Path):
+    with pytest.raises(AISuggestConfigError):
+        load_config(_write_config(tmp_path, {"ai_suggest": {"command": ["claude"], "timeout_s": 0}}))
+    with pytest.raises(AISuggestConfigError):
+        load_config(_write_config(tmp_path, {"ai_suggest": {"command": ["claude"], "timeout_s": -5}}))
+
+
+def test_ai_suggest_timeout_rejects_non_finite(tmp_path: Path):
+    with pytest.raises(AISuggestConfigError):
+        load_config(_write_config(tmp_path, {"ai_suggest": {"command": ["claude"], "timeout_s": float("inf")}}))
+
+
+def test_ai_suggest_timeout_accepts_positive_number(tmp_path: Path):
+    config = load_config(_write_config(tmp_path, {"ai_suggest": {"command": ["claude"], "timeout_s": 30}}))
+    assert config.ai_suggest_timeout_s == 30.0

@@ -4,7 +4,12 @@ import subprocess
 
 import pytest
 
-from podcast_autopilot.ai_suggest import AISuggestError, build_prompt, run_ai_suggest
+from podcast_autopilot.ai_suggest import (
+    AISuggestError,
+    build_prompt,
+    command_executable_available,
+    run_ai_suggest,
+)
 
 
 def test_build_prompt_includes_timestamps_and_instructs_json_only():
@@ -84,3 +89,24 @@ def test_run_ai_suggest_caps_suggestion_count(monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run)
     result = run_ai_suggest(["fake-cli"], "prompt")
     assert len(result) == 20
+
+
+def test_command_executable_available_finds_something_on_path():
+    assert command_executable_available(["python"]) or command_executable_available(["python3"])
+
+
+def test_command_executable_available_false_for_missing_binary():
+    assert command_executable_available(["definitely-not-a-real-cli-xyz"]) is False
+
+
+def test_command_executable_available_false_for_empty_command():
+    assert command_executable_available([]) is False
+
+
+def test_command_executable_available_does_not_invoke_subprocess(monkeypatch):
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("command_executable_available must not run the command")
+
+    monkeypatch.setattr(subprocess, "run", fail_if_called)
+    monkeypatch.setattr(subprocess, "Popen", fail_if_called)
+    command_executable_available(["python"])

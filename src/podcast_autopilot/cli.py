@@ -117,10 +117,14 @@ def transcribe(
     typer.echo(f"out: {target_dir}")
 
 
-def _resolve_profile_config_path(profile: str) -> Optional[Path]:
-    profile_path = Path("profiles") / f"{profile}.yaml"
+def _resolve_profile_config_path(profile: str, base_dir: Optional[Path] = None) -> Optional[Path]:
+    """Resolve `profiles/<profile>.yaml` (falling back to the `.example.yaml`
+    template) under `base_dir`, or the current working directory if omitted --
+    the CLI's convention of running from the project root."""
+    base = Path(base_dir) if base_dir is not None else Path(".")
+    profile_path = base / "profiles" / f"{profile}.yaml"
     if not profile_path.is_file():
-        profile_path = Path("profiles") / f"{profile}.example.yaml"
+        profile_path = base / "profiles" / f"{profile}.example.yaml"
     return profile_path if profile_path.is_file() else None
 
 
