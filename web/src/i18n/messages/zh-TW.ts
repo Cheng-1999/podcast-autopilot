@@ -2,6 +2,9 @@ import en, { type MessageKey } from "./en";
 
 const zhTW: Record<MessageKey, string> = {
   ...en,
+  "profiles.failed": "無法載入處理設定檔。請確認後端已更新並重新啟動，再重試。",
+  "profiles.empty": "找不到設定檔。請在 profiles/ 加入 .yaml 檔案後重試。",
+  "profiles.retry": "重新載入設定檔",
   ...editorZhTW,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "儀表板",

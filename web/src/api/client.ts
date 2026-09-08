@@ -221,16 +221,11 @@ export async function fetchJob(jobId: string): Promise<JobStateResponse> {
 }
 
 export async function fetchProfiles(): Promise<string[]> {
-  try {
-    const resp = await fetch(`${API_BASE}/profiles`);
-    if (resp.ok) {
-      const data = await resp.json();
-      if (Array.isArray(data) && data.length > 0) return data;
-    }
-  } catch {
-    // fallback
-  }
-  return ["default", "spotify"];
+  const resp = await fetch(`${API_BASE}/profiles`);
+  if (!resp.ok) throw new Error(`Failed to load profiles (HTTP ${resp.status}).`);
+  const data: unknown = await resp.json();
+  if (!Array.isArray(data) || !data.every(name => typeof name === "string" && name.length > 0)) throw new Error("Invalid profile list returned by server.");
+  return data;
 }
 
 export function createJobEventSource(

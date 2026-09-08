@@ -56,10 +56,13 @@ export const EpisodeDetailPage: React.FC = () => {
   });
 
   // Fetch profiles
-  const { data: profiles = ["default", "spotify"] } = useQuery<string[]>({
+  const { data: profiles = [], error: profilesError, isPending: profilesLoading, refetch: reloadProfiles, isFetching: profilesFetching } = useQuery<string[]>({
     queryKey: ["profiles"],
     queryFn: fetchProfiles,
+    retry: false,
   });
+  const profilesUnavailable = profilesLoading || !!profilesError || profiles.length === 0;
+  const activeProfile = profiles.includes(runProfile) ? runProfile : profiles[0] ?? "";
 
   // Initialize stages when episode loads and not running
   useEffect(() => {
@@ -132,6 +135,7 @@ export const EpisodeDetailPage: React.FC = () => {
   // Run handler
   const handleRun = useCallback(
     async (options: { profile: string; model: string; force: boolean; skip: string[] }) => {
+      if (profilesUnavailable || !profiles.includes(options.profile)) return;
       try {
         const job = await runEpisode(id, options);
         dispatch({ type: "RESET", jobId: job.id });
@@ -156,7 +160,7 @@ export const EpisodeDetailPage: React.FC = () => {
         alert(t("detail.runFailed", { message: (err as Error).message }));
       }
     },
-    [id, episode, connectSSE, t]
+    [id, episode, connectSSE, t, profilesUnavailable, profiles]
   );
 
   // Cancel handler
@@ -179,13 +183,13 @@ export const EpisodeDetailPage: React.FC = () => {
       if (e.key === "r" || e.key === "R") {
         if (runState.status !== "running") {
           e.preventDefault();
-          handleRun({ profile: runProfile, model: runModel, force: false, skip: [] });
+          handleRun({ profile: activeProfile, model: runModel, force: false, skip: [] });
         }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [runState.status, handleRun, runProfile, runModel]);
+  }, [runState.status, handleRun, activeProfile, runModel]);
 
   const isRunning = runState.status === "running";
   const statusInfo = getStatusDisplay(isRunning ? "running" : episode?.status, t);
@@ -327,10 +331,16 @@ export const EpisodeDetailPage: React.FC = () => {
             </div>
           )}
           {/* Run Controls */}
+          {profilesLoading && <p role="status">{t("controls.profile")}: {t("common.loading")}</p>}
+          {(profilesError || (!profilesLoading && profiles.length === 0)) && <div role="alert">
+            <p>{profilesError ? t("profiles.failed") : t("profiles.empty")}</p>
+            <button className="dense-btn" disabled={profilesFetching} onClick={() => void reloadProfiles()}>{t("profiles.retry")}</button>
+          </div>}
           <RunControls
             profiles={profiles}
+            profilesUnavailable={profilesUnavailable}
             isRunning={isRunning}
-            profile={runProfile}
+            profile={activeProfile}
             model={runModel}
             onProfileChange={setRunProfile}
             onModelChange={setRunModel}

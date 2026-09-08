@@ -2,6 +2,9 @@ import en, { type MessageKey } from "./en";
 
 const ja: Record<MessageKey, string> = {
   ...en,
+  "profiles.failed": "処理プロファイルを取得できません。サーバーを更新・再起動して再試行してください。",
+  "profiles.empty": "profiles/ に .yaml ファイルを追加して再試行してください。",
+  "profiles.retry": "プロファイルを再取得",
   ...editorJa,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "ダッシュボード",

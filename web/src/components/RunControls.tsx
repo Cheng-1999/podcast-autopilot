@@ -6,6 +6,7 @@ import { formatCount } from "../lib/format";
 interface RunControlsProps {
   profiles: string[];
   isRunning: boolean;
+  profilesUnavailable?: boolean;
   profile: string;
   model: string;
   onProfileChange: (profile: string) => void;
@@ -17,6 +18,7 @@ interface RunControlsProps {
 export const RunControls: React.FC<RunControlsProps> = ({
   profiles,
   isRunning,
+  profilesUnavailable = false,
   profile,
   model,
   onProfileChange,
@@ -36,7 +38,7 @@ export const RunControls: React.FC<RunControlsProps> = ({
   };
 
   const handleRun = () => {
-    if (isRunning) return;
+    if (isRunning || profilesUnavailable || !profiles.includes(profile)) return;
     onRun({ profile, model, force, skip: skipStages });
   };
 
@@ -67,7 +69,7 @@ export const RunControls: React.FC<RunControlsProps> = ({
             className="dense-select"
             value={profile}
             onChange={(e) => onProfileChange(e.target.value)}
-            disabled={isRunning}
+            disabled={isRunning || profilesUnavailable}
           >
             {profiles.map((p) => (
               <option key={p} value={p}>
@@ -192,7 +194,7 @@ export const RunControls: React.FC<RunControlsProps> = ({
           data-testid="run-button"
           className="dense-btn primary"
           onClick={handleRun}
-          disabled={isRunning}
+          disabled={isRunning || profilesUnavailable || !profiles.includes(profile)}
         >
           <span>{t("controls.run")}</span>
           <span className="kbd-hint" style={{ color: "#0F1216", backgroundColor: "rgba(0,0,0,0.15)" }}>

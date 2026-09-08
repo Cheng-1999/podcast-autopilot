@@ -1,6 +1,9 @@
 // Canonical catalog: the source of truth for MessageKey. Every other locale's
 // catalog is a Partial of this shape -- a key missing there falls back to here.
 const en = {
+  "profiles.failed": "Could not load processing profiles. Check the server is up to date, then retry.",
+  "profiles.empty": "No profiles found. Add a .yaml file under profiles/, then retry.",
+  "profiles.retry": "Retry profiles",
   ...editorEn,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "DASHBOARD",

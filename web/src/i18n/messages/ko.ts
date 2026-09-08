@@ -2,6 +2,9 @@ import en, { type MessageKey } from "./en";
 
 const ko: Record<MessageKey, string> = {
   ...en,
+  "profiles.failed": "처리 프로필을 불러올 수 없습니다. 서버 업데이트 및 재시작 후 다시 시도하세요.",
+  "profiles.empty": "profiles/에 .yaml 파일을 추가한 후 다시 시도하세요.",
+  "profiles.retry": "프로필 다시 불러오기",
   ...editorKo,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "대시보드",

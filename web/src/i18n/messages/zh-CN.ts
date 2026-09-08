@@ -2,6 +2,9 @@ import en, { type MessageKey } from "./en";
 
 const zhCN: Record<MessageKey, string> = {
   ...en,
+  "profiles.failed": "无法加载处理配置。请确认后端已更新并重启，再重试。",
+  "profiles.empty": "找不到配置。请在 profiles/ 添加 .yaml 文件后重试。",
+  "profiles.retry": "重新加载配置",
   ...editorZhCN,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "仪表板",

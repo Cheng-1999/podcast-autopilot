@@ -40,6 +40,20 @@ ALLOWED_UPLOAD_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a"}
 router = APIRouter(prefix="/api")
 
 
+@router.get("/profiles")
+def list_profiles(request: Request) -> list[str]:
+    """List names supported by the CLI, including example-file fallback."""
+    directory = _project_root(request) / "profiles"
+    if not directory.is_dir():
+        return []
+    names = set()
+    for path in directory.glob("*.yaml"):
+        name = path.name.removesuffix(".yaml").removesuffix(".example")
+        if name and media_mod._is_safe_segment(name) and cli_mod._resolve_profile_config_path(name, base_dir=_project_root(request)) is not None:
+            names.add(name)
+    return sorted(names, key=lambda name: (name != "default", name.casefold(), name))
+
+
 def _job_manager(request: Request) -> JobManager:
     return request.app.state.job_manager
 
