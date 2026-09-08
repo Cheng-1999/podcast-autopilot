@@ -15,7 +15,7 @@
 .editor-scroll input { flex: 1; min-width: 60px; }
 .editor-selection { margin-top: 12px; padding-top: 12px; border-top: var(--border-subtle); }
 .editor-status { flex: 1; min-width: 80px; color: #62d5b8; font-size: 12px; }
-.audio-editor .editor-error { white-space: pre-wrap; color: var(--semantic-red); border-left: 3px solid var(--semantic-red); padding: 12px; }
+.audio-editor .editor-error { white-space: pre-wrap; color: var(--semantic-red); padding: 12px 0; }
 .editor-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
 .editor-transcript, .editor-items { height: 420px; min-width: 0; overflow: auto; }
 .editor-item { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: var(--border-subtle); }

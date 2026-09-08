@@ -26,6 +26,14 @@ redoes; Delete cuts the selection. Text/number fields keep their normal keyboard
   confirmation when there are unsaved changes.
 - Previous saved plans are retained in `out/<episode>/parts/<part>/editor-history/`.
   Undo history is currently limited to 100 in-memory changes per editor session.
+- Unsaved items are backed up in this browser tab's session storage. Reloading or
+  navigating away and returning offers Restore, Download JSON, and Discard.
+  Restoration requires the original plan revision and audio hash to match. A
+  changed plan/audio keeps the backup available for download but blocks restoration.
+  Saving clears the backup. Closing the tab can remove it; use Save for permanent
+  storage. Other tabs keep independent drafts. Storage failures show a warning
+  and retry action. Unreadable/unsupported backups are preserved for raw JSON
+  download until explicitly discarded; they are never automatically overwritten.
 - Server-side editing reservations exclude background jobs, deletion and writes
   from the older Review screen. Separate CLI processes do not share this lock;
   avoid running the CLI against an episode while editing it in the dashboard.
@@ -57,8 +65,9 @@ saved-plan undo, preview cleanup and exclusion of legacy writes.
 
 Priority order:
 
-1. Persist unsaved drafts and provide a saved-version browser. Current undo is
-   session-local, and browser Back/Forward is not intercepted by the router.
+1. Provide a saved-version browser and recovery after closing a tab. Unsaved draft
+   recovery now covers reload and Back/Forward in the same tab; full undo history
+   remains session-local, and browser Back/Forward is not intercepted by the router.
 2. Make previews asynchronous, cancellable and limited to the selected splice.
    Current whole-part rendering and browser blob downloads can be expensive for
    long recordings; they use an HTTP request rather than the job-progress UI.

@@ -1,4 +1,4 @@
-import React, { useEffect, useReducer, useRef, useState } from "react";
+import React, { lazy, Suspense, useEffect, useReducer, useRef, useState } from "react";
 import { Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { fetchHealth, fetchEpisodes, fetchJob, createJobEventSource } from "./api/client";
@@ -9,12 +9,13 @@ import { EpisodeDetailPage } from "./pages/EpisodeDetailPage";
 import { NewEpisodePage } from "./pages/NewEpisodePage";
 import { ClipsPage } from "./pages/ClipsPage";
 import { ReviewPage } from "./pages/ReviewPage";
-import { AudioEditorPage } from "./editor/AudioEditorPage";
 import { DeliverablesPage } from "./pages/DeliverablesPage";
 import { confirmNavigation } from "./lib/navigationGuard";
 import { TourOverlay } from "./tour/TourOverlay";
 import { useLocale } from "./i18n";
 import type { EpisodeSummary } from "./api/types";
+
+const AudioEditorPage = lazy(() => import("./editor/AudioEditorPage").then(module => ({ default: module.AudioEditorPage })));
 
 export const App: React.FC = () => {
   const navigate = useNavigate();
@@ -158,7 +159,7 @@ export const App: React.FC = () => {
           <Route path="/episodes/new" element={<NewEpisodePage />} />
           <Route path="/episodes/:id" element={<EpisodeDetailPage />} />
           <Route path="/episodes/:id/review" element={<ReviewPage />} />
-          <Route path="/episodes/:id/editor" element={<AudioEditorPage />} />
+          <Route path="/episodes/:id/editor" element={<Suspense fallback={<p>{t("editor.loading")}</p>}><AudioEditorPage /></Suspense>} />
           <Route path="/episodes/:id/clips" element={<ClipsPage />} />
           <Route path="/episodes/:id/deliverables" element={<DeliverablesPage />} />
           <Route path="*" element={<Navigate to="/episodes" replace />} />

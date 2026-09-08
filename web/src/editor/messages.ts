@@ -1,4 +1,13 @@
 export const editorEn = {
+  "editor.unreadableBackup": "This backup cannot be read by this version of the editor. It has been preserved: download it before discarding.",
+  "editor.retryBackup": "Retry draft backup",
+  "editor.recoveryTitle": "Unsaved draft found",
+  "editor.recoveryHint": "Your edits from this tab are available. Restore them to continue editing.",
+  "editor.recoveryConflict": "The saved plan or source audio changed. Download this draft for reference, or discard it; it cannot safely replace the current plan.",
+  "editor.restoreDraft": "Restore draft",
+  "editor.downloadDraft": "Download draft JSON",
+  "editor.discardDraft": "Discard draft",
+  "editor.storageFailed": "Draft recovery is unavailable in this browser. Save your plan before leaving.",
   "editor.audioError": "Audio could not be loaded. Check that the episode has finished processing.",
   "editor.title": "Audio Editor", "editor.hint": "Drag to select audio. Drag either green edge to refine the range. All times refer to the cleaned source.",
   "editor.start": "Start (seconds)", "editor.end": "End (seconds)", "editor.cut": "Cut selection", "editor.undo": "Undo", "editor.redo": "Redo",
@@ -13,6 +22,15 @@ export const editorEn = {
 };
 type EditorMessages = { [K in keyof typeof editorEn]: string };
 export const editorZhTW: EditorMessages = {
+  "editor.unreadableBackup": "此版本無法讀取這份備份。備份仍完整保留，捨棄前可先下載。",
+  "editor.retryBackup": "重試草稿備份",
+  "editor.recoveryTitle": "找到未儲存的草稿",
+  "editor.recoveryHint": "此分頁保留了先前的剪輯。還原草稿即可繼續編輯。",
+  "editor.recoveryConflict": "已儲存的計畫或來源音訊已變更。請下載草稿供參考，或捨棄草稿；無法安全取代目前計畫。",
+  "editor.restoreDraft": "還原草稿",
+  "editor.downloadDraft": "下載草稿 JSON",
+  "editor.discardDraft": "捨棄草稿",
+  "editor.storageFailed": "此瀏覽器無法保留草稿。離開前請儲存計畫。",
   "editor.audioError": "無法載入音訊，請確認此集已處理完成。",
   "editor.title": "音訊編輯器", "editor.hint": "拖曳選取音訊，拖曳綠色邊界微調範圍。時間均對應清理後的原始音訊。",
   "editor.start": "開始（秒）", "editor.end": "結束（秒）", "editor.cut": "剪除選取範圍", "editor.undo": "復原", "editor.redo": "重做",
@@ -26,6 +44,15 @@ export const editorZhTW: EditorMessages = {
   "editor.reload": "重新載入已儲存計畫", "editor.loading": "正在載入音訊編輯器…", "editor.saveApply": "儲存並套用", "editor.proposal": "套用建議",
 };
 export const editorZhCN: EditorMessages = {
+  "editor.unreadableBackup": "此版本无法读取这份备份。备份仍完整保留，丢弃前可先下载。",
+  "editor.retryBackup": "重试草稿备份",
+  "editor.recoveryTitle": "找到未保存的草稿",
+  "editor.recoveryHint": "此标签页保留了之前的剪辑。恢复草稿即可继续编辑。",
+  "editor.recoveryConflict": "已保存的计划或源音频已更改。请下载草稿供参考，或丢弃草稿；无法安全替换当前计划。",
+  "editor.restoreDraft": "恢复草稿",
+  "editor.downloadDraft": "下载草稿 JSON",
+  "editor.discardDraft": "丢弃草稿",
+  "editor.storageFailed": "此浏览器无法保留草稿。离开前请保存计划。",
   "editor.audioError": "无法加载音频，请确认此集已处理完成。",
   "editor.title": "音频编辑器", "editor.hint": "拖动选择音频，拖动绿色边界微调范围。时间均对应清理后的原始音频。",
   "editor.start": "开始（秒）", "editor.end": "结束（秒）", "editor.cut": "剪除选区", "editor.undo": "撤销", "editor.redo": "重做", "editor.listen": "试听选区",
@@ -37,6 +64,15 @@ export const editorZhCN: EditorMessages = {
   "editor.reload": "重新加载已保存计划", "editor.loading": "正在加载音频编辑器…", "editor.saveApply": "保存并应用", "editor.proposal": "应用建议",
 };
 export const editorJa: EditorMessages = {
+  "editor.unreadableBackup": "このバージョンではバックアップを読み込めません。保持されていますので、破棄する前にダウンロードできます。",
+  "editor.retryBackup": "下書きの保存を再試行",
+  "editor.recoveryTitle": "未保存の下書きがあります",
+  "editor.recoveryHint": "このタブの編集を復元して作業を続けられます。",
+  "editor.recoveryConflict": "保存済みプランまたは元音声が変更されました。下書きを参考用にダウンロードするか破棄してください。現在のプランを安全に置き換えることはできません。",
+  "editor.restoreDraft": "下書きを復元",
+  "editor.downloadDraft": "下書き JSON をダウンロード",
+  "editor.discardDraft": "下書きを破棄",
+  "editor.storageFailed": "このブラウザーでは下書きを保持できません。移動する前に保存してください。",
   "editor.audioError": "音声を読み込めません。エピソードの処理が完了しているか確認してください。",
   "editor.title": "音声エディター", "editor.hint": "ドラッグで範囲を選択し、緑の端を動かして調整します。時刻は処理済みの元音声に対応します。",
   "editor.start": "開始（秒）", "editor.end": "終了（秒）", "editor.cut": "選択範囲をカット", "editor.undo": "元に戻す", "editor.redo": "やり直す", "editor.listen": "選択範囲を試聴",
@@ -48,6 +84,15 @@ export const editorJa: EditorMessages = {
   "editor.reload": "保存済みプランを再読み込み", "editor.loading": "音声エディターを読み込み中…", "editor.saveApply": "保存して適用", "editor.proposal": "提案を適用",
 };
 export const editorKo: EditorMessages = {
+  "editor.unreadableBackup": "이 버전에서는 백업을 읽을 수 없습니다. 백업은 보관되어 있으며 삭제 전에 다운로드할 수 있습니다.",
+  "editor.retryBackup": "초안 백업 다시 시도",
+  "editor.recoveryTitle": "저장하지 않은 초안이 있습니다",
+  "editor.recoveryHint": "이 탭의 편집 내용을 복원하여 계속 작업할 수 있습니다.",
+  "editor.recoveryConflict": "저장된 계획이나 원본 오디오가 변경되었습니다. 초안을 참고용으로 다운로드하거나 삭제하세요. 현재 계획을 안전하게 대체할 수 없습니다.",
+  "editor.restoreDraft": "초안 복원",
+  "editor.downloadDraft": "초안 JSON 다운로드",
+  "editor.discardDraft": "초안 삭제",
+  "editor.storageFailed": "이 브라우저에서는 초안을 보관할 수 없습니다. 나가기 전에 계획을 저장하세요.",
   "editor.audioError": "오디오를 불러올 수 없습니다. 에피소드 처리가 완료되었는지 확인하세요.",
   "editor.title": "오디오 편집기", "editor.hint": "드래그하여 범위를 선택하고 녹색 가장자리를 움직여 조정하세요. 시간은 정리된 원본 오디오 기준입니다.",
   "editor.start": "시작(초)", "editor.end": "끝(초)", "editor.cut": "선택 영역 자르기", "editor.undo": "실행 취소", "editor.redo": "다시 실행", "editor.listen": "선택 영역 듣기",

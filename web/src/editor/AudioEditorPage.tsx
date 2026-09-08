@@ -9,6 +9,7 @@ import { TranscriptPane } from "../components/TranscriptPane";
 import { loadEditor, saveEditor, renderPreview, type EditorSnapshot } from "./api";
 import { change, undo, redo, cutSelection, type History, type Selection } from "./draft";
 import { Timeline } from "./Timeline";
+import { draftKey, parseDraft, canRestore, type StoredDraft } from "./recovery";
 import "./editor.css";
 
 export function AudioEditorPage() {
@@ -47,6 +48,10 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   const [rendering, setRendering] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
+  const [recovery, setRecovery] = useState<StoredDraft | null>(null);
+  const [unreadableBackup, setUnreadableBackup] = useState<string | null>(null);
+  const [storageFailed, setStorageFailed] = useState(false);
+  const [storageAttempt, setStorageAttempt] = useState(0);
   const [preview, setPreview] = useState<{ url: string; items: string } | null>(null);
   const audio = useRef<HTMLAudioElement>(null);
   const editedAudio = useRef<HTMLAudioElement>(null);
@@ -57,10 +62,11 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   const { data: transcript } = useQuery({ queryKey: ["transcript", id, part], queryFn: () => fetchTranscript(id, part) });
   const itemsKey = JSON.stringify(history.present);
   const dirty = snapshot !== null && itemsKey !== JSON.stringify(snapshot.plan.items);
+  const backupPending = recovery !== null || unreadableBackup !== null;
   const stale = preview !== null && preview.items !== itemsKey;
   const duration = snapshot?.plan.source.duration ?? 0;
   const validRange = Number.isFinite(selection.start) && Number.isFinite(selection.end) && selection.start >= 0 && selection.end <= duration && selection.end - selection.start >= 0.01;
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (offerRecovery = true) => {
     const generation = ++loadingGeneration.current;
     setBusy(true); setError("");
     try {
@@ -68,10 +74,32 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       if (!mounted.current || generation !== loadingGeneration.current) return;
       setSnapshot(result); setHistory({ past: [], present: result.plan.items, future: [] }); setSaved(false);
       setPreview(null);
+      try {
+        if (offerRecovery) {
+          const raw = sessionStorage.getItem(draftKey(id, part));
+          const parsed = parseDraft(raw);
+          setRecovery(parsed);
+          setUnreadableBackup(raw !== null && !parsed ? raw : null);
+        } else { sessionStorage.removeItem(draftKey(id, part)); setRecovery(null); setUnreadableBackup(null); }
+      } catch { setStorageFailed(true); }
     } catch (err) { if (mounted.current) setError((err as Error).message); }
     finally { if (mounted.current && generation === loadingGeneration.current) setBusy(false); }
   }, [id, part]);
   useEffect(() => { mounted.current = true; void reload(); return () => { mounted.current = false; }; }, [reload]);
+  useEffect(() => {
+    // Per-tab storage avoids one editor tab overwriting another tab's draft.
+    // Keep an offered recovery untouched until the user restores or discards it.
+    if (!snapshot || backupPending) return;
+    try {
+      if (dirty) {
+        const data: StoredDraft = { version: 1, revision: snapshot.revision, sourceHash: snapshot.plan.source.sha256, items: history.present };
+        const raw = JSON.stringify(data);
+        if (raw.length > 4_000_000) throw new Error("Draft storage limit reached");
+        sessionStorage.setItem(draftKey(id, part), raw);
+      } else sessionStorage.removeItem(draftKey(id, part));
+      setStorageFailed(false);
+    } catch { setStorageFailed(true); }
+  }, [snapshot, history.present, dirty, backupPending, id, part, storageAttempt]);
   useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
   useEffect(() => {
     const check = () => !busy && (!dirty || window.confirm(t("review.leaveConfirm")));
@@ -87,14 +115,14 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
     setTime(value);
   }
   const cut = useCallback(() => {
-    if (busy) return;
+    if (busy || backupPending) return;
     try {
       // getRandomValues also works on the dashboard's plain-HTTP LAN URL.
       const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
       const next = cutSelection(history.present, selection, duration, `manual-${token}`);
       setHistory(change(history, next)); setError(""); setSaved(false);
     } catch (err) { setError(t((err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); }
-  }, [busy, history, selection, duration, t]);
+  }, [busy, backupPending, history, selection, duration, t]);
   async function playSource() {
     if (!audio.current) return;
     editedAudio.current?.pause();
@@ -102,7 +130,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   }
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
-      if (busy || !snapshot || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || event.target instanceof HTMLMediaElement || (event.target instanceof HTMLElement && event.target.isContentEditable)) return;
+      if (busy || backupPending || !snapshot || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || event.target instanceof HTMLMediaElement || (event.target instanceof HTMLElement && event.target.isContentEditable)) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
         event.preventDefault(); setHistory(current => event.shiftKey ? redo(current) : undo(current));
       } else if (event.key === "Delete") { event.preventDefault(); cut(); }
@@ -113,12 +141,13 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       }
     };
     window.addEventListener("keydown", handler); return () => window.removeEventListener("keydown", handler);
-  }, [busy, snapshot, cut]);
+  }, [busy, backupPending, snapshot, cut]);
   async function save(apply = false) {
-    if (!snapshot || busy) return;
+    if (!snapshot || busy || backupPending) return;
     setBusy(true); setError("");
     try {
       const result = await saveEditor(id, part, snapshot.revision, history.present);
+      // The echoed canonical items make dirty=false, clearing the backup effect.
       setSnapshot(result); setSaved(true);
       if (apply) { await runEpisode(id, parseReapplyOptions(reapply)); navigate(`/episodes/${id}`); }
     } catch (err) { setError((err as Error).message); }
@@ -135,13 +164,30 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   }
   return <>
     {error && <p className="editor-error" role="alert">{error}</p>}
+    {storageFailed && <div><p role="alert">{t("editor.storageFailed")}</p><button className="dense-btn" onClick={() => setStorageAttempt(value => value + 1)}>{t("editor.retryBackup")}</button></div>}
+    {backupPending && snapshot && <section className="editor-surface" aria-label={t("editor.recoveryTitle")}>
+      <h2>{t("editor.recoveryTitle")}</h2>
+      <p>{unreadableBackup !== null ? t("editor.unreadableBackup") : recovery && canRestore(recovery, snapshot.revision, snapshot.plan.source.sha256) ? t("editor.recoveryHint") : t("editor.recoveryConflict")}</p>
+      <div className="editor-toolbar">
+        <button className="dense-btn primary" disabled={busy || !recovery || !canRestore(recovery, snapshot.revision, snapshot.plan.source.sha256)} onClick={() => { if (recovery) { setHistory(change(history, recovery.items)); setRecovery(null); } }}>{t("editor.restoreDraft")}</button>
+        <button className="dense-btn" onClick={() => {
+          const url = URL.createObjectURL(new Blob([unreadableBackup ?? JSON.stringify(recovery, null, 2)], { type: "application/json" }));
+          const link = document.createElement("a"); link.href = url; link.download = `${part}-draft.json`; link.click();
+          window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }}>{t("editor.downloadDraft")}</button>
+        <button className="dense-btn" disabled={busy} onClick={() => {
+          if (!window.confirm(t("review.leaveConfirm"))) return;
+          try { sessionStorage.removeItem(draftKey(id, part)); setRecovery(null); setUnreadableBackup(null); } catch { setStorageFailed(true); }
+        }}>{t("editor.discardDraft")}</button>
+      </div>
+    </section>}
     <div className="editor-toolbar">
       <button className="dense-btn" disabled={busy || !history.past.length} onClick={() => setHistory(undo)}>{t("editor.undo")}</button>
       <button className="dense-btn" disabled={busy || !history.future.length} onClick={() => setHistory(redo)}>{t("editor.redo")}</button>
       <span className="editor-status" role="status">{dirty ? t("review.unsaved") : saved ? t("editor.saved") : ""}</span>
       <button className="dense-btn" disabled={busy || !snapshot || !dirty} onClick={() => void save()}>{t("common.save")}</button>
-      <button className="dense-btn primary" disabled={busy || !snapshot} onClick={() => void save(true)}>{t("editor.saveApply")}</button>
-      <button className="dense-btn" disabled={busy} onClick={() => { if (!dirty || window.confirm(t("review.leaveConfirm"))) void reload(); }}>{t("editor.reload")}</button>
+      <button className="dense-btn primary" disabled={busy || backupPending || !snapshot} onClick={() => void save(true)}>{t("editor.saveApply")}</button>
+      <button className="dense-btn" disabled={busy} onClick={() => { if ((!dirty && !backupPending) || window.confirm(t("review.leaveConfirm"))) void reload(false); }}>{t("editor.reload")}</button>
     </div>
     {!snapshot ? <p>{busy ? t("editor.loading") : t("editor.prepare")}</p> : <>
       <section className="editor-surface">
@@ -164,7 +210,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
           <label>{t("editor.start")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.start) ? selection.start : ""} disabled={busy} onChange={e => setSelection({ ...selection, start: e.target.valueAsNumber })} /></label>
           <label>{t("editor.end")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.end) ? selection.end : ""} disabled={busy} onChange={e => setSelection({ ...selection, end: e.target.valueAsNumber })} /></label>
           <button className="dense-btn" disabled={!validRange || busy} onClick={() => { seek(selection.start); stopAt.current = selection.end; void playSource(); }}>{t("editor.listen")}</button>
-          <button className="dense-btn primary" disabled={!validRange || busy} onClick={cut}>{t("editor.cut")}</button>
+          <button className="dense-btn primary" disabled={!validRange || busy || backupPending} onClick={cut}>{t("editor.cut")}</button>
         </div>
         <p className="editor-shortcuts">{t("editor.shortcuts")}</p>
       </section>
@@ -183,7 +229,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
             <button className="editor-range" onClick={() => { setSelection({ start: item.start, end: item.end }); setOffset(Math.max(0, item.start - 1)); seek(item.start); }}>
               <span className="mono">{formatTimeTenths(item.start, locale)} – {formatTimeTenths(item.end, locale)}</span><span>{item.reason || item.kind}</span>
             </button>
-            {item.kind !== "cut" && <label><input type="checkbox" aria-label={`${t("editor.proposal")} ${formatTimeTenths(item.start, locale)}`} checked={item.enabled} disabled={busy} onChange={() => { setHistory(change(history, history.present.map(row => row.id === item.id ? { ...row, enabled: !row.enabled } : row))); setSaved(false); }} />{t("editor.proposal")}</label>}
+            {item.kind !== "cut" && <label><input type="checkbox" aria-label={`${t("editor.proposal")} ${formatTimeTenths(item.start, locale)}`} checked={item.enabled} disabled={busy || backupPending} onChange={() => { setHistory(change(history, history.present.map(row => row.id === item.id ? { ...row, enabled: !row.enabled } : row))); setSaved(false); }} />{t("editor.proposal")}</label>}
           </div>)}
         </section>
       </div>
