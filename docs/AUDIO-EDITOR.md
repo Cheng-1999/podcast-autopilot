@@ -6,8 +6,19 @@ The old **Review waveform** entry is merged into this workspace; `/review` links
 redirect to `/editor`. AI setup, suggestions, transcript and manual editing share
 one draft. Accepting an AI suggestion is undoable and does not save automatically.
 
-Recordings longer than two minutes open at a 30-second detail view. Use **Fit
-recording**, **30-second detail**, or **Zoom to selection** to change the view.
+Recordings longer than ten seconds open at a 10-second detail view. **Time window**
+offers 2, 5, 10, 15, 30 and 60 seconds or the complete recording. **Previous/Next
+window** moves by one visible interval; **Zoom to selection** focuses on a cut.
+Detail views show each WAV channel independently (Left/Right for stereo, Mono for
+one channel), at the same amplitude scale. Selection, playback and cuts remain
+linked across channels; this is not independent per-channel editing. The full
+recording overview above 120 seconds remains explicitly labelled combined.
+
+Important: the current voice-cleaning pipeline writes mono (`voice_chain.py`).
+Existing cleaned EP5 audio is mono, so it correctly displays one lane. Stereo
+display is supported and tested with real two-channel WAV sample data, but
+preserving stereo through cleaning/reprocessing existing recordings is separate
+work; no original recording or existing plan is changed by this UI feature.
 Windows of at most 120 seconds read actual PCM WAV samples through HTTP byte
 ranges instead of stretching the 2,000-bucket overview. Dark peaks retain
 transients; the lighter RMS layer shows average energy. Stereo channels are

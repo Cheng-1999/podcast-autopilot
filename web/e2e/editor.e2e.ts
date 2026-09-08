@@ -1,17 +1,17 @@
 import { test, expect } from "@playwright/test";
 
-function wav(seconds: number) {
-  const rate = 16000, size = seconds * rate * 2;
+function wav(seconds: number, channels = 1) {
+  const rate = 16000, size = seconds * rate * 2 * channels;
   const bytes = Buffer.alloc(44 + size);
   bytes.write("RIFF", 0); bytes.writeUInt32LE(36 + size, 4); bytes.write("WAVEfmt ", 8);
-  bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
-  bytes.writeUInt32LE(rate, 24); bytes.writeUInt32LE(rate * 2, 28); bytes.writeUInt16LE(2, 32); bytes.writeUInt16LE(16, 34);
+  bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(channels, 22);
+  bytes.writeUInt32LE(rate, 24); bytes.writeUInt32LE(rate * 2 * channels, 28); bytes.writeUInt16LE(2 * channels, 32); bytes.writeUInt16LE(16, 34);
   bytes.write("data", 36); bytes.writeUInt32LE(size, 40);
-  for (let i = 0; i < size / 2; i++) bytes.writeInt16LE(Math.round(Math.sin(i / rate * 440 * Math.PI * 2) * 4000), 44 + i * 2);
+  for (let i = 0; i < seconds * rate; i++) for (let channel = 0; channel < channels; channel++) bytes.writeInt16LE(Math.round(Math.sin(i / rate * 440 * Math.PI * 2) * (channel ? 1000 : 4000)), 44 + (i * channels + channel) * 2);
   return bytes;
 }
 
-test("editor selects, cuts, undoes, previews, saves and protects stale drafts", async ({ page }, testInfo) => {
+for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes, previews, saves and protects stale drafts`, async ({ page }, testInfo) => {
   const browserErrors: string[] = [];
   page.on("pageerror", error => browserErrors.push(error.message));
   await page.addInitScript(() => { localStorage.setItem("autopilot.locale", "en"); localStorage.setItem("autopilot.tour.status", "dismissed"); });
@@ -43,7 +43,7 @@ test("editor selects, cuts, undoes, previews, saves and protects stale drafts", 
       return route.fulfill({ json: { plan: plan(), revision } });
     }
     if (path.includes("/media/")) {
-      const bytes = wav(60), requestRange = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers()["range"] ?? "");
+      const bytes = wav(60, channels), requestRange = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers()["range"] ?? "");
       if (requestRange) {
         const start = Number(requestRange[1]), end = Math.min(bytes.length - 1, requestRange[2] ? Number(requestRange[2]) : bytes.length - 1);
         return route.fulfill({ status: 206, headers: { "Content-Range": `bytes ${start}-${end}/${bytes.length}` }, contentType: "audio/wav", body: bytes.subarray(start, end + 1) });
@@ -56,9 +56,15 @@ test("editor selects, cuts, undoes, previews, saves and protects stale drafts", 
   await expect(page).toHaveURL(/\/editor$/);
   await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
   const canvas = page.locator(".editor-timeline");
-  await page.getByRole("button", { name: "30-second detail", exact: true }).click();
+  await page.getByLabel("Time window", { exact: true }).selectOption("2");
   await expect(page.getByText("Detailed waveform ·", { exact: false })).toBeVisible();
-  await page.getByRole("button", { name: "Fit recording", exact: true }).click();
+  await expect(canvas).toHaveAttribute("data-channels", String(channels));
+  await expect(canvas).toHaveAccessibleName(channels === 1 ? /Mono/ : /Left \(L\).*Right \(R\)/);
+  await page.getByRole("button", { name: "Next window", exact: true }).click();
+  await expect(page.getByLabel("Timeline position", { exact: true })).toHaveValue("2");
+  await page.getByRole("button", { name: "Previous window", exact: true }).click();
+  await expect(page.getByLabel("Timeline position", { exact: true })).toHaveValue("0");
+  await page.getByLabel("Time window", { exact: true }).selectOption("all");
   await page.getByRole("button", { name: "✨ AI suggest cuts", exact: true }).click();
   await expect(page.getByText("Repeated sentence", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Add", exact: true }).click();

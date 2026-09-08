@@ -77,7 +77,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       setSnapshot(result); setHistory({ past: [], present: result.plan.items, future: [] }); setSaved(false);
       if (!initializedView.current) {
         initializedView.current = true;
-        if (result.plan.source.duration > 120) setZoom(result.plan.source.duration / 30);
+        if (result.plan.source.duration > 10) setZoom(result.plan.source.duration / 10);
       }
       setPreview(null);
       try {
@@ -209,9 +209,18 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
         <Timeline id={id} part={part} peaks={peaks?.peaks ?? []} duration={duration} items={history.present} selection={selection} time={time} zoom={zoom} offset={offset} disabled={busy || backupPending} label={t("editor.hint")} onSelect={setSelection} onSeek={seek} />
         <div className="editor-toolbar">
           <label>{t("editor.zoom")}<input type="range" min="1" max={Math.max(100, Math.ceil(duration / 2))} value={zoom} onChange={e => { setZoom(Number(e.target.value)); setOffset(Math.max(0, time - duration / Number(e.target.value) / 2)); }} /></label>
-          <button className="dense-btn" onClick={() => { setZoom(1); setOffset(0); }}>{t("editor.fitAll")}</button>
+          <label>{t("editor.window")}<select aria-label={t("editor.window")} value={zoom === 1 ? "all" : [2, 5, 10, 15, 30, 60].find(seconds => Math.abs(duration / zoom - seconds) < 0.001) ?? "custom"} onChange={event => {
+            const span = event.target.value === "all" ? duration : Math.min(duration, Number(event.target.value));
+            const currentStart = Math.min(offset, Math.max(0, duration - duration / zoom));
+            const anchor = time >= currentStart && time <= currentStart + duration / zoom ? time : currentStart;
+            setZoom(duration / span); setOffset(Math.max(0, Math.min(duration - span, anchor - span / 2)));
+          }}>
+            {[2, 5, 10, 15, 30, 60].map(seconds => <option key={seconds} value={seconds} disabled={seconds >= duration}>{t("editor.secondsWindow", { seconds })}</option>)}
+            <option value="all">{t("editor.fitAll")}</option><option value="custom" disabled>{t("editor.customWindow")}</option>
+          </select></label>
           <button className="dense-btn" disabled={!validRange} onClick={() => { const span = Math.min(duration, Math.max(2, (selection.end - selection.start) * 1.4)); setZoom(duration / span); setOffset(Math.max(0, selection.start - span * 0.15)); }}>{t("editor.fitSelection")}</button>
-          <button className="dense-btn" onClick={() => { setZoom(Math.max(1, duration / 30)); setOffset(Math.max(0, time - 15)); }}>{t("editor.detailView")}</button>
+          <button className="dense-btn" disabled={offset <= 0 || zoom === 1} onClick={() => setOffset(Math.max(0, Math.min(offset, duration - duration / zoom) - duration / zoom))}>{t("editor.previousWindow")}</button>
+          <button className="dense-btn" disabled={offset >= duration - duration / zoom || zoom === 1} onClick={() => setOffset(Math.min(duration - duration / zoom, offset + duration / zoom))}>{t("editor.nextWindow")}</button>
           <label className="editor-scroll">{t("editor.position")}<input type="range" min="0" max={Math.max(0, duration - duration / zoom)} step="0.01" value={Math.min(offset, duration - duration / zoom)} onChange={e => setOffset(Number(e.target.value))} /></label>
           <output className="mono">{formatTimeTenths(time, locale)} / {formatTimeTenths(duration, locale)}</output>
         </div>

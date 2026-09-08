@@ -25,9 +25,11 @@ export function parseWavHeader(buffer: ArrayBuffer): WavFormat {
 export function summarizePcm(buffer: ArrayBuffer, format: WavFormat, buckets: number) {
   const view = new DataView(buffer), frames = Math.floor(buffer.byteLength / format.frameBytes);
   const peaks: number[][] = [], rms: number[] = [];
+  const channels = Array.from({ length: format.channels }, () => ({ peaks: [] as number[][], rms: [] as number[] }));
   for (let column = 0; column < buckets; column++) {
     const from = Math.floor(column * frames / buckets), to = Math.floor((column + 1) * frames / buckets);
     let low = Infinity, high = -Infinity, energy = 0;
+    const lows = new Float64Array(format.channels).fill(Infinity), highs = new Float64Array(format.channels).fill(-Infinity), energies = new Float64Array(format.channels);
     for (let frame = from; frame < to; frame++) for (let channel = 0; channel < format.channels; channel++) {
       const pos = frame * format.frameBytes + channel * format.bits / 8;
       let sample: number;
@@ -37,11 +39,16 @@ export function summarizePcm(buffer: ArrayBuffer, format: WavFormat, buckets: nu
       else sample = view.getInt32(pos, true) / 2147483648;
       if (!Number.isFinite(sample)) sample = 0;
       low = Math.min(low, sample); high = Math.max(high, sample); energy += sample * sample;
+      lows[channel] = Math.min(lows[channel], sample); highs[channel] = Math.max(highs[channel], sample); energies[channel] += sample * sample;
     }
     peaks.push(to > from ? [low * 32768, high * 32768] : [0, 0]);
     rms.push(to > from ? Math.sqrt(energy / ((to - from) * format.channels)) * 32768 : 0);
+    channels.forEach((channel, index) => {
+      channel.peaks.push(to > from ? [lows[index] * 32768, highs[index] * 32768] : [0, 0]);
+      channel.rms.push(to > from ? Math.sqrt(energies[index] / (to - from)) * 32768 : 0);
+    });
   }
-  return { peaks, rms };
+  return { peaks, rms, channels };
 }
 
 async function range(url: string, start: number, end: number, signal?: AbortSignal) {

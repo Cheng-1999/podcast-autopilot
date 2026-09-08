@@ -32,6 +32,12 @@ export function Timeline({ id, part, peaks, duration, items, selection, time, zo
     staleTime: 60000, gcTime: 60000, retry: false,
   });
   const detailed = detail.data && window.start === start && window.end === start + span && span <= 120;
+  const [channelCount, setChannelCount] = useState(1);
+  useEffect(() => { if (detail.data) setChannelCount(detail.data.channels.length); }, [detail.data]);
+  const lanes = span > 120 ? 1 : channelCount;
+  const height = 32 + lanes * 152;
+  const channelLabel = (index: number) => span > 120 ? t("editor.combinedOverview") : lanes === 1 ? t("editor.mono") : lanes === 2 ? t(index === 0 ? "editor.left" : "editor.right") : t("editor.channel", { number: index + 1 });
+  const laneLabels = Array.from({ length: lanes }, (_, index) => channelLabel(index)).join(" / ");
   useEffect(() => {
     const element = canvas.current;
     if (!element) return;
@@ -44,55 +50,59 @@ export function Timeline({ id, part, peaks, duration, items, selection, time, zo
     const ctx = element?.getContext("2d");
     if (!element || !ctx) return;
     const dpr = globalThis.devicePixelRatio || 1;
-    element.width = width * dpr; element.height = 200 * dpr;
+    element.width = width * dpr; element.height = height * dpr;
     ctx.scale(dpr, dpr);
-    ctx.fillStyle = "#0f1216"; ctx.fillRect(0, 0, width, 200);
+    ctx.fillStyle = "#0f1216"; ctx.fillRect(0, 0, width, height);
     const x = (seconds: number) => (seconds - start) / span * width;
-    ctx.strokeStyle = "#28323e"; ctx.lineWidth = 1;
-    for (const y of [35, 70, 105, 140, 175]) {
-      ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(width, y + 0.5); ctx.stroke();
-    }
-    // Linear, fixed full-scale amplitude: no invented gaps or per-bucket gain.
-    ctx.fillStyle = "#41638e";
-    // Never stretch low-resolution overview buckets into a detail view.
-    const columns = detailed ? detail.data!.peaks : span > 120 ? resampleForView(peaks, duration, start, start + span, width) : [];
-    columns.forEach(([low, high], index) => {
-      const x = index / columns.length * width;
-      ctx.fillRect(x, 105 - high / 32768 * 70, width / columns.length, Math.max(0.5, (high - low) / 32768 * 70));
-    });
-    if (detailed) {
-      ctx.fillStyle = "#8ab7ef";
-      detail.data!.rms.forEach((rms, index, values) => {
-        const height = Math.min(70, rms / 32768 * 70);
-        ctx.fillRect(index / values.length * width, 105 - height, width / values.length, height * 2);
+    for (let lane = 0; lane < lanes; lane++) {
+      const top = 32 + lane * 152, center = top + 76, amplitude = 56;
+      ctx.strokeStyle = "#28323e"; ctx.lineWidth = 1;
+      for (const y of [top, center - amplitude / 2, center, center + amplitude / 2]) {
+        ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(width, y + 0.5); ctx.stroke();
+      }
+      // Independent channels, identical fixed scale; never duplicate a mono lane.
+      const data = detailed ? detail.data!.channels[lane] : undefined;
+      const columns = data?.peaks ?? (span > 120 ? resampleForView(peaks, duration, start, start + span, width) : []);
+      ctx.fillStyle = "#41638e";
+      columns.forEach(([low, high], index) => {
+        const upper = Math.min(1, Math.max(-1, high / 32768)) * amplitude;
+        const lower = Math.min(1, Math.max(-1, low / 32768)) * amplitude;
+        ctx.fillRect(index / columns.length * width, center - upper, width / columns.length, Math.max(0.5, upper - lower));
       });
+      ctx.fillStyle = "#8ab7ef";
+      data?.rms.forEach((rms, index, values) => {
+        const level = Math.min(amplitude, rms / 32768 * amplitude);
+        ctx.fillRect(index / values.length * width, center - level, width / values.length, level * 2);
+      });
+      ctx.font = "11px monospace"; ctx.fillStyle = "#cbd5e1";
+      ctx.fillText(laneLabels.split(" / ")[lane], 8, top + 16);
     }
     items.filter(item => item.enabled && ["cut", "filler", "repeat"].includes(item.kind)).forEach(item => {
-      ctx.fillStyle = "rgba(229,72,77,.30)"; ctx.fillRect(x(item.start), 30, x(item.end) - x(item.start), 160);
+      ctx.fillStyle = "rgba(229,72,77,.30)"; ctx.fillRect(x(item.start), 32, x(item.end) - x(item.start), height - 32);
     });
     ctx.font = "11px monospace"; ctx.fillStyle = "#a4aebb";
-    const ticks = Math.max(2, Math.floor(width / 100));
-    for (let i = 0; i < ticks; i++) {
-      const seconds = start + span * i / ticks;
-      ctx.fillText(`${Math.floor(seconds / 60)}:${(seconds % 60).toFixed(1).padStart(4, "0")}`, i * width / ticks + 3, 18);
+    const rawStep = span / Math.max(2, Math.floor(width / 85)), magnitude = 10 ** Math.floor(Math.log10(rawStep));
+    const step = [1, 2, 5, 10].find(value => value * magnitude >= rawStep)! * magnitude;
+    for (let seconds = Math.ceil(start / step) * step; seconds < start + span; seconds += step) {
+      ctx.fillText(`${Math.floor(seconds / 60)}:${(seconds % 60).toFixed(1).padStart(4, "0")}`, x(seconds) + 3, 18);
     }
     ctx.fillStyle = "rgba(79,176,156,.25)";
-    ctx.fillRect(x(selection.start), 28, x(selection.end) - x(selection.start), 166);
+    ctx.fillRect(x(selection.start), 28, x(selection.end) - x(selection.start), height - 28);
     ctx.strokeStyle = "#62d5b8"; ctx.lineWidth = 2;
     for (const point of [selection.start, selection.end]) {
-      ctx.beginPath(); ctx.moveTo(x(point), 28); ctx.lineTo(x(point), 194); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x(point), 28); ctx.lineTo(x(point), height); ctx.stroke();
       ctx.fillStyle = "#62d5b8"; ctx.fillRect(x(point) - 4, 28, 8, 10);
     }
     ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(x(time), 24); ctx.lineTo(x(time), 198); ctx.stroke();
-  }, [peaks, duration, items, selection, time, width, span, start, detailed, detail.data]);
+    ctx.beginPath(); ctx.moveTo(x(time), 24); ctx.lineTo(x(time), height); ctx.stroke();
+  }, [peaks, duration, items, selection, time, width, span, start, detailed, detail.data, height, lanes, laneLabels]);
   function point(clientX: number) {
     const rect = canvas.current!.getBoundingClientRect();
     return Math.max(0, Math.min(duration, start + Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) * span));
   }
   return <div data-tour="waveform"><p role="status">{t(span > 120 ? "editor.overviewHint" : detailed ? "editor.detailReady" : detail.isError ? "editor.detailFailed" : "editor.detailLoading")}</p>
     {span <= 120 && detail.isError && <button className="dense-btn" disabled={detail.isFetching} onClick={() => void detail.refetch()}>{t("review.aiSetupRetry")}</button>}
-    <canvas ref={canvas} className="editor-timeline" aria-label={label} role="img"
+    <canvas ref={canvas} className="editor-timeline" style={{ height }} aria-label={`${label} ${laneLabels}`} data-channels={lanes} role="img"
     onPointerDown={event => {
       if (disabled) return;
       const value = point(event.clientX);

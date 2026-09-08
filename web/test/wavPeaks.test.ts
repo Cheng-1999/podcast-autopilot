@@ -28,6 +28,14 @@ describe("bounded WAV waveform", () => {
     expect(result.peaks).toEqual([[-12000, 12000]]);
     expect(result.rms).toEqual([12000]);
   });
+  it("keeps left and right transients separate, with the same amplitude scale", () => {
+    const result = summarizePcm(new Int16Array([12000, 0, -6000, 0, 0, 3000, 0, -3000]).buffer, { ...format, channels: 2, frameBytes: 4 }, 2);
+    expect(result.channels[0].peaks).toEqual([[-6000, 12000], [0, 0]]);
+    expect(result.channels[1].peaks).toEqual([[0, 0], [-3000, 3000]]);
+    expect(result.channels[0].rms[1]).toBe(0);
+    expect(result.channels[1].rms[1]).toBe(3000);
+    expect(summarizePcm(new Int16Array([0, 12000]).buffer, format, 1).channels).toHaveLength(1);
+  });
   it("decodes signed 24/32-bit PCM and float without per-window normalization", () => {
     const pcm24 = new Uint8Array([0, 0, 64, 0, 0, 192]);
     expect(summarizePcm(pcm24.buffer, { ...format, bits: 24, frameBytes: 3 }, 1).peaks).toEqual([[-16384, 16384]]);
