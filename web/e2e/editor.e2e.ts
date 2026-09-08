@@ -65,13 +65,36 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await page.getByRole("button", { name: "Previous window", exact: true }).click();
   await expect(page.getByLabel("Timeline position", { exact: true })).toHaveValue("0");
   await page.getByLabel("Time window", { exact: true }).selectOption("all");
+  if (channels === 2) await page.evaluate(() => {
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith("autopilot.ai-suggestions:")) {
+        Storage.prototype.setItem = original;
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      }
+      return original.call(this, key, value);
+    };
+  });
   await page.getByRole("button", { name: "✨ AI suggest cuts", exact: true }).click();
+  await expect(page.getByText("Repeated sentence", { exact: true })).toBeVisible();
+  if (channels === 2) {
+    await expect(page.getByRole("alert")).toContainText("AI suggestion backup");
+    await page.getByRole("button", { name: "Retry draft backup", exact: true }).click();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  }
+  await page.reload();
   await expect(page.getByText("Repeated sentence", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Add", exact: true }).click();
   await expect(page.locator(".editor-items .editor-item")).toHaveCount(1);
   expect(saves).toBe(0); // Accept changes only the recoverable draft.
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await expect(page.locator(".editor-items .editor-item")).toHaveCount(0);
+  await expect(page.getByText("Repeated sentence", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
+  await expect(page.getByText("Repeated sentence", { exact: true })).toHaveCount(0);
+  await page.getByLabel("Time window", { exact: true }).selectOption("all");
   const bounds = (await canvas.boundingBox())!;
   await page.mouse.move(bounds.x + bounds.width / 6, bounds.y + 90);
   await page.mouse.down(); await page.mouse.move(bounds.x + bounds.width / 4, bounds.y + 90, { steps: 8 }); await page.mouse.up();

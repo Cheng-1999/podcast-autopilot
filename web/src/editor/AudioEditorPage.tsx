@@ -232,7 +232,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
         </div>
         <p className="editor-shortcuts">{t("editor.shortcuts")}</p>
       </section>
-      <AISuggestions key={`${id}/${part}/${snapshot.plan.profile.name}`} id={id} part={part} profile={snapshot.plan.profile.name} disabled={busy || backupPending}
+      <AISuggestions key={`${id}/${part}/${snapshot.plan.profile.name}/${snapshot.plan.source.sha256}`} id={id} part={part} profile={snapshot.plan.profile.name} sourceHash={snapshot.plan.source.sha256} items={history.present} disabled={busy || backupPending}
         onSelect={suggestion => { setSelection(suggestion); setOffset(Math.max(0, suggestion.start - 1)); seek(suggestion.start); }}
         onAccept={suggestion => {
           try {

@@ -1,4 +1,6 @@
 export const editorEn = {
+  "editor.suggestionsPersistence": "AI suggestions are kept in this browser across restarts. Accepted cuts still need Save. Clearing browser data removes this backup.",
+  "editor.suggestionsStorageFailed": "Could not save or read the AI suggestion backup. Keep this tab open; retry saving before leaving.",
   "editor.window": "Time window",
   "editor.secondsWindow": "{{seconds}} seconds",
   "editor.customWindow": "Custom zoom",
@@ -39,6 +41,8 @@ export const editorEn = {
 };
 type EditorMessages = { [K in keyof typeof editorEn]: string };
 export const editorZhTW: EditorMessages = {
+  "editor.suggestionsPersistence": "AI 建議會保存在此瀏覽器，重新啟動後仍可使用。接受的剪輯仍須按「儲存」。清除瀏覽器資料會刪除此備份。",
+  "editor.suggestionsStorageFailed": "無法儲存或讀取 AI 建議備份。請保留此分頁，離開前重試儲存。",
   "editor.window": "時間視窗",
   "editor.secondsWindow": "{{seconds}} 秒",
   "editor.customWindow": "自訂縮放",
@@ -78,6 +82,8 @@ export const editorZhTW: EditorMessages = {
   "editor.reload": "重新載入已儲存計畫", "editor.loading": "正在載入音訊編輯器…", "editor.saveApply": "儲存並套用", "editor.proposal": "套用建議",
 };
 export const editorZhCN: EditorMessages = {
+  "editor.suggestionsPersistence": "AI 建议保存在此浏览器，重启后仍可使用。接受的剪辑仍须点击「保存」。清除浏览器数据会删除此备份。",
+  "editor.suggestionsStorageFailed": "无法保存或读取 AI 建议备份。请保留此标签页，离开前重试保存。",
   "editor.window": "时间视窗",
   "editor.secondsWindow": "{{seconds}} 秒",
   "editor.customWindow": "自定义缩放",
@@ -115,6 +121,8 @@ export const editorZhCN: EditorMessages = {
   "editor.reload": "重新加载已保存计划", "editor.loading": "正在加载音频编辑器…", "editor.saveApply": "保存并应用", "editor.proposal": "应用建议",
 };
 export const editorJa: EditorMessages = {
+  "editor.suggestionsPersistence": "AI 提案はこのブラウザーに保存され、再起動後も残ります。採用した編集は保存が必要です。ブラウザーデータを消去するとバックアップも削除されます。",
+  "editor.suggestionsStorageFailed": "AI 提案の保存または読み込みに失敗しました。このタブを開いたまま、終了前に保存を再試行してください。",
   "editor.window": "表示時間",
   "editor.secondsWindow": "{{seconds}} 秒",
   "editor.customWindow": "カスタムズーム",
@@ -152,6 +160,8 @@ export const editorJa: EditorMessages = {
   "editor.reload": "保存済みプランを再読み込み", "editor.loading": "音声エディターを読み込み中…", "editor.saveApply": "保存して適用", "editor.proposal": "提案を適用",
 };
 export const editorKo: EditorMessages = {
+  "editor.suggestionsPersistence": "AI 제안은 이 브라우저에 보관되어 재시작 후에도 유지됩니다. 수락한 편집은 저장해야 합니다. 브라우저 데이터를 지우면 백업도 삭제됩니다.",
+  "editor.suggestionsStorageFailed": "AI 제안 백업을 저장하거나 읽을 수 없습니다. 탭을 유지하고 나가기 전에 저장을 다시 시도하세요.",
   "editor.window": "시간 구간",
   "editor.secondsWindow": "{{seconds}}초",
   "editor.customWindow": "사용자 지정 확대",

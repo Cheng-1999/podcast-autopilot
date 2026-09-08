@@ -5,6 +5,16 @@ first: the editor uses its cleaned WAV, existing plan, waveform peaks and transc
 The old **Review waveform** entry is merged into this workspace; `/review` links
 redirect to `/editor`. AI setup, suggestions, transcript and manual editing share
 one draft. Accepting an AI suggestion is undoable and does not save automatically.
+AI suggestions and dismissals are now backed up in browser `localStorage`, keyed
+by episode, part, profile and source SHA-256. They survive page reloads, tab closure
+and server restarts on the same browser/origin (including the same port). Changing
+audio does not reuse stale suggestions. Accepted proposals remain archived and
+are hidden while a matching enabled cut exists, so Undo or losing an unsaved
+draft does not permanently lose the proposal. Storage failures show a warning
+and Retry. This is browser-local, not a project-side archive: clearing site data,
+private browsing cleanup or changing browsers/host/port can remove or hide it.
+Only suggestions generated after this update can be backed up; previously lost
+in-memory suggestions cannot be recovered. Accepted edits still require Save.
 
 Recordings longer than ten seconds open at a 10-second detail view. **Time window**
 offers 2, 5, 10, 15, 30 and 60 seconds or the complete recording. **Previous/Next
