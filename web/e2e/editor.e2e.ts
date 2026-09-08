@@ -42,7 +42,14 @@ test("editor selects, cuts, undoes, previews, saves and protects stale drafts", 
       }
       return route.fulfill({ json: { plan: plan(), revision } });
     }
-    if (path.includes("/media/")) return route.fulfill({ contentType: "audio/wav", body: wav(60) });
+    if (path.includes("/media/")) {
+      const bytes = wav(60), requestRange = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers()["range"] ?? "");
+      if (requestRange) {
+        const start = Number(requestRange[1]), end = Math.min(bytes.length - 1, requestRange[2] ? Number(requestRange[2]) : bytes.length - 1);
+        return route.fulfill({ status: 206, headers: { "Content-Range": `bytes ${start}-${end}/${bytes.length}` }, contentType: "audio/wav", body: bytes.subarray(start, end + 1) });
+      }
+      return route.fulfill({ contentType: "audio/wav", body: bytes });
+    }
     return route.fulfill({ status: 404, body: "not found" });
   });
   await page.goto("/episodes/editor-test/review");

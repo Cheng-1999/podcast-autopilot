@@ -8,8 +8,10 @@ one draft. Accepting an AI suggestion is undoable and does not save automaticall
 
 Recordings longer than two minutes open at a 30-second detail view. Use **Fit
 recording**, **30-second detail**, or **Zoom to selection** to change the view.
-Windows of at most 120 seconds decode their actual audio samples instead of
-stretching the 2,000-bucket overview. Amplitude remains linear and fixed-scale:
+Windows of at most 120 seconds read actual PCM WAV samples through HTTP byte
+ranges instead of stretching the 2,000-bucket overview. Dark peaks retain
+transients; the lighter RMS layer shows average energy. Stereo channels are
+not summed, so opposite-phase material does not disappear. Amplitude stays fixed-scale:
 dense/loud passages can genuinely look filled; the editor does not invent gaps.
 
 1. Drag across the waveform to select a range. Drag either green edge to refine it,
@@ -70,12 +72,15 @@ The browser test uses mocked episode APIs and synthetic WAV data on port 8789.
 Backend tests separately exercise actual FFmpeg rendering, stale/invalid writes,
 saved-plan undo, preview cleanup and exclusion of legacy writes.
 
-Deployment note (2026-09-08): frontend build and focused tests passed, but the
-automated restart of the local service on port 8766 was blocked by execution
-policy. Restart that backend before expecting windowed waveform data. The UI
-rejects old-server responses without matching window bounds rather than showing
-incorrect detail. Independent cross-vendor review is pending (the session's
-agentboard consult budget was already exhausted).
+Deployment note (2026-09-08): the running service on port 8766 still ignores the
+new `/peaks` window parameters. The editor now uses its existing media Range
+endpoint directly, verified with real EP5 audio; no backend restart is required.
+Reads are limited to a 64 KiB header and a maximum 64 MiB/120-second interval;
+16/24/32-bit PCM and 32-bit float RIFF WAV are supported. Unsupported headers,
+incomplete responses, and failed requests show Retry, never stretched overview
+blocks. RF64 and unusually large metadata headers are not currently supported.
+Independent cross-vendor review is pending (the session's agentboard consult
+budget was already exhausted).
 
 ## Remaining work from the project scan (2026-09-08)
 

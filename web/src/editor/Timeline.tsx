@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { fetchPeaks } from "../api/client";
+import { mediaUrl } from "../api/client";
+import { loadWavWindow } from "./wavPeaks";
 import { useLocale } from "../i18n";
 import type { PlanItem } from "../api/types";
 import { resampleForView } from "../lib/waveform";
@@ -26,13 +27,7 @@ export function Timeline({ id, part, peaks, duration, items, selection, time, zo
   }, [start, span]);
   const detail = useQuery({
     queryKey: ["waveform-detail", id, part, window.start, window.end, width],
-    queryFn: async () => {
-      const result = await fetchPeaks(id, part, Math.min(4000, width), window);
-      // An older running server ignores window parameters. Never label its
-      // whole-recording peaks as detailed audio from this interval.
-      if (result.start !== window.start || result.end !== window.end) throw new Error("Waveform server update required");
-      return result;
-    },
+    queryFn: ({ signal }) => loadWavWindow(mediaUrl(id, `parts/${encodeURIComponent(part)}/${encodeURIComponent(part)}.clean.wav`), window.start, window.end, Math.min(4000, width), signal),
     enabled: duration > 0 && window.end - window.start <= 120,
     staleTime: 60000, gcTime: 60000, retry: false,
   });
@@ -58,11 +53,20 @@ export function Timeline({ id, part, peaks, duration, items, selection, time, zo
       ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(width, y + 0.5); ctx.stroke();
     }
     // Linear, fixed full-scale amplitude: no invented gaps or per-bucket gain.
-    ctx.fillStyle = "#78a8eb";
-    const columns = detailed ? resampleForView(detail.data!.peaks, span, 0, span, width) : resampleForView(peaks, duration, start, start + span, width);
+    ctx.fillStyle = "#41638e";
+    // Never stretch low-resolution overview buckets into a detail view.
+    const columns = detailed ? detail.data!.peaks : span > 120 ? resampleForView(peaks, duration, start, start + span, width) : [];
     columns.forEach(([low, high], index) => {
-      ctx.fillRect(index, 105 - high / 32768 * 70, 1, Math.max(0.5, (high - low) / 32768 * 70));
+      const x = index / columns.length * width;
+      ctx.fillRect(x, 105 - high / 32768 * 70, width / columns.length, Math.max(0.5, (high - low) / 32768 * 70));
     });
+    if (detailed) {
+      ctx.fillStyle = "#8ab7ef";
+      detail.data!.rms.forEach((rms, index, values) => {
+        const height = Math.min(70, rms / 32768 * 70);
+        ctx.fillRect(index / values.length * width, 105 - height, width / values.length, height * 2);
+      });
+    }
     items.filter(item => item.enabled && ["cut", "filler", "repeat"].includes(item.kind)).forEach(item => {
       ctx.fillStyle = "rgba(229,72,77,.30)"; ctx.fillRect(x(item.start), 30, x(item.end) - x(item.start), 160);
     });
@@ -86,7 +90,9 @@ export function Timeline({ id, part, peaks, duration, items, selection, time, zo
     const rect = canvas.current!.getBoundingClientRect();
     return Math.max(0, Math.min(duration, start + Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) * span));
   }
-  return <div data-tour="waveform"><p role="status">{t(span > 120 ? "editor.overviewHint" : detailed ? "editor.detailReady" : detail.isError ? "editor.detailFailed" : "editor.detailLoading")}</p><canvas ref={canvas} className="editor-timeline" aria-label={label} role="img"
+  return <div data-tour="waveform"><p role="status">{t(span > 120 ? "editor.overviewHint" : detailed ? "editor.detailReady" : detail.isError ? "editor.detailFailed" : "editor.detailLoading")}</p>
+    {span <= 120 && detail.isError && <button className="dense-btn" disabled={detail.isFetching} onClick={() => void detail.refetch()}>{t("review.aiSetupRetry")}</button>}
+    <canvas ref={canvas} className="editor-timeline" aria-label={label} role="img"
     onPointerDown={event => {
       if (disabled) return;
       const value = point(event.clientX);
