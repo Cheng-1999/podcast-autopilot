@@ -24,11 +24,13 @@ one channel), at the same amplitude scale. Selection, playback and cuts remain
 linked across channels; this is not independent per-channel editing. The full
 recording overview above 120 seconds remains explicitly labelled combined.
 
-Important: the current voice-cleaning pipeline writes mono (`voice_chain.py`).
-Existing cleaned EP5 audio is mono, so it correctly displays one lane. Stereo
-display is supported and tested with real two-channel WAV sample data, but
-preserving stereo through cleaning/reprocessing existing recordings is separate
-work; no original recording or existing plan is changed by this UI feature.
+Update (2026-09-09): new cleanup renders preserve mono/stereo through all three
+denoising paths, with channel counts and sample rate recorded in the receipt.
+Existing cached cleaned EP5 audio remains mono and correctly displays one lane.
+Cleanup caches were deliberately not invalidated: source fingerprints anchor
+saved human edits. Do not force reprocess a curated episode without a backup;
+an explicit versioned reprocess/migration workflow remains required. Inputs
+with more than two channels are rejected rather than silently downmixed.
 Windows of at most 120 seconds read actual PCM WAV samples through HTTP byte
 ranges instead of stretching the 2,000-bucket overview. Dark peaks retain
 transients; the lighter RMS layer shows average energy. Stereo channels are

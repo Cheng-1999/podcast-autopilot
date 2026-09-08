@@ -40,14 +40,15 @@ class NoisereduceDenoiser(Denoiser):
         sr, audio = wavfile.read(path_in)
         samples = np.asarray(audio, dtype=np.float32)
         if samples.ndim > 1:
-            samples = samples.mean(axis=1)
-        noise = samples[: max(1, min(len(samples), int(sr * 2.0)))]
+            samples = samples.T  # noisereduce expects channels x frames
+        noise = samples[..., : max(1, min(samples.shape[-1], int(sr * 2.0)))]
         reduced = self._nr.reduce_noise(
             y=samples, sr=sr, y_noise=noise, stationary=True,
             prop_decrease=0.80, n_fft=2048, win_length=2048,
             hop_length=512, n_jobs=1,
         )
-        wavfile.write(path_out, sr, np.asarray(reduced, dtype=np.float32))
+        reduced = np.asarray(reduced, dtype=np.float32)
+        wavfile.write(path_out, sr, reduced.T if reduced.ndim > 1 else reduced)
 
 
 class AfftdnDenoiser(Denoiser):
@@ -123,7 +124,7 @@ def _engine(config: AppConfig, requested: str) -> Denoiser | None:
 
 
 def _source_sr(path: Path, config: AppConfig) -> int:
-    streams = run_ffprobe_json(path, config).get("streams", [])
+    streams = [s for s in run_ffprobe_json(path, config).get("streams", []) if s.get("codec_type") == "audio"]
     if not streams or not streams[0].get("sample_rate"):
         raise VoiceChainError(f"Could not determine source sample rate for {path}")
     return int(streams[0]["sample_rate"])
@@ -137,6 +138,10 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
     output = target / f"{source.stem}.clean.wav"
     receipt_path = target / "receipt.json"
     sr = _source_sr(source, config)
+    streams = [s for s in run_ffprobe_json(source, config).get("streams", []) if s.get("codec_type") == "audio"]
+    channels = int(streams[0].get("channels", 0)) if streams else 0
+    if channels not in (1, 2):
+        raise VoiceChainError("Voice cleanup currently supports mono or stereo sources; multichannel input requires an explicit channel map")
     requested = config.voice_chain.denoise_engine
 
     with tempfile.TemporaryDirectory(prefix="podcast-autopilot-") as temp:
@@ -147,7 +152,7 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
         if engine:
             if engine.name == "noisereduce":
                 internal = tempdir / "internal-48k.wav"
-                run_ffmpeg(["-i", str(source), "-ar", "48000", "-ac", "1", "-c:a", "pcm_f32le", str(internal)], config)
+                run_ffmpeg(["-i", str(source), "-map", "0:a:0", "-ar", "48000", "-ac", str(channels), "-c:a", "pcm_f32le", str(internal)], config)
                 engine.process(internal, denoised)
             else:
                 engine.process(source, denoised)
@@ -198,7 +203,7 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
         # overshoot on real speech, oversampled it is within ~0.1 dB.
         output_limiter = f"aresample={sr * 4},{limiter},aresample={sr}"
         final_graph = f"{pregain},{chain},volume={gain_db:.2f}dB,{output_limiter}"
-        run_ffmpeg(["-i", str(input_path), "-af", final_graph, "-ar", str(sr), "-ac", "1", "-c:a", "pcm_f32le", str(output)], config)
+        run_ffmpeg(["-i", str(input_path), "-map", "0:a:0", "-af", final_graph, "-ar", str(sr), "-ac", str(channels), "-c:a", "pcm_f32le", str(output)], config)
         result = measure_loudness(output, config)
         loudness = float(result.get("input_i", "nan"))
         true_peak = float(result.get("input_tp", "nan"))
@@ -208,7 +213,7 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
             # the linear gain by the measured shortfall and render once more.
             gain_db += target_i - loudness
             final_graph = f"{pregain},{chain},volume={gain_db:.2f}dB,{output_limiter}"
-            run_ffmpeg(["-i", str(input_path), "-af", final_graph, "-ar", str(sr), "-ac", "1", "-c:a", "pcm_f32le", str(output)], config)
+            run_ffmpeg(["-i", str(input_path), "-map", "0:a:0", "-af", final_graph, "-ar", str(sr), "-ac", str(channels), "-c:a", "pcm_f32le", str(output)], config)
             result = measure_loudness(output, config)
             loudness = float(result.get("input_i", "nan"))
             true_peak = float(result.get("input_tp", "nan"))
@@ -216,10 +221,14 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
         if not math.isfinite(loudness) or not math.isfinite(true_peak) or not _within_targets(loudness, true_peak, profile):
             output.unlink(missing_ok=True)
             raise VoiceChainError(f"voice chain verification failed: LUFS={loudness}, TP={true_peak}")
+        rendered_streams = [s for s in run_ffprobe_json(output, config).get("streams", []) if s.get("codec_type") == "audio"]
+        if not rendered_streams or int(rendered_streams[0].get("channels", 0)) != channels or int(rendered_streams[0].get("sample_rate", 0)) != sr:
+            output.unlink(missing_ok=True)
+            raise VoiceChainError("voice chain verification failed: channel count or sample rate changed")
     receipt = {
         "schema": "podcast-autopilot.voice-chain-receipt/v1",
-        "source": {"path": str(source), "sha256": sha256_of_file(source)},
-        "output": {"path": str(output), "sha256": sha256_of_file(output)},
+        "source": {"path": str(source), "sha256": sha256_of_file(source), "channels": channels, "sample_rate": sr},
+        "output": {"path": str(output), "sha256": sha256_of_file(output), "channels": channels, "sample_rate": sr},
         "engine": {"name": engine.name if engine else "off", "version": engine.version if engine else "off"},
         "ffmpeg_version": ffmpeg_version(config),
         "denoise_filtergraph": "afftdn=nr=12:nf=-25" if engine and engine.name == "afftdn" else None,
