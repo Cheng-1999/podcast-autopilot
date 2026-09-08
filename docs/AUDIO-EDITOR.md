@@ -2,6 +2,15 @@
 
 Open an episode, then choose **Audio Editor** (音訊編輯器). Run the episode
 first: the editor uses its cleaned WAV, existing plan, waveform peaks and transcript.
+The old **Review waveform** entry is merged into this workspace; `/review` links
+redirect to `/editor`. AI setup, suggestions, transcript and manual editing share
+one draft. Accepting an AI suggestion is undoable and does not save automatically.
+
+Recordings longer than two minutes open at a 30-second detail view. Use **Fit
+recording**, **30-second detail**, or **Zoom to selection** to change the view.
+Windows of at most 120 seconds decode their actual audio samples instead of
+stretching the 2,000-bucket overview. Amplitude remains linear and fixed-scale:
+dense/loud passages can genuinely look filled; the editor does not invent gaps.
 
 1. Drag across the waveform to select a range. Drag either green edge to refine it,
    or enter exact start/end seconds. Number inputs support 0.01-second steps.
@@ -35,7 +44,7 @@ redoes; Delete cuts the selection. Text/number fields keep their normal keyboard
   and retry action. Unreadable/unsupported backups are preserved for raw JSON
   download until explicitly discarded; they are never automatically overwritten.
 - Server-side editing reservations exclude background jobs, deletion and writes
-  from the older Review screen. Separate CLI processes do not share this lock;
+  from legacy plan endpoints. Separate CLI processes do not share this lock;
   avoid running the CLI against an episode while editing it in the dashboard.
 - Existing audit rules still apply, including the profile's removal limit.
 - Preview files are temporary and removed after the response is sent. The browser
@@ -61,6 +70,13 @@ The browser test uses mocked episode APIs and synthetic WAV data on port 8789.
 Backend tests separately exercise actual FFmpeg rendering, stale/invalid writes,
 saved-plan undo, preview cleanup and exclusion of legacy writes.
 
+Deployment note (2026-09-08): frontend build and focused tests passed, but the
+automated restart of the local service on port 8766 was blocked by execution
+policy. Restart that backend before expecting windowed waveform data. The UI
+rejects old-server responses without matching window bounds rather than showing
+incorrect detail. Independent cross-vendor review is pending (the session's
+agentboard consult budget was already exhausted).
+
 ## Remaining work from the project scan (2026-09-08)
 
 Priority order:
@@ -71,9 +87,8 @@ Priority order:
 2. Make previews asynchronous, cancellable and limited to the selected splice.
    Current whole-part rendering and browser blob downloads can be expensive for
    long recordings; they use an HTTP request rather than the job-progress UI.
-3. Unify Review and Audio Editor. Review still auditions cleaned audio before cuts;
-   AI setup/suggestions live there, while precise selection and rendered listening
-   live in Audio Editor. Both use the same plan and now share the write reservation.
+3. Remove unused legacy Review implementation after migrating its remaining unit
+   coverage. It is no longer a reachable application screen.
 4. Add per-region gain/fades and processing bypass/A–B controls. The existing
    denoise, compressor and loudness engine is currently mostly profile-driven.
 5. Move rendering/transcription jobs into stoppable processes with persistent

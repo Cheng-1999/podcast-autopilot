@@ -193,7 +193,9 @@ export interface TranscriptResponse {
 }
 
 export interface PeaksResponse {
-  wav_sha256: string;
+  start?: number;
+  end?: number;
+  wav_sha256?: string;
   buckets: number;
   peaks: number[][];
 }

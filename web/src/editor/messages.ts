@@ -1,4 +1,11 @@
 export const editorEn = {
+  "editor.fitAll": "Fit recording",
+  "editor.fitSelection": "Zoom to selection",
+  "editor.detailView": "30-second detail",
+  "editor.overviewHint": "Overview compresses the whole recording. Use 30-second detail to inspect speech and pauses.",
+  "editor.detailReady": "Detailed waveform · linear amplitude, fixed full scale",
+  "editor.detailFailed": "Detailed waveform unavailable; showing the overview. Adjust zoom to retry.",
+  "editor.detailLoading": "Loading detailed waveform…",
   "editor.unreadableBackup": "This backup cannot be read by this version of the editor. It has been preserved: download it before discarding.",
   "editor.retryBackup": "Retry draft backup",
   "editor.recoveryTitle": "Unsaved draft found",
@@ -22,6 +29,13 @@ export const editorEn = {
 };
 type EditorMessages = { [K in keyof typeof editorEn]: string };
 export const editorZhTW: EditorMessages = {
+  "editor.fitAll": "完整錄音",
+  "editor.fitSelection": "放大選取範圍",
+  "editor.detailView": "30 秒細節",
+  "editor.overviewHint": "總覽將整段錄音壓縮顯示。選「30 秒細節」查看語音與停頓。",
+  "editor.detailReady": "細節波形 · 線性振幅，固定滿刻度",
+  "editor.detailFailed": "無法載入細節波形，目前顯示總覽。調整縮放可重試。",
+  "editor.detailLoading": "載入細節波形中…",
   "editor.unreadableBackup": "此版本無法讀取這份備份。備份仍完整保留，捨棄前可先下載。",
   "editor.retryBackup": "重試草稿備份",
   "editor.recoveryTitle": "找到未儲存的草稿",
@@ -44,6 +58,13 @@ export const editorZhTW: EditorMessages = {
   "editor.reload": "重新載入已儲存計畫", "editor.loading": "正在載入音訊編輯器…", "editor.saveApply": "儲存並套用", "editor.proposal": "套用建議",
 };
 export const editorZhCN: EditorMessages = {
+  "editor.fitAll": "完整录音",
+  "editor.fitSelection": "放大选取范围",
+  "editor.detailView": "30 秒细节",
+  "editor.overviewHint": "总览将整段录音压缩显示。选「30 秒细节」查看语音与停顿。",
+  "editor.detailReady": "细节波形 · 线性振幅，固定满刻度",
+  "editor.detailFailed": "无法加载细节波形，目前显示总览。调整缩放可重试。",
+  "editor.detailLoading": "加载细节波形中…",
   "editor.unreadableBackup": "此版本无法读取这份备份。备份仍完整保留，丢弃前可先下载。",
   "editor.retryBackup": "重试草稿备份",
   "editor.recoveryTitle": "找到未保存的草稿",
@@ -64,6 +85,13 @@ export const editorZhCN: EditorMessages = {
   "editor.reload": "重新加载已保存计划", "editor.loading": "正在加载音频编辑器…", "editor.saveApply": "保存并应用", "editor.proposal": "应用建议",
 };
 export const editorJa: EditorMessages = {
+  "editor.fitAll": "録音全体",
+  "editor.fitSelection": "選択範囲を拡大",
+  "editor.detailView": "30 秒の詳細",
+  "editor.overviewHint": "全体表示は録音を圧縮します。発話や間を確認するには30秒の詳細を選択してください。",
+  "editor.detailReady": "詳細波形 · 線形振幅、固定フルスケール",
+  "editor.detailFailed": "詳細波形を取得できません。全体表示中です。ズームを変更して再試行してください。",
+  "editor.detailLoading": "詳細波形を読み込み中…",
   "editor.unreadableBackup": "このバージョンではバックアップを読み込めません。保持されていますので、破棄する前にダウンロードできます。",
   "editor.retryBackup": "下書きの保存を再試行",
   "editor.recoveryTitle": "未保存の下書きがあります",
@@ -84,6 +112,13 @@ export const editorJa: EditorMessages = {
   "editor.reload": "保存済みプランを再読み込み", "editor.loading": "音声エディターを読み込み中…", "editor.saveApply": "保存して適用", "editor.proposal": "提案を適用",
 };
 export const editorKo: EditorMessages = {
+  "editor.fitAll": "전체 녹음",
+  "editor.fitSelection": "선택 영역 확대",
+  "editor.detailView": "30초 상세",
+  "editor.overviewHint": "전체 보기는 녹음을 압축합니다. 말소리와 쉼을 확인하려면 30초 상세를 선택하세요.",
+  "editor.detailReady": "상세 파형 · 선형 진폭, 고정 최대 범위",
+  "editor.detailFailed": "상세 파형을 불러올 수 없어 전체 보기를 표시합니다. 확대를 변경해 다시 시도하세요.",
+  "editor.detailLoading": "상세 파형 불러오는 중…",
   "editor.unreadableBackup": "이 버전에서는 백업을 읽을 수 없습니다. 백업은 보관되어 있으며 삭제 전에 다운로드할 수 있습니다.",
   "editor.retryBackup": "초안 백업 다시 시도",
   "editor.recoveryTitle": "저장하지 않은 초안이 있습니다",

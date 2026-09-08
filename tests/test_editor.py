@@ -43,6 +43,33 @@ def cut_items():
     ]
 
 
+@pytest.mark.parametrize("query", ["buckets=0", "buckets=16001", "start=0", "start=-1&end=1", "start=0&end=121", "start=nan&end=1", "start=0&end=inf", "start=2&end=1"])
+def test_waveform_rejects_unbounded_windows(editor, query):
+    client, url, _, _ = editor
+    assert client.get(url.replace("/editor", "/peaks") + "?" + query).status_code == 422
+
+
+def test_waveform_decodes_actual_window_without_caching(editor):
+    import numpy as np
+
+    client, url, directory, _ = editor
+    # A brief pulse disappears inside the coarse whole-recording envelope,
+    # but must occupy only its actual time in the detail window.
+    samples = np.zeros(160000, dtype="<i2")
+    samples[32000:40000] = 12000
+    with wave.open(str(directory / "voice.clean.wav"), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(16000)
+        output.writeframes(samples.tobytes())
+    peaks_url = url.replace("/editor", "/peaks")
+    response = client.get(peaks_url + "?buckets=4&start=2&end=4")
+    assert response.status_code == 200, response.text
+    assert response.json()["peaks"] == [[12000, 12000], [0, 0], [0, 0], [0, 0]]
+    assert list(directory.glob("peaks.*.json")) == []
+    assert client.get(peaks_url + "?start=9&end=11").status_code == 422
+
+
 def test_save_preserves_previous_revision_and_undo_after_save(editor):
     client, url, directory, _manager = editor
     original = client.get(url).json()

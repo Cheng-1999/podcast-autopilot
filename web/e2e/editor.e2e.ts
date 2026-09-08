@@ -16,6 +16,7 @@ test("editor selects, cuts, undoes, previews, saves and protects stale drafts", 
   page.on("pageerror", error => browserErrors.push(error.message));
   await page.addInitScript(() => { localStorage.setItem("autopilot.locale", "en"); localStorage.setItem("autopilot.tour.status", "dismissed"); });
   let revision = "r1";
+  let saves = 0;
   let items = [{ id: "keep", kind: "keep", start: 0, end: 60, reason: "identity", enabled: true }];
   const plan = () => ({ schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels: 1 }, profile: { name: "default" }, items });
   const episode = { id: "editor-test", title: "The conversation worth keeping", episode: 1, parts: ["voice.wav"], parts_detail: [{ stem: "voice" }], status: "done", reapply_command: null };
@@ -24,11 +25,17 @@ test("editor selects, cuts, undoes, previews, saves and protects stale drafts", 
     if (path.endsWith("/health")) return route.fulfill({ json: { ffmpeg_ok: true, whisper_models: {}, free_disk_bytes: 10000000000, lan_ip: "127.0.0.1" } });
     if (path === "/api/episodes") return route.fulfill({ json: [episode] });
     if (path === "/api/episodes/editor-test") return route.fulfill({ json: episode });
-    if (path.endsWith("/peaks")) return route.fulfill({ json: { peaks: Array.from({ length: 600 }, (_, i) => [-6000 - (i % 13) * 900, 5000 + (i % 19) * 850]), buckets: 600 } });
+    if (path === "/api/ai-suggest/status") return route.fulfill({ json: { profile: "default", profile_config_found: true, configured: true, executable_available: true, reasons: [] } });
+    if (path.endsWith("/plan/ai-suggest")) return route.fulfill({ json: { ok: true, suggestions: [{ start: 40, end: 42, reason: "Repeated sentence", valid: true, errors: [] }] } });
+    if (path.endsWith("/peaks")) {
+      const query = new URL(route.request().url()).searchParams;
+      return route.fulfill({ json: { start: Number(query.get("start")), end: Number(query.get("end")), peaks: Array.from({ length: 600 }, (_, i) => [-6000 - (i % 13) * 900, 5000 + (i % 19) * 850]), buckets: 600 } });
+    }
     if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [{ id: 1, start: 0, end: 10, text: "Today we are talking about how to tell a better story.", words: [] }, { id: 2, start: 10, end: 15, text: "Let me start that again.", words: [] }, { id: 3, start: 15, end: 60, text: "The best conversations leave room to think.", words: [] }] } });
     if (path.endsWith("/editor/preview")) return route.fulfill({ contentType: "audio/wav", body: wav(3) });
     if (path.endsWith("/editor")) {
       if (route.request().method() === "PUT") {
+        saves++;
         const draft = route.request().postDataJSON();
         if (draft.revision !== revision) return route.fulfill({ status: 409, json: { detail: "The plan changed in another session. Reload before saving." } });
         items = draft.items; revision += "x";
@@ -38,9 +45,20 @@ test("editor selects, cuts, undoes, previews, saves and protects stale drafts", 
     if (path.includes("/media/")) return route.fulfill({ contentType: "audio/wav", body: wav(60) });
     return route.fulfill({ status: 404, body: "not found" });
   });
-  await page.goto("/episodes/editor-test/editor");
+  await page.goto("/episodes/editor-test/review");
+  await expect(page).toHaveURL(/\/editor$/);
   await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
   const canvas = page.locator(".editor-timeline");
+  await page.getByRole("button", { name: "30-second detail", exact: true }).click();
+  await expect(page.getByText("Detailed waveform ·", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Fit recording", exact: true }).click();
+  await page.getByRole("button", { name: "✨ AI suggest cuts", exact: true }).click();
+  await expect(page.getByText("Repeated sentence", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(1);
+  expect(saves).toBe(0); // Accept changes only the recoverable draft.
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(0);
   const bounds = (await canvas.boundingBox())!;
   await page.mouse.move(bounds.x + bounds.width / 6, bounds.y + 90);
   await page.mouse.down(); await page.mouse.move(bounds.x + bounds.width / 4, bounds.y + 90, { steps: 8 }); await page.mouse.up();

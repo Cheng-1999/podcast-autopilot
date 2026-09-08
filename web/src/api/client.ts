@@ -132,9 +132,9 @@ export function fetchTranscript(episodeId: string, partId: string): Promise<Tran
   return jsonRequest(`${API_BASE}/episodes/${encodeURIComponent(episodeId)}/parts/${encodeURIComponent(partId)}/transcript`);
 }
 
-export function fetchPeaks(episodeId: string, partId: string, buckets = 2000): Promise<PeaksResponse> {
+export function fetchPeaks(episodeId: string, partId: string, buckets = 2000, window?: { start: number; end: number }): Promise<PeaksResponse> {
   return jsonRequest(
-    `${API_BASE}/episodes/${encodeURIComponent(episodeId)}/parts/${encodeURIComponent(partId)}/peaks?buckets=${buckets}`
+    `${API_BASE}/episodes/${encodeURIComponent(episodeId)}/parts/${encodeURIComponent(partId)}/peaks?buckets=${buckets}${window ? `&start=${window.start}&end=${window.end}` : ""}`
   );
 }
 

@@ -16,7 +16,7 @@ export function redo(history: History): History {
 
 /** Preserve the entire prior plan in history; carve annotations with the keeps
  * so accepted manual ranges remain valid around filler and repeat proposals. */
-export function cutSelection(items: PlanItem[], range: Selection, duration: number, id: string): PlanItem[] {
+export function cutSelection(items: PlanItem[], range: Selection, duration: number, id: string, reason = "manual"): PlanItem[] {
   const { start, end } = range;
   if (![start, end].every(Number.isFinite) || start < 0 || end > duration || end - start < 0.01) {
     throw new Error("range");
@@ -31,5 +31,5 @@ export function cutSelection(items: PlanItem[], range: Selection, duration: numb
     if (item.end > end) pieces.push({ ...item, id: `${item.id}-${id}-b`, start: end });
     return pieces;
   });
-  return [...carved, { id, kind: "cut", start, end, reason: "manual", enabled: true }].sort((a, b) => a.start - b.start);
+  return [...carved, { id, kind: "cut", start, end, reason, enabled: true }].sort((a, b) => a.start - b.start);
 }

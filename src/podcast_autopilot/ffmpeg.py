@@ -292,12 +292,15 @@ def measure_mean_volume(path: Path, start: float, duration: float, config: AppCo
     return float(match.group(1))
 
 
-def decode_pcm_s16le_mono(path: Path, config: AppConfig | None = None) -> bytes:
+def decode_pcm_s16le_mono(path: Path, config: AppConfig | None = None, *, start: float | None = None, duration: float | None = None) -> bytes:
     """Decode `path` to raw little-endian 16-bit mono PCM, native sample rate."""
     ffmpeg, _ = resolve_ffmpeg_binaries(config)
     cmd = [
         str(ffmpeg), "-hide_banner", "-nostats",
-        "-i", str(path), "-ac", "1",
+        *(["-ss", f"{start:.6f}"] if start is not None else []),
+        "-i", str(path),
+        *(["-t", f"{duration:.6f}"] if duration is not None else []),
+        "-ac", "1",
         "-f", "s16le", "-acodec", "pcm_s16le", "-",
     ]
     result = subprocess.run(cmd, capture_output=True)

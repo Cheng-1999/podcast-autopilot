@@ -1,5 +1,5 @@
 import type { PlanResponse, PlanItem } from "../api/types";
-export interface EditorSnapshot { plan: PlanResponse; revision: string }
+export interface EditorSnapshot { plan: PlanResponse & { profile: { name: string } }; revision: string }
 const endpoint = (episode: string, part: string) => `/api/episodes/${encodeURIComponent(episode)}/parts/${encodeURIComponent(part)}/editor`;
 async function checked(response: Response) {
   if (!response.ok) {

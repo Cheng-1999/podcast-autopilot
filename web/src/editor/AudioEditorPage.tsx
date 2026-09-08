@@ -9,6 +9,7 @@ import { TranscriptPane } from "../components/TranscriptPane";
 import { loadEditor, saveEditor, renderPreview, type EditorSnapshot } from "./api";
 import { change, undo, redo, cutSelection, type History, type Selection } from "./draft";
 import { Timeline } from "./Timeline";
+import { AISuggestions } from "./AISuggestions";
 import { draftKey, parseDraft, canRestore, type StoredDraft } from "./recovery";
 import "./editor.css";
 
@@ -58,6 +59,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   const stopAt = useRef<number | null>(null);
   const mounted = useRef(true);
   const loadingGeneration = useRef(0);
+  const initializedView = useRef(false);
   const { data: peaks, error: peaksError } = useQuery({ queryKey: ["peaks", id, part], queryFn: () => fetchPeaks(id, part) });
   const { data: transcript } = useQuery({ queryKey: ["transcript", id, part], queryFn: () => fetchTranscript(id, part) });
   const itemsKey = JSON.stringify(history.present);
@@ -73,6 +75,10 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       const result = await loadEditor(id, part);
       if (!mounted.current || generation !== loadingGeneration.current) return;
       setSnapshot(result); setHistory({ past: [], present: result.plan.items, future: [] }); setSaved(false);
+      if (!initializedView.current) {
+        initializedView.current = true;
+        if (result.plan.source.duration > 120) setZoom(result.plan.source.duration / 30);
+      }
       setPreview(null);
       try {
         if (offerRecovery) {
@@ -186,7 +192,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       <button className="dense-btn" disabled={busy || !history.future.length} onClick={() => setHistory(redo)}>{t("editor.redo")}</button>
       <span className="editor-status" role="status">{dirty ? t("review.unsaved") : saved ? t("editor.saved") : ""}</span>
       <button className="dense-btn" disabled={busy || !snapshot || !dirty} onClick={() => void save()}>{t("common.save")}</button>
-      <button className="dense-btn primary" disabled={busy || backupPending || !snapshot} onClick={() => void save(true)}>{t("editor.saveApply")}</button>
+      <button data-tour="review-reapply" className="dense-btn primary" disabled={busy || backupPending || !snapshot} onClick={() => void save(true)}>{t("editor.saveApply")}</button>
       <button className="dense-btn" disabled={busy} onClick={() => { if ((!dirty && !backupPending) || window.confirm(t("review.leaveConfirm"))) void reload(false); }}>{t("editor.reload")}</button>
     </div>
     {!snapshot ? <p>{busy ? t("editor.loading") : t("editor.prepare")}</p> : <>
@@ -200,9 +206,12 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
           }} />
         <p>{t("editor.hint")}</p>
         {peaksError && <p role="alert">{peaksError.message}</p>}
-        <Timeline peaks={peaks?.peaks ?? []} duration={duration} items={history.present} selection={selection} time={time} zoom={zoom} offset={offset} disabled={busy} label={t("editor.hint")} onSelect={setSelection} onSeek={seek} />
+        <Timeline id={id} part={part} peaks={peaks?.peaks ?? []} duration={duration} items={history.present} selection={selection} time={time} zoom={zoom} offset={offset} disabled={busy || backupPending} label={t("editor.hint")} onSelect={setSelection} onSeek={seek} />
         <div className="editor-toolbar">
-          <label>{t("editor.zoom")}<input type="range" min="1" max="100" value={zoom} onChange={e => setZoom(Number(e.target.value))} /></label>
+          <label>{t("editor.zoom")}<input type="range" min="1" max={Math.max(100, Math.ceil(duration / 2))} value={zoom} onChange={e => { setZoom(Number(e.target.value)); setOffset(Math.max(0, time - duration / Number(e.target.value) / 2)); }} /></label>
+          <button className="dense-btn" onClick={() => { setZoom(1); setOffset(0); }}>{t("editor.fitAll")}</button>
+          <button className="dense-btn" disabled={!validRange} onClick={() => { const span = Math.min(duration, Math.max(2, (selection.end - selection.start) * 1.4)); setZoom(duration / span); setOffset(Math.max(0, selection.start - span * 0.15)); }}>{t("editor.fitSelection")}</button>
+          <button className="dense-btn" onClick={() => { setZoom(Math.max(1, duration / 30)); setOffset(Math.max(0, time - 15)); }}>{t("editor.detailView")}</button>
           <label className="editor-scroll">{t("editor.position")}<input type="range" min="0" max={Math.max(0, duration - duration / zoom)} step="0.01" value={Math.min(offset, duration - duration / zoom)} onChange={e => setOffset(Number(e.target.value))} /></label>
           <output className="mono">{formatTimeTenths(time, locale)} / {formatTimeTenths(duration, locale)}</output>
         </div>
@@ -214,6 +223,15 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
         </div>
         <p className="editor-shortcuts">{t("editor.shortcuts")}</p>
       </section>
+      <AISuggestions key={`${id}/${part}/${snapshot.plan.profile.name}`} id={id} part={part} profile={snapshot.plan.profile.name} disabled={busy || backupPending}
+        onSelect={suggestion => { setSelection(suggestion); setOffset(Math.max(0, suggestion.start - 1)); seek(suggestion.start); }}
+        onAccept={suggestion => {
+          try {
+            const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
+            setHistory(change(history, cutSelection(history.present, suggestion, duration, `ai-${token}`, suggestion.reason)));
+            setSaved(false); setError(""); return true;
+          } catch (err) { setError(t((err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); return false; }
+        }} />
       <section className="editor-preview">
         <div><h2>{t("editor.preview")}</h2><p>{t("editor.previewHint")}</p></div>
         <button className="dense-btn primary" disabled={busy} onClick={() => void render()}>{rendering ? t("editor.rendering") : t("editor.render")}</button>
@@ -223,7 +241,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       </section>
       <div className="editor-columns">
         <div className="editor-transcript"><TranscriptPane segments={transcript?.segments ?? []} currentTime={time} onSeek={seek} /></div>
-        <section className="editor-items"><h2>{t("editor.edits")}</h2>
+        <section data-tour="item-list" className="editor-items"><h2>{t("editor.edits")}</h2>
           {!history.present.some(item => ["cut", "filler", "repeat"].includes(item.kind)) && <p>{t("editor.empty")}</p>}
           {history.present.filter(item => ["cut", "filler", "repeat"].includes(item.kind)).map(item => <div className="editor-item" key={item.id}>
             <button className="editor-range" onClick={() => { setSelection({ start: item.start, end: item.end }); setOffset(Math.max(0, item.start - 1)); seek(item.start); }}>

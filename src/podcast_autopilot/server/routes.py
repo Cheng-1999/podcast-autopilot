@@ -5,6 +5,7 @@ business logic."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -723,9 +724,12 @@ def _compute_peaks(pcm_bytes: bytes, buckets: int) -> list[list[int]]:
 
 
 @router.get("/episodes/{episode_id}/parts/{part_id}/peaks")
-def get_peaks(episode_id: str, part_id: str, request: Request, buckets: int = 2000) -> dict:
-    if buckets <= 0:
-        raise HTTPException(422, "buckets must be a positive integer")
+def get_peaks(episode_id: str, part_id: str, request: Request, buckets: int = 2000, start: float | None = None, end: float | None = None) -> dict:
+    if not 1 <= buckets <= 16000:
+        raise HTTPException(422, "buckets must be between 1 and 16000")
+    windowed = start is not None or end is not None
+    if windowed and (start is None or end is None or not math.isfinite(start) or not math.isfinite(end) or start < 0 or not 0 < end - start <= 120):
+        raise HTTPException(422, "waveform window must be finite, non-negative and at most 120 seconds")
     project_root = _project_root(request)
     ref = _ref_or_404(project_root, episode_id)
     part_dir = _part_dir_or_404(project_root, episode_id, ref, part_id)
@@ -735,6 +739,14 @@ def get_peaks(episode_id: str, part_id: str, request: Request, buckets: int = 20
         raise HTTPException(404, "no audio found for part; expected clean audio or the source file")
 
     config = load_config(None)
+    if windowed:
+        # Decode the visible interval, not stretched extrema from the overview.
+        # No per-position disk caches: scrubbing must not accumulate files.
+        audio_duration = probe_mod.probe_audio_format(wav, config)["duration"]
+        if end > audio_duration + 0.01:
+            raise HTTPException(422, "waveform window exceeds audio duration")
+        pcm = ffmpeg_mod.decode_pcm_s16le_mono(wav, config, start=start, duration=end - start)
+        return {"buckets": buckets, "peaks": _compute_peaks(pcm, buckets), "start": start, "end": end}
     wav_sha = audit_mod.sha256_of_file(wav)
     cache_path = part_dir / f"peaks.{buckets}.json"
     if cache_path.is_file():
