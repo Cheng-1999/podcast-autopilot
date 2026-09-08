@@ -272,6 +272,9 @@ export const EpisodeDetailPage: React.FC = () => {
           <Link to={`/episodes/${id}/review`} className="dense-btn">
           {t("detail.review")}
           </Link>
+          <Link to={`/episodes/${id}/editor`} className="dense-btn primary">
+            {t("editor.title")}
+          </Link>
           <Link to={`/episodes/${id}/deliverables`} className="dense-btn">
             {t("detail.deliverables")}
           </Link>

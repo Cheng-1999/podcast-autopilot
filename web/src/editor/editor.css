@@ -1,0 +1,25 @@
+.audio-editor { display: flex; flex-direction: column; gap: 16px; }
+.editor-header, .editor-header > div, .editor-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.editor-header { justify-content: space-between; }
+.editor-header h1 { font-size: 22px; margin: 0; }
+.audio-editor h2 { font-size: 14px; margin: 0 0 10px; }
+.audio-editor p { color: var(--text-muted); font-size: 13px; margin: 8px 0; }
+.editor-surface, .editor-preview, .editor-items { background: var(--surface-panel); border: var(--border-subtle); border-radius: var(--radius-max); padding: 16px; }
+.editor-timeline { display: block; width: 100%; height: 200px; cursor: crosshair; touch-action: none; }
+.audio-editor audio { display: block; width: 100%; height: 40px; margin: 10px 0; }
+.editor-toolbar label { display: flex; gap: 8px; align-items: center; font-size: 12px; }
+.editor-toolbar input[type=number] { width: 110px; }
+.audio-editor input[type=number], .editor-header select { background: var(--surface-bg); border: var(--border-subtle); color: var(--text-primary); border-radius: var(--radius-max); padding: 6px 8px; }
+.editor-toolbar input, .editor-header select { accent-color: #62d5b8; }
+.editor-scroll { flex: 1; min-width: 170px; }
+.editor-scroll input { flex: 1; min-width: 60px; }
+.editor-selection { margin-top: 12px; padding-top: 12px; border-top: var(--border-subtle); }
+.editor-status { flex: 1; min-width: 80px; color: #62d5b8; font-size: 12px; }
+.audio-editor .editor-error { white-space: pre-wrap; color: var(--semantic-red); border-left: 3px solid var(--semantic-red); padding: 12px; }
+.editor-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.editor-transcript, .editor-items { height: 420px; min-width: 0; overflow: auto; }
+.editor-item { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: var(--border-subtle); }
+.editor-item label { font-size: 12px; display: flex; align-items: center; gap: 5px; }
+.editor-range { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; flex: 1; min-width: 0; background: none; border: none; color: var(--text-primary); cursor: pointer; text-align: left; overflow-wrap: anywhere; }
+.audio-editor button:focus-visible, .audio-editor input:focus-visible, .audio-editor a:focus-visible { outline: 2px solid #62d5b8; outline-offset: 3px; }
+@media (max-width: 760px) { .editor-columns { grid-template-columns: 1fr; } .editor-selection label { flex: 1; } .editor-header h1 { font-size: 18px; } }

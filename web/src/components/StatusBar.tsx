@@ -7,6 +7,7 @@ import { formatDecimal } from "../lib/format";
 import { useTourOptional } from "../tour/context";
 import { shutdownServer } from "../api/client";
 import { getStageDisplay } from "../api/status";
+import { confirmNavigation } from "../lib/navigationGuard";
 
 interface StatusBarProps {
   health?: HealthResponse | null;
@@ -78,10 +79,12 @@ export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutd
     <header
       data-tour="status-bar"
       style={{
-        height: "var(--status-bar-height)",
+        minHeight: "var(--status-bar-height)",
         backgroundColor: "var(--surface-panel)",
         borderBottom: "var(--border-subtle)",
         display: "flex",
+        flexWrap: "wrap",
+        gap: "8px",
         alignItems: "center",
         justifyContent: "space-between",
         padding: "0 12px",
@@ -94,6 +97,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutd
       <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
         <Link
           to="/episodes"
+          onClick={event => { if (!confirmNavigation()) event.preventDefault(); }}
           style={{
             fontWeight: 600,
             letterSpacing: "0.04em",
@@ -114,6 +118,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutd
         <nav style={{ display: "flex", alignItems: "center", gap: "10px" }}>
           <Link
             to="/episodes"
+            onClick={event => { if (!confirmNavigation()) event.preventDefault(); }}
             style={{
               color: "var(--text-muted)",
               fontSize: "var(--font-size-xs)",
@@ -178,6 +183,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutd
       <div
         style={{
           display: "flex",
+          flexWrap: "wrap",
+          minWidth: 0,
           alignItems: "center",
           gap: "10px",
           color: "var(--text-muted)",

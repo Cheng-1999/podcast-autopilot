@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 from ..config import PROJECT_ROOT
 from .jobs import JobManager
 from .routes import router
+from .editor import router as editor_router
 
 
 def _is_benign_proactor_reset(exc: BaseException) -> bool:
@@ -46,6 +47,7 @@ def create_app(project_root: Optional[Path] = None) -> FastAPI:
     app.state.project_root = project_root
     app.state.job_manager = JobManager()
     app.include_router(router)
+    app.include_router(editor_router)
 
     web_dist = (project_root / "web" / "dist").resolve()
     if web_dist.is_dir():

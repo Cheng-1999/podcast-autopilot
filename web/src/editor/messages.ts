@@ -1,0 +1,60 @@
+export const editorEn = {
+  "editor.audioError": "Audio could not be loaded. Check that the episode has finished processing.",
+  "editor.title": "Audio Editor", "editor.hint": "Drag to select audio. Drag either green edge to refine the range. All times refer to the cleaned source.",
+  "editor.start": "Start (seconds)", "editor.end": "End (seconds)", "editor.cut": "Cut selection", "editor.undo": "Undo", "editor.redo": "Redo",
+  "editor.listen": "Listen to selection", "editor.render": "Render edited preview", "editor.rendering": "Rendering edited audio…",
+  "editor.source": "Cleaned source · before cuts", "editor.preview": "Edited preview · current draft", "editor.stale": "Preview is out of date. Render again to hear your latest edits.",
+  "editor.download": "Download edited WAV", "editor.zoom": "Zoom", "editor.position": "Timeline position", "editor.edits": "Cuts and suggestions",
+  "editor.empty": "No cuts yet. Select a range on the waveform or enter start and end times.", "editor.prepare": "Run this episode first to prepare audio for editing.",
+  "editor.rangeError": "Choose a range of at least 0.01 seconds within the recording.", "editor.overlapError": "This range overlaps an existing cut or fade. Undo the cut or choose a separate range.",
+  "editor.saved": "Plan saved. Use Save & apply to update the episode export.", "editor.shortcuts": "Space: play/pause · Ctrl+Z: undo · Ctrl+Shift+Z: redo · Delete: cut selection",
+  "editor.previewHint": "Rendered with the same cuts and crossfades as export. Playback time below refers to the edited audio.",
+  "editor.reload": "Reload saved plan", "editor.loading": "Loading audio editor…", "editor.saveApply": "Save & apply", "editor.proposal": "Apply suggestion",
+};
+type EditorMessages = { [K in keyof typeof editorEn]: string };
+export const editorZhTW: EditorMessages = {
+  "editor.audioError": "無法載入音訊，請確認此集已處理完成。",
+  "editor.title": "音訊編輯器", "editor.hint": "拖曳選取音訊，拖曳綠色邊界微調範圍。時間均對應清理後的原始音訊。",
+  "editor.start": "開始（秒）", "editor.end": "結束（秒）", "editor.cut": "剪除選取範圍", "editor.undo": "復原", "editor.redo": "重做",
+  "editor.listen": "試聽選取範圍", "editor.render": "產生剪輯預覽", "editor.rendering": "正在產生剪輯音訊…",
+  "editor.source": "清理後原音 · 尚未剪輯", "editor.preview": "剪輯預覽 · 目前草稿", "editor.stale": "預覽已過期，請重新產生以聆聽最新剪輯。",
+  "editor.download": "下載剪輯 WAV", "editor.zoom": "縮放", "editor.position": "時間軸位置", "editor.edits": "剪輯與建議",
+  "editor.empty": "尚無剪輯。請在波形上選取範圍，或輸入開始與結束時間。", "editor.prepare": "請先執行此集，準備可編輯的音訊。",
+  "editor.rangeError": "請在錄音範圍內選取至少 0.01 秒。", "editor.overlapError": "此範圍與既有剪輯或淡化重疊。請復原剪輯或選取其他範圍。",
+  "editor.saved": "計畫已儲存。使用「儲存並套用」更新整集輸出。", "editor.shortcuts": "空白鍵：播放／暫停 · Ctrl+Z：復原 · Ctrl+Shift+Z：重做 · Delete：剪除選取範圍",
+  "editor.previewHint": "使用與輸出相同的剪輯與交叉淡化。下方播放時間對應剪輯後的音訊。",
+  "editor.reload": "重新載入已儲存計畫", "editor.loading": "正在載入音訊編輯器…", "editor.saveApply": "儲存並套用", "editor.proposal": "套用建議",
+};
+export const editorZhCN: EditorMessages = {
+  "editor.audioError": "无法加载音频，请确认此集已处理完成。",
+  "editor.title": "音频编辑器", "editor.hint": "拖动选择音频，拖动绿色边界微调范围。时间均对应清理后的原始音频。",
+  "editor.start": "开始（秒）", "editor.end": "结束（秒）", "editor.cut": "剪除选区", "editor.undo": "撤销", "editor.redo": "重做", "editor.listen": "试听选区",
+  "editor.render": "生成剪辑预览", "editor.rendering": "正在生成剪辑音频…", "editor.source": "清理后原音 · 尚未剪辑", "editor.preview": "剪辑预览 · 当前草稿",
+  "editor.stale": "预览已过期，请重新生成以收听最新剪辑。", "editor.download": "下载剪辑 WAV", "editor.zoom": "缩放", "editor.position": "时间轴位置", "editor.edits": "剪辑与建议",
+  "editor.empty": "尚无剪辑。请在波形上选择范围，或输入开始与结束时间。", "editor.prepare": "请先运行此集，准备可编辑的音频。", "editor.rangeError": "请在录音范围内选择至少 0.01 秒。",
+  "editor.overlapError": "此范围与已有剪辑或淡化重叠。请撤销剪辑或选择其他范围。", "editor.saved": "计划已保存。使用“保存并应用”更新整集输出。",
+  "editor.shortcuts": "空格：播放／暂停 · Ctrl+Z：撤销 · Ctrl+Shift+Z：重做 · Delete：剪除选区", "editor.previewHint": "使用与输出相同的剪辑与交叉淡化。下方播放时间对应剪辑后的音频。",
+  "editor.reload": "重新加载已保存计划", "editor.loading": "正在加载音频编辑器…", "editor.saveApply": "保存并应用", "editor.proposal": "应用建议",
+};
+export const editorJa: EditorMessages = {
+  "editor.audioError": "音声を読み込めません。エピソードの処理が完了しているか確認してください。",
+  "editor.title": "音声エディター", "editor.hint": "ドラッグで範囲を選択し、緑の端を動かして調整します。時刻は処理済みの元音声に対応します。",
+  "editor.start": "開始（秒）", "editor.end": "終了（秒）", "editor.cut": "選択範囲をカット", "editor.undo": "元に戻す", "editor.redo": "やり直す", "editor.listen": "選択範囲を試聴",
+  "editor.render": "編集プレビューを生成", "editor.rendering": "編集音声を生成中…", "editor.source": "処理済みの元音声 · カット前", "editor.preview": "編集プレビュー · 現在の下書き",
+  "editor.stale": "プレビューが古くなりました。再生成して最新の編集を確認してください。", "editor.download": "編集済み WAV をダウンロード", "editor.zoom": "ズーム", "editor.position": "タイムライン位置", "editor.edits": "カットと提案",
+  "editor.empty": "カットはありません。波形で範囲を選ぶか開始・終了時刻を入力してください。", "editor.prepare": "先にエピソードを実行して音声を準備してください。", "editor.rangeError": "録音内で 0.01 秒以上の範囲を選択してください。",
+  "editor.overlapError": "既存のカットまたはフェードと重なっています。元に戻すか別の範囲を選択してください。", "editor.saved": "保存しました。「保存して適用」でエピソード出力を更新できます。",
+  "editor.shortcuts": "Space：再生／停止 · Ctrl+Z：元に戻す · Ctrl+Shift+Z：やり直す · Delete：選択範囲をカット", "editor.previewHint": "出力と同じカットとクロスフェードを使用します。以下の時刻は編集後の音声に対応します。",
+  "editor.reload": "保存済みプランを再読み込み", "editor.loading": "音声エディターを読み込み中…", "editor.saveApply": "保存して適用", "editor.proposal": "提案を適用",
+};
+export const editorKo: EditorMessages = {
+  "editor.audioError": "오디오를 불러올 수 없습니다. 에피소드 처리가 완료되었는지 확인하세요.",
+  "editor.title": "오디오 편집기", "editor.hint": "드래그하여 범위를 선택하고 녹색 가장자리를 움직여 조정하세요. 시간은 정리된 원본 오디오 기준입니다.",
+  "editor.start": "시작(초)", "editor.end": "끝(초)", "editor.cut": "선택 영역 자르기", "editor.undo": "실행 취소", "editor.redo": "다시 실행", "editor.listen": "선택 영역 듣기",
+  "editor.render": "편집 미리 듣기 생성", "editor.rendering": "편집 오디오 생성 중…", "editor.source": "정리된 원본 · 자르기 전", "editor.preview": "편집 미리 듣기 · 현재 초안",
+  "editor.stale": "이전 미리 듣기입니다. 최신 편집을 들으려면 다시 생성하세요.", "editor.download": "편집 WAV 다운로드", "editor.zoom": "확대", "editor.position": "타임라인 위치", "editor.edits": "자르기 및 제안",
+  "editor.empty": "아직 편집이 없습니다. 파형에서 범위를 선택하거나 시작과 끝 시간을 입력하세요.", "editor.prepare": "먼저 에피소드를 실행하여 편집할 오디오를 준비하세요.", "editor.rangeError": "녹음 범위 내에서 0.01초 이상을 선택하세요.",
+  "editor.overlapError": "기존 자르기 또는 페이드와 겹칩니다. 실행 취소하거나 다른 범위를 선택하세요.", "editor.saved": "계획을 저장했습니다. 저장 및 적용으로 에피소드 출력을 갱신하세요.",
+  "editor.shortcuts": "Space: 재생/일시 정지 · Ctrl+Z: 실행 취소 · Ctrl+Shift+Z: 다시 실행 · Delete: 선택 영역 자르기", "editor.previewHint": "출력과 동일한 자르기와 크로스페이드를 사용합니다. 아래 시간은 편집된 오디오 기준입니다.",
+  "editor.reload": "저장된 계획 다시 불러오기", "editor.loading": "오디오 편집기 불러오는 중…", "editor.saveApply": "저장 및 적용", "editor.proposal": "제안 적용",
+};

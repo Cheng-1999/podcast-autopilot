@@ -2,6 +2,7 @@ import en, { type MessageKey } from "./en";
 
 const ja: Record<MessageKey, string> = {
   ...en,
+  ...editorJa,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "ダッシュボード",
   "nav.episodes": "エピソード",
@@ -37,3 +38,4 @@ const ja: Record<MessageKey, string> = {
 };
 
 export default ja;
+import { editorJa } from "../../editor/messages";

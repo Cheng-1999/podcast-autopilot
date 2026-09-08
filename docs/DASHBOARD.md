@@ -1,5 +1,8 @@
 # Dashboard Documentation: Localization & Onboarding Guide
 
+For precise waveform selection, undo/redo and rendered listening, see the
+[Audio Editor guide](AUDIO-EDITOR.md). Open **Audio Editor** from an episode's detail page.
+
 This document provides a comprehensive guide to the **podcast-autopilot** web dashboard, covering supported locales, locale resolution precedence, the interactive onboarding guide tour, translation contribution rules, and the complete user workflow.
 
 ---

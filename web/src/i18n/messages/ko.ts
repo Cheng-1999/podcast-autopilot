@@ -2,6 +2,7 @@ import en, { type MessageKey } from "./en";
 
 const ko: Record<MessageKey, string> = {
   ...en,
+  ...editorKo,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "대시보드",
   "nav.episodes": "에피소드",
@@ -38,3 +39,4 @@ const ko: Record<MessageKey, string> = {
 };
 
 export default ko;
+import { editorKo } from "../../editor/messages";

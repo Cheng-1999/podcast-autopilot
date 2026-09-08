@@ -9,6 +9,7 @@ import { EpisodeDetailPage } from "./pages/EpisodeDetailPage";
 import { NewEpisodePage } from "./pages/NewEpisodePage";
 import { ClipsPage } from "./pages/ClipsPage";
 import { ReviewPage } from "./pages/ReviewPage";
+import { AudioEditorPage } from "./editor/AudioEditorPage";
 import { DeliverablesPage } from "./pages/DeliverablesPage";
 import { confirmNavigation } from "./lib/navigationGuard";
 import { TourOverlay } from "./tour/TourOverlay";
@@ -157,6 +158,7 @@ export const App: React.FC = () => {
           <Route path="/episodes/new" element={<NewEpisodePage />} />
           <Route path="/episodes/:id" element={<EpisodeDetailPage />} />
           <Route path="/episodes/:id/review" element={<ReviewPage />} />
+          <Route path="/episodes/:id/editor" element={<AudioEditorPage />} />
           <Route path="/episodes/:id/clips" element={<ClipsPage />} />
           <Route path="/episodes/:id/deliverables" element={<DeliverablesPage />} />
           <Route path="*" element={<Navigate to="/episodes" replace />} />

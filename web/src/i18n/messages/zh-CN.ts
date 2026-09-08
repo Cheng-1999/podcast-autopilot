@@ -2,6 +2,7 @@ import en, { type MessageKey } from "./en";
 
 const zhCN: Record<MessageKey, string> = {
   ...en,
+  ...editorZhCN,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "仪表板",
   "nav.episodes": "剧集",
@@ -46,3 +47,4 @@ const zhCN: Record<MessageKey, string> = {
 };
 
 export default zhCN;
+import { editorZhCN } from "../../editor/messages";

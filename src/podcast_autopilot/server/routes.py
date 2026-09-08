@@ -32,6 +32,7 @@ from ..config import AISuggestConfigError, DEFAULT_MODELS_DIR, FFmpegNotFoundErr
 from . import episodes as episodes_mod
 from . import media as media_mod
 from .jobs import EpisodeBusyError, EpisodeDeletingError, Job, JobManager
+from .edit_guard import exclusive_edit
 
 ALLOWED_UPLOAD_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a"}
 
@@ -446,6 +447,7 @@ class PlanItemFlag(BaseModel):
 
 
 @router.put("/episodes/{episode_id}/parts/{part_id}/plan")
+@exclusive_edit
 def put_plan(episode_id: str, part_id: str, body: list[PlanItemFlag], request: Request):
     project_root = _project_root(request)
     ref = _ref_or_404(project_root, episode_id)
@@ -491,7 +493,7 @@ def _carve_manual_cut(items: list[plan_mod.PlanItem], start: float, end: float) 
     shape `audit_plan` requires of every plan, and how the pause planner
     already represents a removed span (a gap between two keep items).
 
-    "filler" items are trimmed/split the same way: they are proposal
+    "filler" and "repeat" items are trimmed/split the same way: they are proposal
     annotations that must sit fully inside a keep span (see
     audit.ALLOWED_KINDS / PARTITION_KINDS), so a manual or AI-suggested cut
     that overlaps one would otherwise leave it pointing at audio the new cut
@@ -504,7 +506,7 @@ def _carve_manual_cut(items: list[plan_mod.PlanItem], start: float, end: float) 
     here."""
     result: list[plan_mod.PlanItem] = []
     for item in items:
-        if item.kind not in ("keep", "filler") or item.end <= start or item.start >= end:
+        if item.kind not in ("keep", "filler", "repeat") or item.end <= start or item.start >= end:
             result.append(item)
             continue
         if item.start < start:
@@ -515,6 +517,7 @@ def _carve_manual_cut(items: list[plan_mod.PlanItem], start: float, end: float) 
 
 
 @router.post("/episodes/{episode_id}/parts/{part_id}/plan/cuts")
+@exclusive_edit
 def add_manual_cut(episode_id: str, part_id: str, body: ManualCutRequest, request: Request) -> dict:
     """Add a human-drawn cut to a part's plan -- the only way to remove audio
     that the automatic pause/filler detectors did not flag (e.g. an off-topic
