@@ -454,7 +454,7 @@ def test_ai_suggest_cuts_returns_validated_candidates(client, monkeypatch):
 
     (root / "profiles").mkdir(exist_ok=True)
     (root / "profiles" / "default.yaml").write_text(
-        yaml.safe_dump({"ai_suggest": {"command": ["fake-cli", "-p"]}}), encoding="utf-8"
+        yaml.safe_dump({"ai_suggest": {"command": ["fake-cli", "-p"], "reviewers": {"claude": ["review-cli"]}}}), encoding="utf-8"
     )
 
     plan_path = root / "out" / "episode.example" / "parts" / "part1" / "plan.json"
@@ -474,6 +474,11 @@ def test_ai_suggest_cuts_returns_validated_candidates(client, monkeypatch):
 
     monkeypatch.setattr(ai_suggest_mod, "run_ai_suggest", fake_run_ai_suggest)
 
+    monkeypatch.setattr("podcast_autopilot.ai_review.run_ai_json", lambda *args: [
+        {"id": 0, "decision": "reject", "reason": "Keep context"},
+        {"id": 1, "decision": "abstain", "reason": "Needs audio"},
+    ])
+
     resp = c.post("/api/episodes/episode.example/parts/part1/plan/ai-suggest", json={})
     assert resp.status_code == 200, resp.text
     body = resp.json()
@@ -486,6 +491,56 @@ def test_ai_suggest_cuts_returns_validated_candidates(client, monkeypatch):
     # (now-overlapping) one rejected on a later request.
     assert body["suggestions"][0]["valid"] is True
     assert body["suggestions"][1]["valid"] is True
+    assert body["suggestions"][0]["consensus"] == "disputed"
+    assert body["suggestions"][1]["consensus"] == "incomplete"
+
+    # A failed atomic replacement must preserve the previous archive and
+    # must not report the new generation as successfully saved.
+    with monkeypatch.context() as patch:
+        def fail_replace(*args):
+            raise OSError("disk failure")
+        patch.setattr("podcast_autopilot.server.routes.os.replace", fail_replace)
+        failed = c.post("/api/episodes/episode.example/parts/part1/plan/ai-suggest", json={})
+        assert failed.status_code == 500
+    assert c.get("/api/episodes/episode.example/parts/part1/plan/ai-suggest").json() == body
+    assert len(list((plan_path.parent / "ai-suggestions").glob("*.json"))) == 1
+    assert body["provenance"]["evidence"] == "transcript-only"
+    assert body["provenance"]["reviewers"] == [
+        {"provider": "claude", "mode": "command", "model": None, "identity_verified": False},
+    ]
+    endpoint = "/api/episodes/episode.example/parts/part1/plan/ai-suggest"
+    runs = c.get(endpoint + "/runs").json()
+    assert runs["total"] == 1
+    first_run = runs["runs"][0]["id"]
+    assert c.get(endpoint + "/runs/" + first_run).json() == body
+    second = c.post(endpoint, json={})
+    assert second.status_code == 200, second.text
+    assert c.get(endpoint + "/runs").json()["total"] == 2
+    assert c.get(endpoint + "/runs/" + first_run).json() == body
+    assert c.get(endpoint + "/runs?offset=-1").status_code == 422
+    body = second.json()
+    # External edits during CLI inference invalidate the audit evidence, even
+    # when source audio and transcript did not change.
+    original_plan = plan_path.read_bytes()
+    with monkeypatch.context() as patch:
+        def concurrent_edit(*args, **kwargs):
+            plan_path.write_bytes(original_plan + b"\n")
+            return []
+        patch.setattr(ai_suggest_mod, "run_ai_suggest", concurrent_edit)
+        stale = c.post(endpoint, json={})
+        assert stale.status_code == 409, stale.text
+        assert c.get(endpoint + "/runs").json()["total"] == 2
+    plan_path.write_bytes(original_plan)
+
+    # A fresh application restores proposals from the project, not process memory.
+    with TestClient(create_app(project_root=root)) as restarted:
+        restored = restarted.get("/api/episodes/episode.example/parts/part1/plan/ai-suggest")
+        assert restored.status_code == 200
+        assert restored.json() == body
+        assert restarted.get("/api/episodes/episode.example/parts/part1/plan/ai-suggest?profile=other").json()["suggestions"] == []
+        transcript_path = plan_path.parent / "transcript.json"
+        transcript_path.write_text('{"segments": []}', encoding="utf-8")
+        assert restarted.get("/api/episodes/episode.example/parts/part1/plan/ai-suggest").json()["suggestions"] == []
 
     # plan.json on disk must be untouched: suggestions are never auto-applied.
     assert json.loads(plan_path.read_text(encoding="utf-8")) == plan

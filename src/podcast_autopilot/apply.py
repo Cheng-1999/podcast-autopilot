@@ -95,7 +95,10 @@ def _build_filter_complex(segments: list[_RenderSegment], crossfade_seconds: flo
         min_seg_duration = min(segments[idx - 1].end - segments[idx - 1].start, segments[idx].end - segments[idx].start)
         d = max(0.001, min(base_d, min_seg_duration / 2))
         out_label = f"xf{idx}"
-        parts.append(f"[{current}][{labels[idx]}]acrossfade=d={d:.6f}[{out_label}]")
+        if base_d == 0:
+            parts.append(f"[{current}][{labels[idx]}]concat=n=2:v=0:a=1[{out_label}]")
+        else:
+            parts.append(f"[{current}][{labels[idx]}]acrossfade=d={d:.6f}[{out_label}]")
         current = out_label
     return ";".join(parts), current
 
@@ -124,8 +127,25 @@ def apply_plan(plan: EditPlan, audio_path: Path, out_dir: Path, config: AppConfi
             keep_items.append(PlanItem(id=f"derived-{len(keep_items)}", kind="keep", start=cursor, end=plan.source.duration))
     else:
         keep_items = sorted((item for item in plan.items if item.enabled and item.kind == "keep"), key=lambda it: it.start)
+        # With explicit keeps, disabling the final cut must fill its carved gap.
+        # Cut-only plans already fall back to the whole source below.
+        if keep_items:
+            keep_items = sorted([*keep_items, *(
+                item.model_copy(update={"kind": "keep", "enabled": True})
+                for item in plan.items if item.kind == "cut" and not item.enabled
+            )], key=lambda it: it.start)
         if not keep_items:
             keep_items = [PlanItem(id="derived-0", kind="keep", start=0.0, end=plan.source.duration)]
+
+    # Restoring an edit is not a splice: adjacent source ranges must remain
+    # sample-contiguous rather than acquire another crossfade/time reduction.
+    merged_keeps: list[PlanItem] = []
+    for item in keep_items:
+        if merged_keeps and abs(merged_keeps[-1].end - item.start) < 1e-9:
+            merged_keeps[-1] = merged_keeps[-1].model_copy(update={"end": item.end})
+        else:
+            merged_keeps.append(item)
+    keep_items = merged_keeps
 
     # _carve_filler_cuts doesn't look at `.kind`, only start/end/enabled, so a
     # "repeat" item -- audit-guaranteed to nest in a keep span exactly like a
@@ -149,6 +169,10 @@ def apply_plan(plan: EditPlan, audio_path: Path, out_dir: Path, config: AppConfi
     )
     if not segments:
         raise ValueError("plan has no audio left to render after filler/repeat cuts")
+
+    for region in (item for item in plan.items if item.kind == "protect" and item.enabled):
+        if not any(segment.start <= region.start and segment.end >= region.end for segment in segments):
+            raise ValueError(f"Protected audio {region.id} would be removed, including configured cut padding")
 
     configured_d = plan.render.crossfade_ms / 1000.0
     filter_complex, out_label = _build_filter_complex(segments, configured_d)

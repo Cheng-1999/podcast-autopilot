@@ -18,4 +18,15 @@ describe("persistent AI suggestions", () => {
   it("rejects malformed, oversized and incompatible records", () => {
     for (const raw of ["{", "x".repeat(4_000_001), '{"version":2,"suggestions":[]}', JSON.stringify({ version: 1, suggestions: [{ ...suggestion, end: -1 }] }), JSON.stringify({ version: 1, suggestions: [{ ...suggestion, errors: [42] }] })]) expect(() => parseSuggestions(raw)).toThrow();
   });
+  it("preserves review evidence and rejects malformed reviewer records", () => {
+    const reviewed = { ...suggestion, consensus: "incomplete" as const, reviews: [
+      { provider: "claude" as const, decision: "approve" as const, reason: "retake" },
+      { provider: "codex" as const, decision: "abstain" as const, reason: "unclear" },
+      { provider: "antigravity" as const, decision: "error" as const, reason: "timeout" },
+    ] };
+    expect(parseSuggestions(serializeSuggestions([reviewed]))).toEqual([reviewed]);
+    for (const reviews of [[null], [reviewed.reviews[0]], Array(3).fill(reviewed.reviews[0])]) {
+      expect(() => parseSuggestions(JSON.stringify({ version: 1, suggestions: [{ ...reviewed, reviews }] }))).toThrow();
+    }
+  });
 });

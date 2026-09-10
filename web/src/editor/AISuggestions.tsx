@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { fetchAiSuggestStatus, suggestCutsAI } from "../api/client";
+import { fetchAiSuggestStatus, fetchSavedAISuggestions, suggestCutsAI } from "../api/client";
 import type { AISuggestedCut, PlanItem } from "../api/types";
 import { suggestionKey, parseSuggestions, serializeSuggestions } from "./suggestionStorage";
 import { useLocale } from "../i18n";
@@ -30,6 +30,16 @@ export function AISuggestions({ id, part, profile, sourceHash, items, disabled, 
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const ready = status.data?.configured && status.data.executable_available;
+  useEffect(() => {
+    if (initial.suggestions !== null) return;
+    let cancelled = false;
+    void fetchSavedAISuggestions(id, part, profile).then(result => {
+      if (cancelled || result.source_hash !== sourceHash || !result.suggestions.length) return;
+      // A request or dismissal made while recovery was in flight wins.
+      setSuggestions(current => current ?? result.suggestions);
+    }).catch(err => { if (!cancelled) setError((err as Error).message); });
+    return () => { cancelled = true; };
+  }, [id, part, profile, sourceHash, initial.suggestions]);
   async function request() {
     setLoading(true); setError("");
     try {
@@ -65,6 +75,13 @@ export function AISuggestions({ id, part, profile, sourceHash, items, disabled, 
         <span>{suggestion.reason}</span>
       </button>
       {!suggestion.valid && <span>{suggestion.errors.join("; ")}</span>}
+      {suggestion.consensus && <details>
+        <summary>{t(`editor.consensus.${suggestion.consensus}`)}</summary>
+        <p>{t("editor.reviewAdvisory")}</p>
+        {suggestion.reviews?.map(review => <p key={review.provider}>
+          {review.provider}: {t(`editor.vote.${review.decision}`)} — {review.reason}
+        </p>)}
+      </details>}
       <button className="dense-btn" disabled={disabled || !suggestion.valid} onClick={() => {
         // Keep the proposal in the archive. If the draft is undone or lost,
         // it becomes pending again instead of disappearing permanently.

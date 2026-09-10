@@ -72,6 +72,12 @@ def load_plan(path: Path) -> EditPlan:
 
 
 def save_plan(plan: EditPlan, path: Path) -> None:
+    path = Path(path)
+    if path.is_file():
+        previous = load_plan(path)
+        protected_ids = {item.id for item in previous.items if item.kind == "protect" and item.enabled}
+        if not protected_ids.issubset({item.id for item in plan.items if item.kind == "protect"}):
+            raise ValueError("Refusing to discard protected regions; review or disable them in the editor first")
     Path(path).write_text(plan.model_dump_json(by_alias=True, indent=2), encoding="utf-8")
 
 

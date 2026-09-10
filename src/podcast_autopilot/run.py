@@ -276,6 +276,9 @@ def run_part(
         else:
             _emit(progress, stage, report.stem, "started")
             t0 = time.monotonic()
+            prior_path = part_dir / "plan.json"
+            if prior_path.is_file() and any(item.kind == "protect" and item.enabled for item in plan_mod.load_plan(prior_path).items):
+                raise RunError("Clean audio has protected regions; use reapply or explicitly review/disable protections before reprocessing")
             out_wav, out_receipt = voice_chain_mod.clean_audio(source, parts_dir, config)
             if out_receipt != clean_receipt:
                 shutil.move(str(out_receipt), str(clean_receipt))
@@ -317,6 +320,9 @@ def run_part(
             t0 = time.monotonic()
             known_lufs = report.loudness_after_clean.get("input_i") if report.loudness_after_clean else None
             pause_plan = build_pause_plan(clean_wav, config, integrated_lufs=known_lufs)
+            if plan_path.is_file():
+                from .protection import carry_protections
+                pause_plan = carry_protections(plan_mod.load_plan(plan_path), pause_plan)
             plan_mod.save_plan(pause_plan, plan_path)
             _record(cache, stage, key, profile_sha)
             _save_cache(cache_path, cache)

@@ -13,6 +13,7 @@ detectors already in this pipeline.
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -67,7 +68,7 @@ def _extract_json_array(text: str) -> list:
     start = text.find("[")
     end = text.rfind("]")
     if start == -1 or end == -1 or end < start:
-        raise AISuggestError(f"AI CLI did not return a JSON array; got: {text[:500]!r}")
+        raise AISuggestError("AI CLI did not return a JSON array")
     try:
         data = json.loads(text[start : end + 1])
     except json.JSONDecodeError as exc:
@@ -77,11 +78,11 @@ def _extract_json_array(text: str) -> list:
     return data
 
 
-def run_ai_suggest(
+def run_ai_json(
     command: list[str],
     prompt: str,
     timeout_s: float = DEFAULT_TIMEOUT_S,
-) -> list[CutSuggestion]:
+) -> list:
     executable = command[0] if command else "(empty)"
     try:
         proc = subprocess.run(
@@ -111,7 +112,11 @@ def run_ai_suggest(
         # message reaches the ai-suggest endpoint's HTTP error response.
         raise AISuggestError(f"AI CLI exited {proc.returncode}")
 
-    raw = _extract_json_array(proc.stdout)[:MAX_SUGGESTIONS]
+    return _extract_json_array(proc.stdout)
+
+
+def run_ai_suggest(command: list[str], prompt: str, timeout_s: float = DEFAULT_TIMEOUT_S) -> list[CutSuggestion]:
+    raw = run_ai_json(command, prompt, timeout_s)[:MAX_SUGGESTIONS]
     suggestions: list[CutSuggestion] = []
     for entry in raw:
         if not isinstance(entry, dict):
@@ -120,6 +125,8 @@ def run_ai_suggest(
             start = float(entry["start"])
             end = float(entry["end"])
         except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end):
             continue
         reason = str(entry.get("reason") or "ai-suggested")
         suggestions.append(CutSuggestion(start=start, end=end, reason=reason))

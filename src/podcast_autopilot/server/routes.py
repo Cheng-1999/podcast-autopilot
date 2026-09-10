@@ -4,6 +4,7 @@ job is orchestration (background jobs, progress, media serving), not
 business logic."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -11,6 +12,7 @@ import re
 import shutil
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -22,18 +24,21 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .. import ai_suggest as ai_suggest_mod
+from ..ai_review import review_candidates
 from .. import assemble as assemble_mod
 from .. import audit as audit_mod
 from .. import cli as cli_mod
 from .. import ffmpeg as ffmpeg_mod
 from .. import plan as plan_mod
 from .. import probe as probe_mod
+from .. import qc as qc_mod
 from .. import run as run_mod
 from ..config import AISuggestConfigError, DEFAULT_MODELS_DIR, FFmpegNotFoundError, load_config, resolve_ffmpeg_binaries
 from . import episodes as episodes_mod
 from . import media as media_mod
 from .jobs import EpisodeBusyError, EpisodeDeletingError, Job, JobManager
 from .edit_guard import exclusive_edit
+from .suggestion_runs import read_run, save_result
 
 ALLOWED_UPLOAD_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a"}
 
@@ -521,7 +526,8 @@ def _carve_manual_cut(items: list[plan_mod.PlanItem], start: float, end: float) 
     here."""
     result: list[plan_mod.PlanItem] = []
     for item in items:
-        if item.kind not in ("keep", "filler", "repeat") or item.end <= start or item.start >= end:
+        carveable = item.kind in ("keep", "filler", "repeat") or (item.kind == "cut" and not item.enabled)
+        if not carveable or item.end <= start or item.start >= end:
             result.append(item)
             continue
         if item.start < start:
@@ -576,18 +582,43 @@ def add_manual_cut(episode_id: str, part_id: str, body: ManualCutRequest, reques
     }
 
 
+def _suggestion_archive(part_dir: Path, profile: str) -> tuple[Path, str]:
+    plan = plan_mod.load_plan(part_dir / "plan.json")
+    fingerprint = hashlib.sha256(
+        (plan.source.sha256 + ":" + profile).encode() + (part_dir / "transcript.json").read_bytes()
+    ).hexdigest()
+    return part_dir / "ai-suggestions" / f"{fingerprint}.json", plan.source.sha256
+
+
+@router.get("/episodes/{episode_id}/parts/{part_id}/plan/ai-suggest")
+def saved_ai_suggestions(episode_id: str, part_id: str, request: Request, profile: str = "default") -> dict:
+    _require_valid_profile_name(profile)
+    root = _project_root(request)
+    part_dir = _part_dir_or_404(root, episode_id, _ref_or_404(root, episode_id), part_id)
+    try:
+        path, source_hash = _suggestion_archive(part_dir, profile)
+        if not path.exists():
+            return {"ok": True, "suggestions": [], "source_hash": source_hash}
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"ok": True, "suggestions": []}
+    except (OSError, ValueError):
+        raise HTTPException(500, "Could not read saved AI suggestions")
+
+
 class AISuggestRequest(BaseModel):
     profile: str = "default"
 
 
 @router.post("/episodes/{episode_id}/parts/{part_id}/plan/ai-suggest")
+@exclusive_edit
 def ai_suggest_cuts(episode_id: str, part_id: str, body: AISuggestRequest, request: Request) -> dict:
     """Ask a configured AI CLI (see `ai_suggest.command` in the profile) to
     propose additional cuts -- redundant retakes, off-topic tangents -- that
     the automatic pause/filler detectors don't look for. Every candidate is
     validated with the same `audit_plan` gate as a manual cut and returned
-    for the human to accept individually via `plan/cuts`; nothing is written
-    here and no candidate is ever applied automatically."""
+    for the human to accept individually. Proposals are archived on disk;
+    no candidate is ever applied automatically."""
     project_root = _project_root(request)
     ref = _ref_or_404(project_root, episode_id)
     part_dir = _part_dir_or_404(project_root, episode_id, ref, part_id)
@@ -610,7 +641,10 @@ def ai_suggest_cuts(episode_id: str, part_id: str, body: AISuggestRequest, reque
     if not config.ai_suggest_command:
         raise HTTPException(400, "ai_suggest is not configured for this profile; set ai_suggest.command")
 
+    started_at = datetime.now(timezone.utc).isoformat()
+    plan_revision = hashlib.sha256(plan_path.read_bytes()).hexdigest()
     plan = plan_mod.load_plan(plan_path)
+    archive_path, source_hash = _suggestion_archive(part_dir, body.profile)
     transcript = json.loads(transcript_path.read_text(encoding="utf-8"))
     prompt = ai_suggest_mod.build_prompt(transcript.get("segments", []), plan.source.duration)
     try:
@@ -641,7 +675,77 @@ def ai_suggest_cuts(episode_id: str, part_id: str, body: AISuggestRequest, reque
                 "errors": [] if audit.ok else audit.errors,
             }
         )
-    return {"ok": True, "suggestions": suggestions}
+    suggestions = review_candidates(transcript.get("segments", []), suggestions, config.ai_suggest_reviewers, config.ai_suggest_timeout_s)
+    if (_suggestion_archive(part_dir, body.profile)[0] != archive_path
+            or hashlib.sha256(plan_path.read_bytes()).hexdigest() != plan_revision):
+        raise HTTPException(409, "Audio, transcript or edit plan changed; request suggestions again")
+    result = {"ok": True, "suggestions": suggestions, "source_hash": source_hash,
+              "provenance": {
+                  "schema": "podcast-autopilot.ai-run/v1",
+                  "started_at": started_at,
+                  "completed_at": datetime.now(timezone.utc).isoformat(),
+                  "profile": body.profile,
+                  "input_fingerprint": archive_path.stem,
+                  "plan_revision": plan_revision,
+                  "evidence": "transcript-only",
+                  "proposer": {"mode": "command", "model": None, "identity_verified": False},
+                  "reviewers": [{"provider": provider,
+                                 "mode": "builtin" if command == "builtin" else "command",
+                                 "model": None, "identity_verified": False}
+                                for provider, command in sorted(config.ai_suggest_reviewers.items())],
+              }}
+    try:
+        save_result(archive_path, result)
+    except OSError:
+        raise HTTPException(500, "Could not save AI suggestions; try again")
+    except ValueError as exc:
+        raise HTTPException(500, str(exc))
+    return result
+
+
+@router.get("/episodes/{episode_id}/parts/{part_id}/plan/ai-suggest/runs")
+def list_ai_runs(episode_id: str, part_id: str, request: Request, profile: str = "default", offset: int = 0) -> dict:
+    _require_valid_profile_name(profile)
+    if offset < 0:
+        raise HTTPException(422, "Offset must be nonnegative")
+    root = _project_root(request)
+    part_dir = _part_dir_or_404(root, episode_id, _ref_or_404(root, episode_id), part_id)
+    try:
+        latest, _ = _suggestion_archive(part_dir, profile)
+        directory = latest.parent / "runs" / latest.stem
+        if latest.parent.is_symlink() or directory.parent.is_symlink() or directory.is_symlink():
+            raise ValueError("AI archive links are not supported")
+        paths = sorted(directory.glob("*.json"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
+        rows = []
+        for path in paths[offset:offset + 20]:
+            try:
+                record = read_run(directory, path.stem)
+                rows.append({"id": path.stem, "readable": True,
+                             "provenance": record.get("provenance"),
+                             "suggestion_count": len(record["suggestions"])})
+            except (OSError, ValueError):
+                rows.append({"id": path.stem, "readable": False})
+        return {"runs": rows, "total": len(paths), "offset": offset}
+    except FileNotFoundError:
+        return {"runs": [], "total": 0, "offset": offset}
+    except (OSError, ValueError):
+        raise HTTPException(500, "Could not read AI run history")
+
+
+@router.get("/episodes/{episode_id}/parts/{part_id}/plan/ai-suggest/runs/{run_id}")
+def get_ai_run(episode_id: str, part_id: str, run_id: str, request: Request, profile: str = "default") -> dict:
+    _require_valid_profile_name(profile)
+    root = _project_root(request)
+    part_dir = _part_dir_or_404(root, episode_id, _ref_or_404(root, episode_id), part_id)
+    try:
+        latest, _ = _suggestion_archive(part_dir, profile)
+        if latest.parent.is_symlink() or (latest.parent / "runs").is_symlink():
+            raise ValueError("AI archive links are not supported")
+        return read_run(latest.parent / "runs" / latest.stem, run_id)
+    except FileNotFoundError:
+        raise HTTPException(404, "AI run not found for current source, transcript and profile")
+    except (OSError, ValueError):
+        raise HTTPException(422, "AI run is invalid or unreadable")
 
 
 @router.get("/ai-suggest/status")
@@ -777,6 +881,41 @@ def get_peaks(episode_id: str, part_id: str, request: Request, buckets: int = 20
     part_dir.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(json.dumps(data), encoding="utf-8")
     return data
+
+
+# --- audio qc ---------------------------------------------------------------
+
+
+@router.get("/episodes/{episode_id}/parts/{part_id}/qc")
+def get_part_qc(
+    episode_id: str,
+    part_id: str,
+    request: Request,
+    min_silence_sec: float = 3.0,
+    target_loudness_lufs: float = -16.0,
+    max_true_peak_dbtp: float = -1.0,
+) -> dict:
+    project_root = _project_root(request)
+    ref = _ref_or_404(project_root, episode_id)
+    part_dir = _part_dir_or_404(project_root, episode_id, ref, part_id)
+
+    wav = _part_wav_for_peaks(ref, part_dir, part_id)
+    if wav is None:
+        raise HTTPException(404, "no audio found for part; expected clean audio or the source file")
+
+    config = load_config(None)
+    try:
+        report = qc_mod.measure_qc(
+            wav,
+            config,
+            min_silence_sec=min_silence_sec,
+            target_loudness_lufs=target_loudness_lufs,
+            max_true_peak_dbtp=max_true_peak_dbtp,
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"QC analysis failed: {exc}") from exc
+
+    return report.to_dict()
 
 
 # --- clips ------------------------------------------------------------------

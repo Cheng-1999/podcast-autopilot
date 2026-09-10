@@ -161,3 +161,19 @@ def test_command_executable_available_does_not_invoke_subprocess(monkeypatch):
     monkeypatch.setattr(subprocess, "run", fail_if_called)
     monkeypatch.setattr(subprocess, "Popen", fail_if_called)
     command_executable_available(["python"])
+
+
+def test_nonfinite_timestamps_are_rejected(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(
+        args[0], 0, stdout='[{"start": NaN, "end": 2}, {"start": 1, "end": Infinity}]', stderr=""
+    ))
+    assert run_ai_suggest(["fake"], "prompt") == []
+
+
+def test_invalid_stdout_is_not_echoed_in_errors(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(
+        args[0], 0, stdout="PRIVATE TRANSCRIPT OR CREDENTIAL", stderr=""
+    ))
+    with pytest.raises(AISuggestError) as caught:
+        run_ai_suggest(["fake"], "prompt")
+    assert "PRIVATE" not in str(caught.value)

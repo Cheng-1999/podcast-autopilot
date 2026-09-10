@@ -77,6 +77,9 @@ export function Timeline({ id, part, peaks, duration, items, selection, time, zo
       ctx.font = "11px monospace"; ctx.fillStyle = "#cbd5e1";
       ctx.fillText(laneLabels.split(" / ")[lane], 8, top + 16);
     }
+    items.filter(item => item.enabled && item.kind === "protect").forEach(item => {
+      ctx.fillStyle = "rgba(226,179,77,.22)"; ctx.fillRect(x(item.start), 32, x(item.end) - x(item.start), height - 32);
+    });
     items.filter(item => item.enabled && ["cut", "filler", "repeat"].includes(item.kind)).forEach(item => {
       ctx.fillStyle = "rgba(229,72,77,.30)"; ctx.fillRect(x(item.start), 32, x(item.end) - x(item.start), height - 32);
     });

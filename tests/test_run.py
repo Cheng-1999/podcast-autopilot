@@ -53,6 +53,34 @@ def test_run_episode_end_to_end_produces_report_and_mp3(tmp_path: Path):
     assert run_mod.reapply_command(report) in text
 
 
+def test_force_cannot_overwrite_protected_clean_audio(tmp_path: Path, monkeypatch):
+    from podcast_autopilot.plan import PlanItem, load_plan, save_plan
+
+    episode_yaml = _make_episode(tmp_path)
+    config = AppConfig()
+    out_dir = tmp_path / "out"
+    run_mod.run_episode(
+        episode_yaml, config, profile_name="default", profile_config_path=None,
+        model_size="small", out_dir=out_dir,
+    )
+    for path in out_dir.rglob("plan.json"):
+        plan = load_plan(path)
+        plan.items.append(PlanItem(id="human-protection", kind="protect", start=.1, end=.2))
+        plan.items.sort(key=lambda item: item.start)
+        save_plan(plan, path)
+    assert any(out_dir.rglob("plan.json"))
+
+    def forbidden_clean(*args, **kwargs):
+        pytest.fail("Protected clean audio must not be overwritten")
+
+    monkeypatch.setattr(run_mod.voice_chain_mod, "clean_audio", forbidden_clean)
+    with pytest.raises(run_mod.RunError, match="protected regions"):
+        run_mod.run_episode(
+            episode_yaml, config, profile_name="default", profile_config_path=None,
+            model_size="small", out_dir=out_dir, force=True,
+        )
+
+
 def test_run_episode_second_run_hits_cache_for_every_stage(tmp_path: Path):
     episode_yaml = _make_episode(tmp_path)
     config = AppConfig()

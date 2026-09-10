@@ -6,8 +6,11 @@ import { useLocale } from "../i18n";
 import { registerNavigationGuard } from "../lib/navigationGuard";
 import { formatTimeTenths } from "../lib/format";
 import { TranscriptPane } from "../components/TranscriptPane";
-import { loadEditor, saveEditor, renderPreview, type EditorSnapshot } from "./api";
-import { change, undo, redo, cutSelection, type History, type Selection } from "./draft";
+import { loadEditor, saveEditor, renderPreview, loadSavedVersion, backupProjectDraft, type EditorSnapshot } from "./api";
+import { SavedVersions } from "./SavedVersions";
+import { AIReviewHistory } from "./AIReviewHistory";
+import { ChannelMonitor, type MonitorMode } from "./channelMonitor";
+import { change, undo, redo, cutSelection, protectSelection, toggleEdit, type History, type Selection } from "./draft";
 import { Timeline } from "./Timeline";
 import { AISuggestions } from "./AISuggestions";
 import { draftKey, parseDraft, canRestore, type StoredDraft } from "./recovery";
@@ -53,8 +56,15 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   const [unreadableBackup, setUnreadableBackup] = useState<string | null>(null);
   const [storageFailed, setStorageFailed] = useState(false);
   const [storageAttempt, setStorageAttempt] = useState(0);
+  const [projectBackup, setProjectBackup] = useState<"pending" | "saved" | "failed" | "">("");
+  const [projectBackupItems, setProjectBackupItems] = useState("");
+  const [projectBackupError, setProjectBackupError] = useState("");
   const [preview, setPreview] = useState<{ url: string; items: string } | null>(null);
   const audio = useRef<HTMLAudioElement>(null);
+  const monitor = useRef<ChannelMonitor | null>(null);
+  const [monitorMode, setMonitorMode] = useState<MonitorMode>("stereo");
+  const [monitorBusy, setMonitorBusy] = useState(false);
+  useEffect(() => () => { monitor.current?.dispose(); monitor.current = null; }, []);
   const editedAudio = useRef<HTMLAudioElement>(null);
   const stopAt = useRef<number | null>(null);
   const mounted = useRef(true);
@@ -63,10 +73,24 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   const { data: peaks, error: peaksError } = useQuery({ queryKey: ["peaks", id, part], queryFn: () => fetchPeaks(id, part) });
   const { data: transcript } = useQuery({ queryKey: ["transcript", id, part], queryFn: () => fetchTranscript(id, part) });
   const itemsKey = JSON.stringify(history.present);
+  const backupIdentity = JSON.stringify([snapshot?.revision, itemsKey]);
+  const backupStatus = projectBackupItems === backupIdentity ? projectBackup : "pending";
   const dirty = snapshot !== null && itemsKey !== JSON.stringify(snapshot.plan.items);
   const backupPending = recovery !== null || unreadableBackup !== null;
   const stale = preview !== null && preview.items !== itemsKey;
   const duration = snapshot?.plan.source.duration ?? 0;
+  useEffect(() => {
+    if (!snapshot || !dirty || backupPending || busy) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setProjectBackupItems(backupIdentity);
+      setProjectBackup("pending");
+      void backupProjectDraft(id, part, snapshot.revision, history.present)
+        .then(() => { if (!cancelled) setProjectBackup("saved"); })
+        .catch(err => { if (!cancelled) { setProjectBackup("failed"); setProjectBackupError((err as Error).message); } });
+    }, 1500);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [id, part, snapshot, history.present, backupIdentity, dirty, backupPending, busy, storageAttempt]);
   const validRange = Number.isFinite(selection.start) && Number.isFinite(selection.end) && selection.start >= 0 && selection.end <= duration && selection.end - selection.start >= 0.01;
   const reload = useCallback(async (offerRecovery = true) => {
     const generation = ++loadingGeneration.current;
@@ -127,7 +151,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
       const next = cutSelection(history.present, selection, duration, `manual-${token}`);
       setHistory(change(history, next)); setError(""); setSaved(false);
-    } catch (err) { setError(t((err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); }
+    } catch (err) { setError(t((err as Error).message === "protected" ? "editor.protectedError" : (err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); }
   }, [busy, backupPending, history, selection, duration, t]);
   async function playSource() {
     if (!audio.current) return;
@@ -191,6 +215,8 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       <button className="dense-btn" disabled={busy || !history.past.length} onClick={() => setHistory(undo)}>{t("editor.undo")}</button>
       <button className="dense-btn" disabled={busy || !history.future.length} onClick={() => setHistory(redo)}>{t("editor.redo")}</button>
       <span className="editor-status" role="status">{dirty ? t("review.unsaved") : saved ? t("editor.saved") : ""}</span>
+      {dirty && backupStatus && <span role={backupStatus === "failed" ? "alert" : "status"}>{t(`editor.projectBackup.${backupStatus}`)}{backupStatus === "failed" && ` ${projectBackupError}`}</span>}
+      {dirty && backupStatus === "failed" && <button className="dense-btn" onClick={() => setStorageAttempt(value => value + 1)}>{t("editor.retryBackup")}</button>}
       <button className="dense-btn" disabled={busy || !snapshot || !dirty} onClick={() => void save()}>{t("common.save")}</button>
       <button data-tour="review-reapply" className="dense-btn primary" disabled={busy || backupPending || !snapshot} onClick={() => void save(true)}>{t("editor.saveApply")}</button>
       <button className="dense-btn" disabled={busy} onClick={() => { if ((!dirty && !backupPending) || window.confirm(t("review.leaveConfirm"))) void reload(false); }}>{t("editor.reload")}</button>
@@ -199,11 +225,28 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       <section className="editor-surface">
         <h2>{t("editor.source")}</h2>
         <audio ref={audio} controls preload="metadata" src={mediaUrl(id, `parts/${part}/${part}.clean.wav`)}
-          onPlay={() => editedAudio.current?.pause()} onError={() => setError(t("editor.audioError"))}
+          onPlay={() => { editedAudio.current?.pause(); void monitor.current?.resume().catch(err => { audio.current?.pause(); setError(err.message); }); }} onError={() => setError(t("editor.audioError"))}
           onTimeUpdate={() => {
             const source = audio.current!; setTime(source.currentTime);
             if (stopAt.current !== null && source.currentTime >= stopAt.current) { source.pause(); stopAt.current = null; }
           }} />
+        {snapshot.plan.source.channels === 2 && <label>{t("editor.sourceMonitor")}
+          <select aria-label={t("editor.sourceMonitor")} value={monitorMode} disabled={monitorBusy} onChange={async event => {
+            const mode = event.target.value as MonitorMode;
+            if (!audio.current) return;
+            setMonitorBusy(true);
+            try {
+              monitor.current ??= new ChannelMonitor(audio.current);
+              await monitor.current.setMode(mode);
+              if (mounted.current) setMonitorMode(mode);
+            } catch (err) { if (mounted.current) setError((err as Error).message); }
+            finally { if (mounted.current) setMonitorBusy(false); }
+          }}>
+            <option value="stereo">{t("editor.monitorStereo")}</option>
+            <option value="left">{t("editor.monitorLeft")}</option>
+            <option value="right">{t("editor.monitorRight")}</option>
+          </select>
+        </label>}
         <p>{t("editor.hint")}</p>
         {peaksError && <p role="alert">{peaksError.message}</p>}
         <Timeline id={id} part={part} peaks={peaks?.peaks ?? []} duration={duration} items={history.present} selection={selection} time={time} zoom={zoom} offset={offset} disabled={busy || backupPending} label={t("editor.hint")} onSelect={setSelection} onSeek={seek} />
@@ -229,6 +272,13 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
           <label>{t("editor.end")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.end) ? selection.end : ""} disabled={busy} onChange={e => setSelection({ ...selection, end: e.target.valueAsNumber })} /></label>
           <button className="dense-btn" disabled={!validRange || busy} onClick={() => { seek(selection.start); stopAt.current = selection.end; void playSource(); }}>{t("editor.listen")}</button>
           <button className="dense-btn primary" disabled={!validRange || busy || backupPending} onClick={cut}>{t("editor.cut")}</button>
+          <button className="dense-btn" disabled={!validRange || busy || backupPending} onClick={() => {
+            try {
+              const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
+              setHistory(change(history, protectSelection(history.present, selection, duration, `protect-${token}`, t("editor.protectedRegion"))));
+              setSaved(false); setError("");
+            } catch { setError(t("editor.protectedError")); }
+          }}>{t("editor.protectSelection")}</button>
         </div>
         <p className="editor-shortcuts">{t("editor.shortcuts")}</p>
       </section>
@@ -239,8 +289,28 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
             const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
             setHistory(change(history, cutSelection(history.present, suggestion, duration, `ai-${token}`, suggestion.reason)));
             setSaved(false); setError(""); return true;
-          } catch (err) { setError(t((err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); return false; }
+          } catch (err) { setError(t((err as Error).message === "protected" ? "editor.protectedError" : (err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); return false; }
         }} />
+      <AIReviewHistory key={`history/${id}/${part}/${snapshot.plan.profile.name}`} id={id} part={part} profile={snapshot.plan.profile.name} disabled={busy || backupPending}
+        onSelect={suggestion => { setSelection(suggestion); setOffset(Math.max(0, suggestion.start - 1)); seek(suggestion.start); }}
+        onAccept={suggestion => {
+          try {
+            const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
+            setHistory(change(history, cutSelection(history.present, suggestion, duration, `ai-${token}`, suggestion.reason)));
+            setSaved(false); setError(""); return true;
+          } catch (err) { setError(t((err as Error).message === "protected" ? "editor.protectedError" : (err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); return false; }
+        }} />
+      <SavedVersions id={id} part={part} revision={snapshot.revision} disabled={busy || backupPending} onRestore={async (version, drafts) => {
+        if (busy || backupPending) return;
+        if (dirty && !window.confirm(t("review.leaveConfirm"))) return;
+        setBusy(true); setError("");
+        try {
+          const result = await loadSavedVersion(id, part, version, snapshot.revision, drafts);
+          if (!mounted.current) return;
+          setHistory(current => change(current, result.items)); setSaved(false);
+        } catch (err) { if (mounted.current) setError((err as Error).message); }
+        finally { if (mounted.current) setBusy(false); }
+      }} />
       <section className="editor-preview">
         <div><h2>{t("editor.preview")}</h2><p>{t("editor.previewHint")}</p></div>
         <button className="dense-btn primary" disabled={busy} onClick={() => void render()}>{rendering ? t("editor.rendering") : t("editor.render")}</button>
@@ -251,12 +321,15 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       <div className="editor-columns">
         <div className="editor-transcript"><TranscriptPane segments={transcript?.segments ?? []} currentTime={time} onSeek={seek} /></div>
         <section data-tour="item-list" className="editor-items"><h2>{t("editor.edits")}</h2>
-          {!history.present.some(item => ["cut", "filler", "repeat"].includes(item.kind)) && <p>{t("editor.empty")}</p>}
-          {history.present.filter(item => ["cut", "filler", "repeat"].includes(item.kind)).map(item => <div className="editor-item" key={item.id}>
+          {!history.present.some(item => ["cut", "filler", "repeat", "protect"].includes(item.kind)) && <p>{t("editor.empty")}</p>}
+          {history.present.filter(item => ["cut", "filler", "repeat", "protect"].includes(item.kind)).map(item => <div className="editor-item" key={item.id}>
             <button className="editor-range" onClick={() => { setSelection({ start: item.start, end: item.end }); setOffset(Math.max(0, item.start - 1)); seek(item.start); }}>
               <span className="mono">{formatTimeTenths(item.start, locale)} – {formatTimeTenths(item.end, locale)}</span><span>{item.reason || item.kind}</span>
             </button>
-            {item.kind !== "cut" && <label><input type="checkbox" aria-label={`${t("editor.proposal")} ${formatTimeTenths(item.start, locale)}`} checked={item.enabled} disabled={busy || backupPending} onChange={() => { setHistory(change(history, history.present.map(row => row.id === item.id ? { ...row, enabled: !row.enabled } : row))); setSaved(false); }} />{t("editor.proposal")}</label>}
+            <label><input type="checkbox" aria-label={`${t(item.kind === "protect" ? "editor.protectEnabled" : item.kind === "cut" ? "editor.cutEnabled" : "editor.proposal")} ${formatTimeTenths(item.start, locale)}`} checked={item.enabled} disabled={busy || backupPending} onChange={() => {
+              try { setHistory(change(history, toggleEdit(history.present, item.id))); setSaved(false); setError(""); }
+              catch { setError(t("editor.protectedError")); }
+            }} />{t(item.kind === "protect" ? "editor.protectEnabled" : item.kind === "cut" ? "editor.cutEnabled" : "editor.proposal")}</label>
           </div>)}
         </section>
       </div>

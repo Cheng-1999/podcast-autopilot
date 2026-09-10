@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .plan import EditPlan
 
-ALLOWED_KINDS = {"keep", "cut", "fade", "filler", "repeat", "clip"}
+ALLOWED_KINDS = {"keep", "cut", "fade", "filler", "repeat", "clip", "protect"}
 
 # "filler" and "repeat" items are proposal annotations nested inside a "keep"
 # span (a human flips enabled=true to turn one into an actual cut at apply
@@ -139,6 +139,12 @@ def audit_plan(plan: EditPlan, audio_path: Path) -> AuditResult:
             if not any(ks <= item.start and item.end <= ke for ks, ke in keep_spans):
                 errors.append(f"{kind} item {item.id}: [{item.start}, {item.end}] is not inside any keep span")
 
+    protected = [item for item in plan.items if item.kind == "protect" and item.enabled]
+    for item in plan.items:
+        if item.enabled and item.kind in ("cut", "filler", "repeat"):
+            if any(item.start < region.end and item.end > region.start for region in protected):
+                errors.append(f"item {item.id}: cut overlaps protected audio")
+
     if errors:
         return AuditResult(ok=False, errors=errors)
 
@@ -149,6 +155,9 @@ def audit_plan(plan: EditPlan, audio_path: Path) -> AuditResult:
     # plan could pass audit and still remove more audio than max_removed_fraction.
     total_cut = sum(it.end - it.start for it in enabled_items if it.kind in ("cut", "filler", "repeat"))
     enabled_keeps = [it for it in enabled_items if it.kind == "keep"]
+    if enabled_keeps:
+        # Disabled partition cuts restore the gaps carved out of explicit keeps.
+        total_keep += sum(it.end - it.start for it in plan.items if it.kind == "cut" and not it.enabled)
     total_keep -= sum(
         f.end - f.start
         for f in enabled_items

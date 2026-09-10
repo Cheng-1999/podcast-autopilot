@@ -1,18 +1,84 @@
 # Audio Editor
 
+## Source-channel audition
+
+Stereo recordings offer **Source monitor only · exports unchanged**: Stereo,
+Left → both ears, or Right → both ears. Solo duplicates one source channel to
+the two monitoring outputs without summing in the other channel or boosting its
+amplitude. Mono recordings do not show an unavailable second-channel control.
+This affects only source playback; edited previews, exports, and saved plans are
+unchanged. The choice resets when leaving the part.
+
+Architecture decision: use a browser-only splitter/gain/merger routing matrix,
+not rendered temporary solo files or edits to the plan. This permits immediate
+audition and keeps monitoring separate from production processing. Mode changes
+use a short gain transition; context creation/resume follows user interaction.
+The [Web Audio specification](https://www.w3.org/TR/webaudio-1.0/) defines the
+channel-routing primitives. Chromium tests execute the production routing code
+with known channel samples and verify each output sample in all three modes.
+Hardware listening and other-browser qualification remain pending.
+
+## Editing and recovery
+
+Unsaved edits are backed up to the project after 1.5 seconds without another
+edit, in addition to immediate tab-local recovery. Wait for **Draft backed up to
+project** before closing; offline/failed requests keep the local draft and show
+Retry. New edits return the indicator to pending. Backups are not Save/Apply.
+Open **Saved versions → Project draft backups** to recover after closing a tab,
+changing browser, or restarting the server. Loading is undoable and does not
+overwrite the saved plan. Drafts exceeding editorial removal limits are retained
+for repair but cannot bypass normal Save/Preview audits.
+
+Architecture decision: immutable, content-addressed snapshots in
+`out/<episode>/parts/<part>/editor-drafts`, not a shared latest-draft file.
+Concurrent tabs retain different snapshots; identical content deduplicates.
+Writes are revision-checked and atomically replaced after flushing to disk.
+Limits are 4 MB per snapshot and 1000 snapshots/256 MB per part; nothing is
+automatically deleted. Limit failures require archiving old backup files.
+Full undo stacks, in-flight edits before backup confirmation, and server-crash
+termination of active jobs are not covered by this recovery mechanism.
+
 Open an episode, then choose **Audio Editor** (音訊編輯器). Run the episode
 first: the editor uses its cleaned WAV, existing plan, waveform peaks and transcript.
 The old **Review waveform** entry is merged into this workspace; `/review` links
 redirect to `/editor`. AI setup, suggestions, transcript and manual editing share
 one draft. Accepting an AI suggestion is undoable and does not save automatically.
+Every cut now has a **Cut audio (uncheck to restore)** toggle, including cuts
+loaded from a saved plan. Restoration and re-enabling participate in Undo/Redo
+and require Save. Restoring the last cut also restores its gap in explicit-keep
+plans; contiguous source ranges are joined without an artificial crossfade.
+After restoring a cut, select a smaller range and choose **Cut selection** to
+revise it. Unselected portions stay restored; Undo recovers the original decision.
+Active cuts and fades still block overlapping cuts. A plan configured with
+`render.crossfade_ms: 0` now renders hard splices without a forced 1 ms overlap.
+
+**Saved versions** lists archived edit decisions (20 per page), with archive time,
+short revision hash, and enabled-cut count. **Load into draft** is read-only on
+the server: preview the result, Undo it, or explicitly Save to make it current.
+Unsaved work prompts for confirmation before loading another version. Restore
+checks archive integrity, the current revision, source audio, and edit validity.
+Different-source and damaged versions cannot be loaded. Saving a restored draft
+archives the previous current plan, so restoration does not erase that version.
+
+Architecture decision: restore item decisions into the current source/profile/
+render settings, rather than blindly replacing the complete historical plan.
+This preserves current processing configuration and passes normal save/audit
+gates; reproducing historical DSP settings requires a future full project-version
+workflow. Archive times indicate when versions were archived, not original edit
+creation times. History currently covers saves made through this editor, not
+every legacy pipeline write; browser-only drafts are not server history.
 AI suggestions and dismissals are now backed up in browser `localStorage`, keyed
 by episode, part, profile and source SHA-256. They survive page reloads, tab closure
 and server restarts on the same browser/origin (including the same port). Changing
 audio does not reuse stale suggestions. Accepted proposals remain archived and
 are hidden while a matching enabled cut exists, so Undo or losing an unsaved
 draft does not permanently lose the proposal. Storage failures show a warning
-and Retry. This is browser-local, not a project-side archive: clearing site data,
-private browsing cleanup or changing browsers/host/port can remove or hide it.
+and Retry. New AI responses are also saved atomically in
+`out/<episode>/parts/<part>/ai-suggestions/<fingerprint>.json` before returning
+to the browser. The fingerprint includes source SHA-256, profile and transcript.
+When there is no browser backup, the editor retrieves this project-side copy,
+including after a server restart or changing browser/port. Browser dismissals
+take precedence locally; they are not synchronized between browsers.
 Only suggestions generated after this update can be backed up; previously lost
 in-memory suggestions cannot be recovered. Accepted edits still require Save.
 
@@ -80,6 +146,9 @@ redoes; Delete cuts the selection. Text/number fields keep their normal keyboard
 `GET /api/episodes/{episode}/parts/{part}/editor` returns `{plan, revision}`.
 `PUT` at the same URL accepts `{revision, items}` and returns the saved snapshot.
 `POST .../editor/preview` accepts the same draft and returns a WAV without saving it.
+`GET .../plan/ai-suggest/runs` lists historical multi-CLI proposal and review runs with provenance.
+`GET .../plan/ai-suggest/runs/{run_id}` retrieves detailed candidate decisions and reviewer votes.
+`GET .../parts/{part}/qc` evaluates EBU R128 loudness, true peak, clipping, DC offset, and silence spans.
 The server retains canonical source/profile/render settings; clients submit only items.
 
 ## Verification
@@ -102,16 +171,38 @@ Reads are limited to a 64 KiB header and a maximum 64 MiB/120-second interval;
 16/24/32-bit PCM and 32-bit float RIFF WAV are supported. Unsupported headers,
 incomplete responses, and failed requests show Retry, never stretched overview
 blocks. RF64 and unusually large metadata headers are not currently supported.
-Independent cross-vendor review is pending (the session's agentboard consult
-budget was already exhausted).
+Independent cross-vendor review is pending. The configured agentboard path
+currently points to a missing temporary smoke-test directory; earlier consult
+quota exhaustion is a historical observation, not current worker status.
 
-## Remaining work from the project scan (2026-09-08)
+## Protected source regions
+
+Select a range and choose **Protect selection from cuts**. Amber regions are
+no-cut annotations, not extra audio tracks. Protection is undoable and can be
+disabled in the edit list. Save commits it to the project; draft backups also
+retain it. Restore overlapping cuts before protecting their audio.
+
+The design stores protection alongside edit decisions so server validation,
+manual/AI acceptance and rendering share the same constraint. A display-only
+lock would not protect CLI renders. Enabled cuts, fillers and repeats may not
+overlap protected audio; rendering also rejects filler padding that reaches it.
+Same-source automated replanning carries protection forward and disables
+conflicting automatic cuts. Reprocessing clean audio is blocked while enabled
+protections exist; explicitly review/disable them first. Disabled protections
+are discarded when the source changes because their coordinates are obsolete.
+
+Protection prevents removal, not EQ, loudness processing or crossfade mixing.
+Loading an older version is an explicit replacement of draft decisions and can
+replace protections too; review it before saving. Older application versions
+reject the new `protect` item kind—do not downgrade a protected project.
+
+## Remaining work (updated 2026-09-10)
 
 Priority order:
 
-1. Provide a saved-version browser and recovery after closing a tab. Unsaved draft
-   recovery now covers reload and Back/Forward in the same tab; full undo history
-   remains session-local, and browser Back/Forward is not intercepted by the router.
+1. Persist full undo history and add backup retention/management controls.
+   Project draft snapshots and saved-version browsing are implemented, but
+   browser Back/Forward is not intercepted by the router.
 2. Make previews asynchronous, cancellable and limited to the selected splice.
    Current whole-part rendering and browser blob downloads can be expensive for
    long recordings; they use an HTTP request rather than the job-progress UI.

@@ -26,6 +26,26 @@ from .pauses import write_pause_plan
 app = typer.Typer(add_completion=False, help="podcast-autopilot: CPU-only podcast post-production autopilot")
 
 
+@app.command("ai-check")
+def ai_check(
+    provider: str = typer.Argument(..., help="claude, codex, or antigravity"),
+    timeout: float = typer.Option(45.0, min=1, max=300, help="Per-process timeout in seconds"),
+) -> None:
+    """Run a synthetic CLI protocol check (uses provider quota; no podcast data)."""
+    from .ai_adapters import adapter_command, run_adapter
+    from .ai_suggest import AISuggestError
+
+    try:
+        adapter_command(provider)  # Reject unknown names before launching anything.
+        response = run_adapter(provider, "Synthetic protocol check. Do not use tools. Return ONLY an empty JSON array.", timeout)
+        if response != []:
+            raise AISuggestError("AI adapter did not follow the synthetic response contract")
+    except AISuggestError as exc:
+        typer.echo(json.dumps({"ok": False, "provider": provider, "error": str(exc)}))
+        raise typer.Exit(1)
+    typer.echo(json.dumps({"ok": True, "provider": provider, "scope": "synthetic protocol only; not audio quality or sandbox certification"}))
+
+
 def _load_app_config(config_path: Optional[Path]) -> AppConfig:
     return load_config(config_path)
 

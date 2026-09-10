@@ -1,4 +1,6 @@
 import { test, expect } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
 
 function wav(seconds: number, channels = 1) {
   const rate = 16000, size = seconds * rate * 2 * channels;
@@ -18,7 +20,9 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   let revision = "r1";
   let saves = 0;
   let items = [{ id: "keep", kind: "keep", start: 0, end: 60, reason: "identity", enabled: true }];
-  const plan = () => ({ schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels: 1 }, profile: { name: "default" }, items });
+  const originalItems = structuredClone(items);
+  let backedUpItems = structuredClone(items);
+  const plan = () => ({ schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels }, profile: { name: "default" }, items });
   const episode = { id: "editor-test", title: "The conversation worth keeping", episode: 1, parts: ["voice.wav"], parts_detail: [{ stem: "voice" }], status: "done", reapply_command: null };
   await page.route("**/api/**", async route => {
     const path = new URL(route.request().url()).pathname;
@@ -33,6 +37,12 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
     }
     if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [{ id: 1, start: 0, end: 10, text: "Today we are talking about how to tell a better story.", words: [] }, { id: 2, start: 10, end: 15, text: "Let me start that again.", words: [] }, { id: 3, start: 15, end: 60, text: "The best conversations leave room to think.", words: [] }] } });
     if (path.endsWith("/editor/preview")) return route.fulfill({ contentType: "audio/wav", body: wav(3) });
+    if (path.endsWith("/editor/draft-backups")) {
+      backedUpItems = route.request().postDataJSON().items;
+      return route.fulfill({ json: { revision: "b".repeat(64) } });
+    }
+    if (path.endsWith("/editor/history")) return route.fulfill({ json: { versions: [{ revision: "a".repeat(64), archived_at: "2026-09-09T00:00:00Z", compatible: true, readable: true, edits: 0 }], has_more: false } });
+    if (path.includes("/editor/history/")) return route.fulfill({ json: { items: new URL(route.request().url()).searchParams.get("drafts") === "true" ? backedUpItems : originalItems, revision } });
     if (path.endsWith("/editor")) {
       if (route.request().method() === "PUT") {
         saves++;
@@ -93,6 +103,18 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await page.getByRole("button", { name: "Dismiss", exact: true }).click();
   await page.reload();
   await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
+  const sourceMonitor = page.getByLabel("Source monitor only · exports unchanged", { exact: true });
+  if (channels === 2) {
+    await sourceMonitor.selectOption("left");
+    await expect(sourceMonitor).toHaveValue("left");
+    await page.locator("audio").first().evaluate(async (audio: HTMLAudioElement) => { await audio.play(); });
+    await expect.poll(() => page.locator("audio").first().evaluate((audio: HTMLAudioElement) => audio.currentTime)).toBeGreaterThan(0);
+    await sourceMonitor.selectOption("right");
+    await expect(sourceMonitor).toHaveValue("right");
+    await sourceMonitor.selectOption("stereo");
+    await page.locator("audio").first().evaluate((audio: HTMLAudioElement) => audio.pause());
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+  } else await expect(sourceMonitor).toHaveCount(0);
   await expect(page.getByText("Repeated sentence", { exact: true })).toHaveCount(0);
   await page.getByLabel("Time window", { exact: true }).selectOption("all");
   const bounds = (await canvas.boundingBox())!;
@@ -101,8 +123,17 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   expect(Number(await page.getByLabel("Start (seconds)").inputValue())).toBeCloseTo(10, 0);
   await page.getByLabel("Start (seconds)").fill("10");
   await page.getByLabel("End (seconds)").fill("15");
+  await page.getByRole("button", { name: "Protect selection from cuts", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(1);
+  await page.getByRole("button", { name: "Cut selection", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("conflicts with protected audio");
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(1);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(0);
   await page.getByRole("button", { name: "Cut selection", exact: true }).click();
   await expect(page.locator(".editor-item")).toHaveCount(1);
+  await expect(page.getByText("Draft backed up to project", { exact: true })).toBeVisible();
+  expect(backedUpItems.filter(item => item.kind === "cut")).toHaveLength(1);
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem("autopilot.editor.draft:editor-test:voice"))).not.toBeNull();
   page.once("dialog", dialog => dialog.accept());
   await page.reload();
@@ -116,6 +147,26 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await expect(page.locator(".editor-item")).toHaveCount(0);
   await page.getByRole("button", { name: "Redo", exact: true }).click();
+  // A saved or generated cut stays in the plan and can be restored/re-enabled.
+  const cutToggle = page.getByRole("checkbox", { name: /Cut audio \(uncheck to restore\)/ });
+  await expect(cutToggle).toBeChecked();
+  await cutToggle.uncheck();
+  await expect(cutToggle).not.toBeChecked();
+  await page.getByLabel("Start (seconds)").fill("11");
+  await page.getByLabel("End (seconds)").fill("12");
+  await page.getByRole("button", { name: "Cut selection", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(3);
+  await expect(page.locator('.editor-items input[type="checkbox"]:checked')).toHaveCount(1);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(1);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(cutToggle).toBeChecked();
+  await page.getByRole("button", { name: "Redo", exact: true }).click();
+  await expect(cutToggle).not.toBeChecked();
+  await cutToggle.check();
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(cutToggle).toBeChecked();
   await page.getByRole("button", { name: "Render edited preview", exact: true }).click();
   await expect(page.getByRole("link", { name: "Download edited WAV" })).toBeVisible();
   await page.locator(".editor-preview audio").evaluate(async (audio: HTMLAudioElement) => { await audio.play(); });
@@ -123,6 +174,21 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.locator(".editor-status")).toContainText("Plan saved");
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem("autopilot.editor.draft:editor-test:voice"))).toBeNull();
+  const savesBeforeRestore = saves;
+  await page.locator("summary").filter({ hasText: /^Saved versions$/ }).click();
+  await page.getByRole("button", { name: "Load into draft", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(0);
+  expect(saves).toBe(savesBeforeRestore);
+  await expect(page.locator(".editor-status")).toContainText("Unsaved");
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(1);
+  await page.getByLabel("Version collection", { exact: true }).selectOption("drafts");
+  await page.getByRole("button", { name: "Load into draft", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(1);
+  expect(saves).toBe(savesBeforeRestore);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await page.getByLabel("Version collection", { exact: true }).selectOption("saved");
+  await page.locator("summary").filter({ hasText: /^Saved versions$/ }).click();
   await page.screenshot({ path: testInfo.outputPath("editor-desktop.png"), fullPage: true });
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await expect(page.getByText("Preview is out of date.", { exact: false })).toBeVisible();
@@ -173,4 +239,26 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   for await (const chunk of stream!) chunks.push(Buffer.from(chunk));
   expect(Buffer.concat(chunks).toString()).toBe('{"version":99,"items":');
   expect(browserErrors).toEqual([]);
+});
+
+for (const mode of ["stereo", "left", "right"]) test(`channel monitor ${mode} renders the correct channels`, async ({ page }) => {
+  // Execute the actual production routing function in Chromium's audio engine.
+  // No test-only routing copy or production global is introduced.
+  const source = readFileSync("src/editor/channelMonitor.ts", "utf8").replace(/\bexport /g, "");
+  const javascript = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
+  const rendered = await page.evaluate(async ({ javascript, mode }) => {
+    const factory = new Function(`${javascript}; return createMonitorRouting;`)();
+    const context = new OfflineAudioContext(2, 256, 48000);
+    const buffer = context.createBuffer(2, 256, 48000);
+    buffer.getChannelData(0).fill(0.25);
+    buffer.getChannelData(1).fill(-0.5);
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    factory(context, source).setMode(mode, true);
+    source.start();
+    const output = await context.startRendering();
+    return [Array.from(output.getChannelData(0)), Array.from(output.getChannelData(1))];
+  }, { javascript, mode });
+  expect(rendered[0]).toEqual(Array(256).fill(mode === "right" ? -0.5 : 0.25));
+  expect(rendered[1]).toEqual(Array(256).fill(mode === "left" ? 0.25 : -0.5));
 });

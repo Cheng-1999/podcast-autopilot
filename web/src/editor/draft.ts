@@ -21,15 +21,32 @@ export function cutSelection(items: PlanItem[], range: Selection, duration: numb
   if (![start, end].every(Number.isFinite) || start < 0 || end > duration || end - start < 0.01) {
     throw new Error("range");
   }
-  if (items.some(item => ["cut", "fade"].includes(item.kind) && item.start < end && item.end > start)) {
+  if (items.some(item => item.kind === "protect" && item.enabled && item.start < end && item.end > start)) throw new Error("protected");
+  if (items.some(item => (item.kind === "fade" || (item.kind === "cut" && item.enabled)) && item.start < end && item.end > start)) {
     throw new Error("overlap");
   }
   const carved = items.flatMap(item => {
-    if (!["keep", "filler", "repeat"].includes(item.kind) || item.end <= start || item.start >= end) return [item];
+    const editable = ["keep", "filler", "repeat"].includes(item.kind) || (item.kind === "cut" && !item.enabled);
+    if (!editable || item.end <= start || item.start >= end) return [item];
     const pieces: PlanItem[] = [];
     if (item.start < start) pieces.push({ ...item, id: `${item.id}-${id}-a`, end: start });
     if (item.end > end) pieces.push({ ...item, id: `${item.id}-${id}-b`, start: end });
     return pieces;
   });
   return [...carved, { id, kind: "cut", start, end, reason, enabled: true }].sort((a, b) => a.start - b.start);
+}
+
+export function protectSelection(items: PlanItem[], range: Selection, duration: number, id: string, reason: string): PlanItem[] {
+  if (![range.start, range.end].every(Number.isFinite) || range.start < 0 || range.end > duration || range.end - range.start < .01) throw new Error("range");
+  if (items.some(item => item.enabled && ["cut", "filler", "repeat"].includes(item.kind) && item.start < range.end && item.end > range.start)) throw new Error("overlap");
+  return [...items, { id, kind: "protect", ...range, enabled: true, reason }].sort((a, b) => a.start - b.start);
+}
+
+export function toggleEdit(items: PlanItem[], id: string): PlanItem[] {
+  const item = items.find(row => row.id === id);
+  if (!item) return items;
+  if (!item.enabled && items.some(other => other.enabled && other.start < item.end && other.end > item.start &&
+    ((item.kind === "protect" && ["cut", "filler", "repeat"].includes(other.kind)) ||
+     (["cut", "filler", "repeat"].includes(item.kind) && other.kind === "protect")))) throw new Error("protected");
+  return items.map(row => row.id === id ? { ...row, enabled: !row.enabled } : row);
 }

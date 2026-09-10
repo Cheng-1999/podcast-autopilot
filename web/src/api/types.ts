@@ -156,6 +156,8 @@ export interface AISuggestedCut {
   reason: string;
   valid: boolean;
   errors: string[];
+  consensus?: "approved" | "disputed" | "incomplete";
+  reviews?: { provider: "claude" | "codex" | "antigravity"; decision: "approve" | "reject" | "abstain" | "error" | "unconfigured"; reason: string }[];
 }
 
 export interface AISuggestResult {

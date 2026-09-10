@@ -121,6 +121,10 @@ export function suggestCutsAI(episodeId: string, partId: string, profile = "defa
   );
 }
 
+export function fetchSavedAISuggestions(episodeId: string, partId: string, profile: string): Promise<AISuggestResult & { source_hash?: string }> {
+  return jsonRequest(`${API_BASE}/episodes/${encodeURIComponent(episodeId)}/parts/${encodeURIComponent(partId)}/plan/ai-suggest?profile=${encodeURIComponent(profile)}`);
+}
+
 /** Read-only check (never invokes the CLI) of whether `ai_suggest` is usable
  * for a profile, so the UI can explain missing setup and offer a recheck
  * before the user tries to actually request suggestions. */

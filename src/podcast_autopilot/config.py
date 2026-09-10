@@ -53,6 +53,7 @@ class AppConfig:
     # anywhere unless a profile opts in explicitly. See ai_suggest.py.
     ai_suggest_command: list[str] | None = None
     ai_suggest_timeout_s: float = 120.0
+    ai_suggest_reviewers: dict[str, list[str] | str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.pauses is None:
@@ -165,6 +166,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         raise AISuggestConfigError(
             "Profile YAML is invalid; fix the YAML syntax in the selected profile file"
         ) from None
+    if not isinstance(data, dict):
+        raise AISuggestConfigError("Profile YAML must be a mapping")
     pauses = data.get("pauses") or {}
     voice = data.get("voice_chain") or {}
     clips = data.get("clips") or {}
@@ -176,6 +179,18 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         raise AISuggestConfigError(f"ai_suggest must be a mapping; got a {type(ai_suggest).__name__}")
     ai_suggest_command = _validate_ai_suggest_command(ai_suggest.get("command"))
     ai_suggest_timeout_s = _validate_ai_suggest_timeout(ai_suggest.get("timeout_s", 120.0))
+    reviewers = ai_suggest.get("reviewers", {})
+    if not isinstance(reviewers, dict) or any(name not in ("claude", "codex", "antigravity") for name in reviewers):
+        raise AISuggestConfigError("ai_suggest.reviewers must map claude, codex or antigravity to command arrays or builtin")
+    validated_reviewers = {}
+    for name, command in reviewers.items():
+        if command == "builtin":
+            validated_reviewers[name] = command
+            continue
+        validated = _validate_ai_suggest_command(command)
+        if validated is None:
+            raise AISuggestConfigError("Reviewer commands must be nonempty command arrays")
+        validated_reviewers[name] = validated
     return AppConfig(
         ffmpeg_path=data.get("ffmpeg_path"),
         loudness_target_i=float(data.get("loudness_target_i", -16.0)),
@@ -196,6 +211,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         denoise_engine=engine,
         ai_suggest_command=ai_suggest_command,
         ai_suggest_timeout_s=ai_suggest_timeout_s,
+        ai_suggest_reviewers=validated_reviewers,
         clips=ClipsConfig(
             keywords=list(clips.get("keywords", [])),
             min_duration=float(clips.get("min_duration", 30.0)),
