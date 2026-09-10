@@ -1,0 +1,34 @@
+# Lead session notes — 2026-09-10
+
+## Commits
+- b0422bf — agy T-0028 continuation, committed from session-start snapshot (513/219/tsc green).
+- e5f6377 — fix(render): audit findings H1/H2/H4/M1/M3/M9 of b0422bf.
+- 763219b — feat(autopilot): policy engine, endpoint, CLI, run stage.
+- 3050821 — feat(editor): workspace, ReviewQueue, QCPanel, EditorTranscript, Overview.
+- Combined tree verified before committing: pytest 580, vitest 267, e2e 6/6, tsc/build/impeccable clean.
+
+## Visual polish queued (lead's own read of e2e screenshots)
+- Native <audio controls> widget in the transport looks amateur: hide controls, custom play/pause + mono time; keep the element (e2e drives audio.play()).
+- Merge the two header rows (title/part select + Undo/Redo/status/Save) into one.
+- Shortcut legend: kbd chips (.kbd-hint) instead of a two-line mono paragraph.
+
+## Running (2026-09-11)
+- Adversarial reviews: backend autopilot (ops/reports/2026-09-11-review-autopilot-backend.md), editor frontend (ops/reports/2026-09-11-review-editor-frontend.md).
+- Docs agent: PRO-EDITOR-ROADMAP.md, CHANGELOG.md, README.md from research report.
+
+## Deferred fixes (after workflow releases these files)
+- H3 AudioEditorPage.tsx: crossfade curve must participate in `dirty`, project backup, navigation guard (spec: include `render` in draft identity).
+- M5 AudioEditorPage.tsx: docs promise A/B shortcuts → workspace agent adds Shift+A/Shift+B; verify docs match.
+- M6 AudioEditorPage.tsx: `selectedItemId` never cleared when selection moves; clear on manual selection change.
+- M7 server/editor.py: `SplicePreviewRequest.items` needs `max_length=20000` like Draft.
+- M8 server/routes.py: QC endpoint holds `@exclusive_edit` for the whole scan → hash-check before/after already exists; drop the lock or make it short.
+- M10 plan.py: `crossfade_curve` always emitted → strip when "tri" (default) so existing plan.json bytes/revisions are stable; or bump apply stage version deliberately.
+- M4 docs/AUDIO-EDITOR.md: splice-preview API line documents nonexistent fields (`draft`, `cut_start_s`, `render`); real body is `{revision, cut_id|start+end, pre_roll_s, post_roll_s, mode, crossfade_ms, crossfade_curve, items}`.
+- e2e: no coverage of audition buttons, inspector gain/fade, curve select → add to editor.e2e.ts.
+- LOW: splice-preview `mode` string reflected into response header unvalidated → 422 on unknown mode; curve validation at apply boundary (allowlist in apply too); three conflicting pre-roll ranges (UI 0.1–10 step 0.5, docs 0.1–5, server clamp 0.1–10) → unify to 0.1–5.
+
+## Next phases
+1. Wait for workflow + fix agent. Run full pytest/vitest/tsc/build/e2e.
+2. Adversarial review of the new autopilot + workspace (fresh opus), then fix round including deferred list.
+3. Commit in order: fix(b0422bf audit) → feat(autopilot engine) → feat(editor workspace) → docs.
+4. Update README/API.md/PRO-EDITOR-ROADMAP.md from research report.

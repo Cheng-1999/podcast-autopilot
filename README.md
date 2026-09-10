@@ -133,6 +133,45 @@ Dashboard Review 介面勾選/取消 filler 或 repeat 提案）之後重新執�
 不會蓋掉上一次真正執行的 `RUN_REPORT.md`）。`--skip STAGE` 讓某個 stage 直接
 沿用既有輸出檔（若該檔案還不存在會報錯）。
 
+## Autopilot（自動剪輯政策）
+
+`autopilot` 只做一件事：把現有提案（pause、filler、repeat，以及經過多 CLI 複審的
+AI 剪輯）分成 `auto`／`review`／`rejected` 三層，再依政策決定哪些可以直接啟用。
+它永遠不會關掉人類已經開啟的項目，也不會存下一份過不了 `audit` 的 plan。
+合約見 [`docs/AUTOPILOT-SPEC.md`](docs/AUTOPILOT-SPEC.md)。
+
+profile 的 `autopilot:` 區塊（`profiles/default.example.yaml` 有註解範例）：
+
+| mode | 行為 |
+|---|---|
+| `off` | 什麼都不做；`run` 的 autopilot stage 顯示 `skipped`，編輯器端點回 400 |
+| `review` | **預設值**：全部提案分層寫進 `autopilot.json`，一個都不啟用 |
+| `assist` | filler／repeat 達到門檻就自動啟用，AI 剪輯一律留給人工 |
+| `full` | 另外允許三位 reviewer 一致核可的 AI 剪輯自動啟用 |
+
+門檻：`filler_min_probability`（預設 0.85）、`repeat_min_similarity`（0.85）、
+`ai_max_cut_s`（20 秒，更長的 AI 剪輯一律進 queue）、`ai_require_unanimous`（true）。
+
+```powershell
+python -m podcast_autopilot autopilot examples\episode.example.yaml
+python -m podcast_autopilot autopilot examples\episode.example.yaml --part part-1 --ai
+```
+
+`--part` 只跑指定的 part，`--ai` 允許重新呼叫 AI CLI 產生建議；`run` 內建的
+autopilot stage（在 `plan-repeats` 與 `audit` 之間）只讀已封存的 AI 票，不會在
+pipeline 裡呼叫任何 CLI。每個 part 印一行 JSON 摘要，任何 part 失敗就 exit 1。
+
+編輯器（Audio editor 右側 **Queue** 分頁）：按 `Run autopilot` 重跑政策，逐項
+`Accept`（寫進 draft，可以 Undo）或 `Skip`（只記在這個瀏覽器的 `sessionStorage`，
+不動 plan），最後按 `Save` 才會寫回 `plan.json`。沒有 Save 就不會影響輸出。
+
+安全邊界：啟用中的 `protect` 區段永遠不會被剪；每個候選都要通過 `audit_plan`，
+過不了就 `rejected`；總剪除比例受 `pauses.max_removed_fraction` 限制，超過就降級
+成 review；AI 剪輯只有在 `full` 模式、三位 reviewer（Claude／Codex／Antigravity）
+一致核可且長度不超過 `ai_max_cut_s` 時才會自動啟用，而這三個 CLI 目前還沒做過
+真實環境驗證（見 [`docs/ADR-001-AI-REVIEWS.md`](docs/ADR-001-AI-REVIEWS.md)），
+所以預設維持 `review`。
+
 ## Clips
 
 `clips` 從 `out/<檔名>/transcript.json`（沒有的話先轉錄一次）切出適合當社群

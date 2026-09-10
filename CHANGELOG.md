@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased — 2026-09-11
+
+Autopilot policy engine, one-screen editor workspace, and the audit fixes that
+made clip gain/fades and the benchmark honest. pytest 580, vitest 267, e2e 6/6.
+
+- `b0422bf` (agy, T-0028 continuation): splice A/B audition, clip gain and
+  fades with selectable crossfade curves, export QC, evaluation benchmark
+  harness. Audited straight afterwards; findings fixed in `e5f6377`.
+- `e5f6377` fix(render): gain/fades were dropped from any plan with an enabled
+  cut, so derived keeps now inherit them (real ffmpeg: -6 dB lowers RMS by
+  6.0 +/- 0.5 dB); fade-in applies only to the first carved fragment, fade-out
+  to the last; `audit` bounds fades, gain on a `cut` item is documented as not
+  rendered, receipts write atomically; the benchmark stopped scoring gold cuts
+  against themselves, so the bundled corpus exits 1 until candidates exist.
+- `763219b` feat(autopilot): `autopilot.py` tiers pause, filler, repeat and
+  reviewed AI proposals into auto / review / rejected under protected regions,
+  `audit_plan`, the removal budget and a mode gate; profile `autopilot:`
+  defaults to `review`, which enables nothing; it never disables a human
+  decision and never saves a failing plan. Adds CLI `autopilot <episode.yaml>
+  [--part] [--ai]`, a run stage between `plan-repeats` and `audit`, `POST/GET
+  .../editor/autopilot`, a per-part `autopilot.json`. Mode `full` needs
+  unanimous Claude/Codex/Antigravity approval, still unqualified (ADR-001).
+- `3050821` feat(editor): one-screen workspace with transport, overview minimap,
+  detail waveform, selection row, contextual gain/fade row, transcript and a
+  tabbed inspector (Queue / Edits / AI / Versions / QC / Preview). Queue accepts
+  or skips autopilot decisions as undoable draft changes; Skip is browser-local
+  and nothing reaches the export until Save. QC runs on demand for source or
+  export with freshness from the render receipt; transcript editing is
+  transcript-only (seek, word-range select), `[` `]` select, Shift+A / Shift+B
+  audition, five locales.
+
 ## 0.2.0
 
 Web dashboard: a FastAPI backend (`src/podcast_autopilot/server/`, all
