@@ -348,3 +348,98 @@ def test_legacy_manual_cut_preserves_repeat_containment(editor):
     assert response.status_code == 200, response.text
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert [(item["start"], item["end"]) for item in saved["items"] if item["kind"] == "repeat"] == [(1.5, 2), (3, 3.5)]
+
+
+def test_preview_splice_cut_and_original(editor):
+    import io
+    client, url, directory, _manager = editor
+    original = client.get(url).json()
+
+    # 1. Audition cut mode
+    resp_cut = client.post(url + "/splice-preview", json={
+        "revision": original["revision"],
+        "start": 2.0,
+        "end": 3.0,
+        "pre_roll_s": 1.0,
+        "post_roll_s": 1.0,
+        "mode": "cut",
+    })
+    assert resp_cut.status_code == 200, resp_cut.text
+    assert resp_cut.headers["content-type"] == "audio/wav"
+    assert resp_cut.headers["x-audition-mode"] == "cut"
+    with wave.open(io.BytesIO(resp_cut.content), "rb") as audio:
+        dur = audio.getnframes() / audio.getframerate()
+        assert 1.90 <= dur <= 2.10
+
+    # 2. Audition original mode (unedited span)
+    resp_orig = client.post(url + "/splice-preview", json={
+        "revision": original["revision"],
+        "start": 2.0,
+        "end": 3.0,
+        "pre_roll_s": 1.0,
+        "post_roll_s": 1.0,
+        "mode": "original",
+    })
+    assert resp_orig.status_code == 200, resp_orig.text
+    assert resp_orig.headers["content-type"] == "audio/wav"
+    assert resp_orig.headers["x-audition-mode"] == "original"
+    with wave.open(io.BytesIO(resp_orig.content), "rb") as audio:
+        dur = audio.getnframes() / audio.getframerate()
+        assert 2.90 <= dur <= 3.10
+
+    # 3. Audition by cut_id
+    resp_id = client.post(url + "/splice-preview", json={
+        "revision": original["revision"],
+        "cut_id": "manual",
+        "items": cut_items(),
+        "mode": "cut",
+    })
+    assert resp_id.status_code == 200
+
+
+def test_preview_splice_validations(editor):
+    client, url, _, _ = editor
+    original = client.get(url).json()
+
+    # Stale revision returns 409
+    resp = client.post(url + "/splice-preview", json={
+        "revision": "stale-revision",
+        "start": 1.0,
+        "end": 2.0,
+    })
+    assert resp.status_code == 409
+
+    # Out of range start/end returns 422
+    resp = client.post(url + "/splice-preview", json={
+        "revision": original["revision"],
+        "start": -1.0,
+        "end": 2.0,
+    })
+    assert resp.status_code == 422
+
+    # Missing cut_id and start/end returns 422
+    resp = client.post(url + "/splice-preview", json={
+        "revision": original["revision"],
+    })
+    assert resp.status_code == 422
+
+
+def test_editor_supports_clip_gain_and_crossfade_curve(editor):
+    client, url, directory, _manager = editor
+    original = client.get(url).json()
+    items = cut_items()
+    items[0]["gain_db"] = 3.0
+    items[0]["fade_in_s"] = 0.05
+    items[0]["fade_out_s"] = 0.05
+
+    saved = client.put(url, json={"revision": original["revision"], "items": items})
+    assert saved.status_code == 200
+    plan = saved.json()["plan"]
+    assert plan["items"][0]["gain_db"] == 3.0
+    assert plan["items"][0]["fade_in_s"] == 0.05
+
+    # Excessive gain rejected by audit
+    items[0]["gain_db"] = 40.0
+    rejected = client.put(url, json={"revision": saved.json()["revision"], "items": items})
+    assert rejected.status_code == 422
+    assert "gain_db out of range" in rejected.text

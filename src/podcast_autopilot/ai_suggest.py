@@ -16,6 +16,7 @@ import json
 import math
 import shutil
 import subprocess
+from pathlib import Path
 from dataclasses import dataclass
 
 DEFAULT_TIMEOUT_S = 120.0
@@ -78,6 +79,14 @@ def _extract_json_array(text: str) -> list:
     return data
 
 
+def _execute(command: list[str], prompt: str, timeout_s: float) -> subprocess.CompletedProcess:
+    # Lazy import avoids the shared AISuggestError dependency cycle. Custom
+    # commands keep their existing working directory and JSON-output contract.
+    from .ai_adapters import run_bounded
+    output = run_bounded(command, prompt, timeout_s, Path.cwd())
+    return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+
 def run_ai_json(
     command: list[str],
     prompt: str,
@@ -85,14 +94,7 @@ def run_ai_json(
 ) -> list:
     executable = command[0] if command else "(empty)"
     try:
-        proc = subprocess.run(
-            list(command),
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=timeout_s,
-        )
+        proc = _execute(list(command), prompt, timeout_s)
     except FileNotFoundError as exc:
         raise AISuggestError(f"AI CLI executable not found: {executable!r}") from exc
     except PermissionError as exc:

@@ -36,12 +36,37 @@ export async function loadEditor(episode: string, part: string): Promise<EditorS
   return (await checked(await fetch(endpoint(episode, part)))).json();
 }
 
-export async function saveEditor(episode: string, part: string, revision: string, items: PlanItem[]): Promise<EditorSnapshot> {
-  return (await checked(await fetch(endpoint(episode, part), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ revision, items }) }))).json();
+export async function saveEditor(episode: string, part: string, revision: string, items: PlanItem[], render?: unknown): Promise<EditorSnapshot> {
+  const payload: Record<string, unknown> = { revision, items };
+  if (render) payload.render = render;
+  return (await checked(await fetch(endpoint(episode, part), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }))).json();
 }
 
-export async function renderPreview(episode: string, part: string, revision: string, items: PlanItem[]): Promise<Blob> {
-  return (await checked(await fetch(`${endpoint(episode, part)}/preview`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ revision, items }) }))).blob();
+export async function renderPreview(episode: string, part: string, revision: string, items: PlanItem[], render?: unknown): Promise<Blob> {
+  const payload: Record<string, unknown> = { revision, items };
+  if (render) payload.render = render;
+  return (await checked(await fetch(`${endpoint(episode, part)}/preview`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }))).blob();
+}
+
+export interface SplicePreviewRequest {
+  revision: string;
+  cut_id?: string;
+  start?: number;
+  end?: number;
+  pre_roll_s?: number;
+  post_roll_s?: number;
+  mode?: "cut" | "original";
+  crossfade_ms?: number;
+  crossfade_curve?: string;
+  items?: PlanItem[];
+}
+
+export async function auditionSplice(episode: string, part: string, req: SplicePreviewRequest): Promise<Blob> {
+  return (await checked(await fetch(`${endpoint(episode, part)}/splice-preview`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+  }))).blob();
 }
 
 export interface AIRunReviewerProvenance {

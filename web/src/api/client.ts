@@ -11,6 +11,7 @@ import type {
 
 const API_BASE = "/api";
 
+
 export async function fetchHealth(): Promise<HealthResponse> {
   const resp = await fetch(`${API_BASE}/health`);
   if (!resp.ok) {

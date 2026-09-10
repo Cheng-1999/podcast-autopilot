@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -155,7 +156,11 @@ parts:
 """
     (episodes_dir / "ep1.yaml").write_text(manifest_yaml, encoding="utf-8")
     clean_wav = out_dir / "part1.clean.wav"
-    clean_wav.write_bytes(b"RIFF" + b"\x00" * 40)
+    with wave.open(str(clean_wav), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(16000)
+        output.writeframes(b"\0\0" * 16000)
 
     app = create_app(project_root=project_root)
     client = TestClient(app)

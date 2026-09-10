@@ -30,6 +30,8 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
     if (path === "/api/episodes") return route.fulfill({ json: [episode] });
     if (path === "/api/episodes/editor-test") return route.fulfill({ json: episode });
     if (path === "/api/ai-suggest/status") return route.fulfill({ json: { profile: "default", profile_config_found: true, configured: true, executable_available: true, reasons: [] } });
+    if (path.endsWith("/ai-suggest/runs")) return route.fulfill({ json: { runs: [{ id: "f".repeat(64), readable: true }], total: 1, offset: 0 } });
+    if (path.includes("/ai-suggest/runs/")) return route.fulfill({ json: { ok: true, suggestions: [{ start: 40, end: 42, reason: "Earlier review evidence", valid: true, errors: [], consensus: "disputed", reviews: [{ provider: "claude", decision: "reject", reason: "Historical context warning" }] }] } });
     if (path.endsWith("/plan/ai-suggest")) return route.fulfill({ json: { ok: true, suggestions: [{ start: 40, end: 42, reason: "Repeated sentence", valid: true, errors: [] }] } });
     if (path.endsWith("/peaks")) {
       const query = new URL(route.request().url()).searchParams;
@@ -37,6 +39,7 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
     }
     if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [{ id: 1, start: 0, end: 10, text: "Today we are talking about how to tell a better story.", words: [] }, { id: 2, start: 10, end: 15, text: "Let me start that again.", words: [] }, { id: 3, start: 15, end: 60, text: "The best conversations leave room to think.", words: [] }] } });
     if (path.endsWith("/editor/preview")) return route.fulfill({ contentType: "audio/wav", body: wav(3) });
+    if (path.endsWith("/editor/splice-preview")) return route.fulfill({ contentType: "audio/wav", body: wav(3) });
     if (path.endsWith("/editor/draft-backups")) {
       backedUpItems = route.request().postDataJSON().items;
       return route.fulfill({ json: { revision: "b".repeat(64) } });
@@ -66,6 +69,16 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await expect(page).toHaveURL(/\/editor$/);
   await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
   const canvas = page.locator(".editor-timeline");
+  const historyPanel = page.locator("details").filter({ has: page.locator("summary").filter({ hasText: /^AI review history/ }) });
+  await expect(historyPanel).toHaveCount(1);
+  await historyPanel.locator("summary").click();
+  await page.getByRole("button", { name: "Inspect run", exact: true }).click();
+  await expect(page.getByText("Transcript-only evidence. Reviewer identity and model are not verified.", { exact: true })).toBeVisible();
+  await historyPanel.getByText("Review disputed — listen before accepting", { exact: true }).click();
+  await expect(page.getByText("claude: Reject — Historical context warning", { exact: true })).toBeVisible();
+  expect(saves).toBe(0);
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(0);
+  await historyPanel.locator(":scope > summary").click();
   await page.getByLabel("Time window", { exact: true }).selectOption("2");
   await expect(page.getByText("Detailed waveform ·", { exact: false })).toBeVisible();
   await expect(canvas).toHaveAttribute("data-channels", String(channels));

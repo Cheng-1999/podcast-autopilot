@@ -6,11 +6,11 @@ import { useLocale } from "../i18n";
 import { registerNavigationGuard } from "../lib/navigationGuard";
 import { formatTimeTenths } from "../lib/format";
 import { TranscriptPane } from "../components/TranscriptPane";
-import { loadEditor, saveEditor, renderPreview, loadSavedVersion, backupProjectDraft, type EditorSnapshot } from "./api";
+import { loadEditor, saveEditor, renderPreview, loadSavedVersion, backupProjectDraft, auditionSplice, type EditorSnapshot } from "./api";
 import { SavedVersions } from "./SavedVersions";
 import { AIReviewHistory } from "./AIReviewHistory";
 import { ChannelMonitor, type MonitorMode } from "./channelMonitor";
-import { change, undo, redo, cutSelection, protectSelection, toggleEdit, type History, type Selection } from "./draft";
+import { change, undo, redo, cutSelection, protectSelection, toggleEdit, updateItem, type History, type Selection } from "./draft";
 import { Timeline } from "./Timeline";
 import { AISuggestions } from "./AISuggestions";
 import { draftKey, parseDraft, canRestore, type StoredDraft } from "./recovery";
@@ -60,6 +60,14 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   const [projectBackupItems, setProjectBackupItems] = useState("");
   const [projectBackupError, setProjectBackupError] = useState("");
   const [preview, setPreview] = useState<{ url: string; items: string } | null>(null);
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [preRoll, setPreRoll] = useState<number>(1.5);
+  const [postRoll, setPostRoll] = useState<number>(1.5);
+  const [auditioning, setAuditioning] = useState<"cut" | "original" | null>(null);
+  const [auditionUrl, setAuditionUrl] = useState<string | null>(null);
+  const auditionAudio = useRef<HTMLAudioElement>(null);
+  const [crossfadeCurve, setCrossfadeCurve] = useState<string>("tri");
+  useEffect(() => () => { if (auditionUrl) URL.revokeObjectURL(auditionUrl); }, [auditionUrl]);
   const audio = useRef<HTMLAudioElement>(null);
   const monitor = useRef<ChannelMonitor | null>(null);
   const [monitorMode, setMonitorMode] = useState<MonitorMode>("stereo");
@@ -99,6 +107,8 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       const result = await loadEditor(id, part);
       if (!mounted.current || generation !== loadingGeneration.current) return;
       setSnapshot(result); setHistory({ past: [], present: result.plan.items, future: [] }); setSaved(false);
+      const renderConf = result.plan.render as { crossfade_curve?: string } | undefined;
+      if (renderConf?.crossfade_curve) setCrossfadeCurve(renderConf.crossfade_curve);
       if (!initializedView.current) {
         initializedView.current = true;
         if (result.plan.source.duration > 10) setZoom(result.plan.source.duration / 10);
@@ -140,6 +150,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   }, [dirty, busy, t, setGuard]);
   useEffect(() => { if (stale) editedAudio.current?.pause(); }, [stale]);
   function seek(value: number) {
+
     stopAt.current = null;
     if (audio.current) audio.current.currentTime = value;
     setTime(value);
@@ -172,11 +183,44 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
     };
     window.addEventListener("keydown", handler); return () => window.removeEventListener("keydown", handler);
   }, [busy, backupPending, snapshot, cut]);
+  async function handleAudition(mode: "cut" | "original", cutId?: string) {
+    if (!snapshot || busy || auditioning !== null) return;
+    setAuditioning(mode); setError("");
+    audio.current?.pause(); editedAudio.current?.pause();
+    try {
+      const blob = await auditionSplice(id, part, {
+        revision: snapshot.revision,
+        cut_id: cutId,
+        start: cutId ? undefined : selection.start,
+        end: cutId ? undefined : selection.end,
+        pre_roll_s: preRoll,
+        post_roll_s: postRoll,
+        mode,
+        crossfade_ms: (snapshot.plan.render as { crossfade_ms?: number } | undefined)?.crossfade_ms,
+        crossfade_curve: crossfadeCurve,
+        items: history.present,
+      });
+      if (mounted.current) {
+        if (auditionUrl) URL.revokeObjectURL(auditionUrl);
+        const url = URL.createObjectURL(blob);
+        setAuditionUrl(url);
+        if (auditionAudio.current) {
+          auditionAudio.current.src = url;
+          await auditionAudio.current.play().catch(() => {});
+        }
+      }
+    } catch (err) {
+      if (mounted.current) setError((err as Error).message);
+    } finally {
+      if (mounted.current) setAuditioning(null);
+    }
+  }
   async function save(apply = false) {
     if (!snapshot || busy || backupPending) return;
     setBusy(true); setError("");
     try {
-      const result = await saveEditor(id, part, snapshot.revision, history.present);
+      const renderConf = { ...((snapshot.plan.render as Record<string, unknown>) ?? {}), crossfade_curve: crossfadeCurve };
+      const result = await saveEditor(id, part, snapshot.revision, history.present, renderConf);
       // The echoed canonical items make dirty=false, clearing the backup effect.
       setSnapshot(result); setSaved(true);
       if (apply) { await runEpisode(id, parseReapplyOptions(reapply)); navigate(`/episodes/${id}`); }
@@ -185,13 +229,16 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   }
   async function render() {
     if (!snapshot || busy) return;
-    setBusy(true); setRendering(true); setError(""); audio.current?.pause(); editedAudio.current?.pause();
+    setBusy(true); setRendering(true); setError(""); audio.current?.pause(); editedAudio.current?.pause(); auditionAudio.current?.pause();
     try {
-      const blob = await renderPreview(id, part, snapshot.revision, history.present);
+      const renderConf = { ...((snapshot.plan.render as Record<string, unknown>) ?? {}), crossfade_curve: crossfadeCurve };
+      const blob = await renderPreview(id, part, snapshot.revision, history.present, renderConf);
       if (mounted.current) setPreview({ url: URL.createObjectURL(blob), items: itemsKey });
     } catch (err) { if (mounted.current) setError((err as Error).message); }
     finally { if (mounted.current) { setBusy(false); setRendering(false); } }
   }
+  const selectedItem = selectedItemId ? history.present.find(it => it.id === selectedItemId) : undefined;
+  const matchedItem = selectedItem ?? (validRange ? (history.present.find(it => Math.abs(it.start - selection.start) < 0.01 && Math.abs(it.end - selection.end) < 0.01) ?? history.present.find(it => it.kind === "keep" && it.start <= selection.start && it.end >= selection.end)) : undefined);
   return <>
     {error && <p className="editor-error" role="alert">{error}</p>}
     {storageFailed && <div><p role="alert">{t("editor.storageFailed")}</p><button className="dense-btn" onClick={() => setStorageAttempt(value => value + 1)}>{t("editor.retryBackup")}</button></div>}
@@ -280,6 +327,52 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
             } catch { setError(t("editor.protectedError")); }
           }}>{t("editor.protectSelection")}</button>
         </div>
+        <div className="editor-toolbar editor-audition-bar">
+          <label>{t("editor.auditionPreroll")}<input type="number" min="0.1" max="10" step="0.5" value={preRoll} disabled={busy || auditioning !== null} onChange={e => setPreRoll(e.target.valueAsNumber || 1.5)} /></label>
+          <label>{t("editor.auditionPostroll")}<input type="number" min="0.1" max="10" step="0.5" value={postRoll} disabled={busy || auditioning !== null} onChange={e => setPostRoll(e.target.valueAsNumber || 1.5)} /></label>
+          <button className="dense-btn" disabled={!validRange || busy || auditioning !== null} onClick={() => void handleAudition("cut")}>{auditioning === "cut" ? t("editor.auditioning") : t("editor.auditionCut")}</button>
+          <button className="dense-btn" disabled={!validRange || busy || auditioning !== null} onClick={() => void handleAudition("original")}>{auditioning === "original" ? t("editor.auditioning") : t("editor.auditionOriginal")}</button>
+          <label>{t("editor.crossfadeCurve")}
+            <select aria-label={t("editor.crossfadeCurve")} value={crossfadeCurve} disabled={busy} onChange={e => {
+              setCrossfadeCurve(e.target.value);
+              setSaved(false);
+            }}>
+              <option value="tri">{t("editor.crossfadeCurveTri")}</option>
+              <option value="qsin">{t("editor.crossfadeCurveQsin")}</option>
+              <option value="esin">{t("editor.crossfadeCurveEsin")}</option>
+              <option value="log">{t("editor.crossfadeCurveLog")}</option>
+              <option value="hsin">{t("editor.crossfadeCurveHsin")}</option>
+            </select>
+          </label>
+        </div>
+        {matchedItem && (
+          <div className="editor-toolbar editor-item-inspector">
+            <span className="mono">[{matchedItem.kind}] {matchedItem.reason || matchedItem.id}</span>
+            <label>{t("editor.clipGain")}
+              <input type="number" min="-12" max="12" step="0.5" value={matchedItem.gain_db ?? 0} disabled={busy || backupPending} onChange={e => {
+                const val = e.target.valueAsNumber;
+                const gain = Number.isFinite(val) ? val : null;
+                setHistory(change(history, updateItem(history.present, matchedItem.id, { gain_db: gain })));
+                setSaved(false);
+              }} />
+            </label>
+            <label>{t("editor.fadeIn")}
+              <input type="number" min="0" max="5" step="0.01" value={matchedItem.fade_in_s ?? 0} disabled={busy || backupPending} onChange={e => {
+                const val = e.target.valueAsNumber;
+                setHistory(change(history, updateItem(history.present, matchedItem.id, { fade_in_s: Number.isFinite(val) && val > 0 ? val : null })));
+                setSaved(false);
+              }} />
+            </label>
+            <label>{t("editor.fadeOut")}
+              <input type="number" min="0" max="5" step="0.01" value={matchedItem.fade_out_s ?? 0} disabled={busy || backupPending} onChange={e => {
+                const val = e.target.valueAsNumber;
+                setHistory(change(history, updateItem(history.present, matchedItem.id, { fade_out_s: Number.isFinite(val) && val > 0 ? val : null })));
+                setSaved(false);
+              }} />
+            </label>
+          </div>
+        )}
+        <audio ref={auditionAudio} style={{ display: "none" }} />
         <p className="editor-shortcuts">{t("editor.shortcuts")}</p>
       </section>
       <AISuggestions key={`${id}/${part}/${snapshot.plan.profile.name}/${snapshot.plan.source.sha256}`} id={id} part={part} profile={snapshot.plan.profile.name} sourceHash={snapshot.plan.source.sha256} items={history.present} disabled={busy || backupPending}
@@ -323,9 +416,17 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
         <section data-tour="item-list" className="editor-items"><h2>{t("editor.edits")}</h2>
           {!history.present.some(item => ["cut", "filler", "repeat", "protect"].includes(item.kind)) && <p>{t("editor.empty")}</p>}
           {history.present.filter(item => ["cut", "filler", "repeat", "protect"].includes(item.kind)).map(item => <div className="editor-item" key={item.id}>
-            <button className="editor-range" onClick={() => { setSelection({ start: item.start, end: item.end }); setOffset(Math.max(0, item.start - 1)); seek(item.start); }}>
-              <span className="mono">{formatTimeTenths(item.start, locale)} – {formatTimeTenths(item.end, locale)}</span><span>{item.reason || item.kind}</span>
+            <button className="editor-range" onClick={() => { setSelection({ start: item.start, end: item.end }); setSelectedItemId(item.id); setOffset(Math.max(0, item.start - 1)); seek(item.start); }}>
+              <span className="mono">{formatTimeTenths(item.start, locale)} – {formatTimeTenths(item.end, locale)}</span>
+              <span>{item.reason || item.kind}</span>
+              {item.gain_db !== undefined && item.gain_db !== null && <span className="mono" style={{ fontSize: "11px", color: "var(--text-muted)" }}>{item.gain_db > 0 ? `+${item.gain_db}` : item.gain_db} dB</span>}
             </button>
+            {item.kind === "cut" && (
+              <div style={{ display: "flex", gap: "4px" }}>
+                <button className="dense-btn" title={t("editor.auditionCut")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("cut", item.id)}>A</button>
+                <button className="dense-btn" title={t("editor.auditionOriginal")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("original", item.id)}>B</button>
+              </div>
+            )}
             <label><input type="checkbox" aria-label={`${t(item.kind === "protect" ? "editor.protectEnabled" : item.kind === "cut" ? "editor.cutEnabled" : "editor.proposal")} ${formatTimeTenths(item.start, locale)}`} checked={item.enabled} disabled={busy || backupPending} onChange={() => {
               try { setHistory(change(history, toggleEdit(history.present, item.id))); setSaved(false); setError(""); }
               catch { setError(t("editor.protectedError")); }

@@ -81,7 +81,12 @@ stdout/stderr are monitored for 2 MB limits. Polling can overshoot disk limits
 between checks; this is not an OS disk quota. Timeouts attempt process-tree
 termination (Windows taskkill/POSIX process group), with direct-process fallback.
 Detached children and hard server crashes still need stronger lifecycle coverage.
-Generic command-array configuration retains the legacy executor and limitations.
+Generic command-array configuration now uses the same bounded executor (2 MB
+input/output limits, hidden Windows process, timeout tree cleanup). It retains
+the caller's working directory and its existing plain-JSON extraction contract.
+Unlike built-in adapters it does not impose provider-specific tool restrictions
+or create a temporary working directory: custom commands remain trusted code,
+not sandboxed agents. Tests invoke local Python fixtures, not paid AI providers.
 
 ## Immutable run evidence (2026-09-10)
 

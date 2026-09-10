@@ -214,3 +214,36 @@ def test_apply_plan_no_enabled_keeps_fallback_renders_full_audio(tmp_path):
     out_file = apply_plan(plan, audio_path, out_dir)
     assert out_file.is_file()
 
+
+def test_apply_plan_renders_gain_and_crossfade_curve(tmp_path: Path):
+    from podcast_autopilot.apply import apply_plan
+    from podcast_autopilot.audit import sha256_of_file
+    from podcast_autopilot.ffmpeg import generate_synthetic_audio
+    from podcast_autopilot.plan import EditPlan, ProfileInfo, RenderSettings, SourceInfo
+
+    audio_path = tmp_path / "test_gain.wav"
+    generate_synthetic_audio(audio_path, duration=4.0)
+
+    plan = EditPlan(
+        schema="podcast-autopilot.edit-plan/v1",
+        created="2026-09-10T00:00:00+00:00",
+        source=SourceInfo(
+            path=str(audio_path),
+            sha256=sha256_of_file(audio_path),
+            duration=4.0,
+            sr=44100,
+            channels=1,
+        ),
+        profile=ProfileInfo(name="test"),
+        items=[
+            PlanItem(id="keep-1", kind="keep", start=0.0, end=2.0, gain_db=-3.0, fade_in_s=0.1),
+            PlanItem(id="keep-2", kind="keep", start=2.0, end=4.0, gain_db=2.0, fade_out_s=0.1),
+        ],
+        render=RenderSettings(crossfade_ms=25, crossfade_curve="qsin"),
+    )
+
+    out_dir = tmp_path / "out"
+    out_file = apply_plan(plan, audio_path, out_dir)
+    assert out_file.is_file()
+    assert out_file.stat().st_size > 0
+

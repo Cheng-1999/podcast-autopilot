@@ -35,9 +35,14 @@ export function AIReviewHistory({ id, part, profile, disabled, onAccept, onSelec
   const detail = runDetailQuery.data;
 
   return (
-    <details className="editor-surface" onToggle={e => setOpen(e.currentTarget.open)}>
+    <details className="editor-surface" onToggle={e => {
+      if (e.target !== e.currentTarget) return;
+      setOpen(e.currentTarget.open);
+      if (!e.currentTarget.open) setSelectedRunId(null);
+    }}>
       <summary>{t("editor.aiHistory")}{total > 0 ? ` (${total})` : ""}</summary>
       <p>{t("editor.aiHistoryHint")}</p>
+      <p>{t("editor.aiRunHint")}</p>
 
       {runsQuery.isPending && <p role="status">{t("editor.loading")}</p>}
       {runsQuery.isError && <p role="alert">{runsQuery.error.message}</p>}
@@ -100,8 +105,9 @@ export function AIReviewHistory({ id, part, profile, disabled, onAccept, onSelec
             {runDetailQuery.isFetching && <span role="status">{t("editor.loading")}</span>}
           </div>
           {runDetailQuery.isError && <p role="alert">{runDetailQuery.error.message}</p>}
-          {detail && (
+          {detail && !runDetailQuery.isError && (
             <>
+              <p>{t("editor.aiRunUnverified")}</p>
               {detail.provenance && (
                 <div className="editor-provenance">
                   <p>

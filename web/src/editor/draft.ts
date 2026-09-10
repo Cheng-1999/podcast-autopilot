@@ -50,3 +50,7 @@ export function toggleEdit(items: PlanItem[], id: string): PlanItem[] {
      (["cut", "filler", "repeat"].includes(item.kind) && other.kind === "protect")))) throw new Error("protected");
   return items.map(row => row.id === id ? { ...row, enabled: !row.enabled } : row);
 }
+
+export function updateItem(items: PlanItem[], id: string, patch: Partial<PlanItem>): PlanItem[] {
+  return items.map(row => row.id === id ? { ...row, ...patch } : row);
+}

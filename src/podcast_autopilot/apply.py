@@ -19,6 +19,9 @@ class _RenderSegment:
     # original plan boundary; the join before it then uses
     # FILLER_CROSSFADE_SECONDS instead of the plan's configured crossfade.
     fade_before: bool = False
+    gain_db: float | None = None
+    fade_in_s: float | None = None
+    fade_out_s: float | None = None
 
 
 def _carve_filler_cuts(
@@ -70,20 +73,29 @@ def _carve_filler_cuts(
             cut_start = max(cursor, item.start - pad_start)
             cut_end = min(keep.end, item.end + pad_end)
             if cut_start > cursor:
-                segments.append(_RenderSegment(cursor, cut_start, fade_before=fade_before))
+                segments.append(_RenderSegment(cursor, cut_start, fade_before=fade_before, gain_db=keep.gain_db, fade_in_s=keep.fade_in_s, fade_out_s=keep.fade_out_s))
                 fade_before = True
             cursor = max(cursor, cut_end)
         if keep.end > cursor:
-            segments.append(_RenderSegment(cursor, keep.end, fade_before=fade_before))
+            segments.append(_RenderSegment(cursor, keep.end, fade_before=fade_before, gain_db=keep.gain_db, fade_in_s=keep.fade_in_s, fade_out_s=keep.fade_out_s))
     return segments
 
 
-def _build_filter_complex(segments: list[_RenderSegment], crossfade_seconds: float) -> tuple[str, str]:
+def _build_filter_complex(segments: list[_RenderSegment], crossfade_seconds: float, curve: str = "tri") -> tuple[str, str]:
     parts: list[str] = []
     labels: list[str] = []
     for idx, seg in enumerate(segments):
         label = f"seg{idx}"
-        parts.append(f"[0:a]atrim=start={seg.start:.6f}:end={seg.end:.6f},asetpts=PTS-STARTPTS[{label}]")
+        filters = [f"atrim=start={seg.start:.6f}:end={seg.end:.6f}", "asetpts=PTS-STARTPTS"]
+        if seg.gain_db is not None and abs(seg.gain_db) > 1e-4:
+            filters.append(f"volume={seg.gain_db:.2f}dB")
+        if seg.fade_in_s is not None and seg.fade_in_s > 0:
+            filters.append(f"afade=t=in:st=0:d={seg.fade_in_s:.4f}:curve={curve}")
+        if seg.fade_out_s is not None and seg.fade_out_s > 0:
+            dur = max(0.0, seg.end - seg.start)
+            st = max(0.0, dur - seg.fade_out_s)
+            filters.append(f"afade=t=out:st={st:.4f}:d={seg.fade_out_s:.4f}:curve={curve}")
+        parts.append(f"[0:a]{','.join(filters)}[{label}]")
         labels.append(label)
 
     if len(labels) == 1:
@@ -98,7 +110,7 @@ def _build_filter_complex(segments: list[_RenderSegment], crossfade_seconds: flo
         if base_d == 0:
             parts.append(f"[{current}][{labels[idx]}]concat=n=2:v=0:a=1[{out_label}]")
         else:
-            parts.append(f"[{current}][{labels[idx]}]acrossfade=d={d:.6f}[{out_label}]")
+            parts.append(f"[{current}][{labels[idx]}]acrossfade=d={d:.6f}:c1={curve}:c2={curve}[{out_label}]")
         current = out_label
     return ";".join(parts), current
 
@@ -175,7 +187,8 @@ def apply_plan(plan: EditPlan, audio_path: Path, out_dir: Path, config: AppConfi
             raise ValueError(f"Protected audio {region.id} would be removed, including configured cut padding")
 
     configured_d = plan.render.crossfade_ms / 1000.0
-    filter_complex, out_label = _build_filter_complex(segments, configured_d)
+    curve = getattr(plan.render, "crossfade_curve", "tri") or "tri"
+    filter_complex, out_label = _build_filter_complex(segments, configured_d, curve=curve)
 
     args = [
         "-i", str(audio_path),

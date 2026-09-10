@@ -19,7 +19,8 @@ from ..apply import apply_plan
 from ..audit import audit_plan
 from ..cli import _resolve_profile_config_path
 from ..config import load_config
-from ..plan import EditPlan, PlanItem
+from ..ffmpeg import run_ffmpeg
+from ..plan import EditPlan, PlanItem, RenderSettings
 from .edit_guard import exclusive_edit
 from .media import _is_safe_segment
 from .routes import _part_dir_or_404, _ref_or_404
@@ -30,6 +31,20 @@ router = APIRouter(prefix="/api/episodes/{episode_id}/parts/{part_id}/editor")
 class Draft(BaseModel):
     revision: str
     items: list[PlanItem] = Field(max_length=20000)
+    render: RenderSettings | None = None
+
+
+class SplicePreviewRequest(BaseModel):
+    revision: str
+    cut_id: str | None = None
+    start: float | None = None
+    end: float | None = None
+    pre_roll_s: float = 1.5
+    post_roll_s: float = 1.5
+    mode: str = "cut"
+    crossfade_ms: int | None = None
+    crossfade_curve: str = "tri"
+    items: list[PlanItem] | None = None
 
 
 def _paths(request: Request, episode_id: str, part_id: str):
@@ -57,10 +72,30 @@ def _candidate(path: Path, audio: Path, body: Draft):
     if len({item.id for item in body.items}) != len(body.items):
         raise HTTPException(422, "Edit identifiers must be unique.")
     plan.items = body.items
+    if body.render is not None:
+        plan.render = body.render
     result = audit_plan(plan, audio)
     if not result.ok:
         raise HTTPException(422, result.errors)
     return plan
+
+
+def _dump_items(items: list[PlanItem]) -> list[dict]:
+    data = [item.model_dump(mode="json") for item in items]
+    for item in data:
+        for key in ("gain_db", "fade_in_s", "fade_out_s"):
+            if item.get(key) is None:
+                item.pop(key, None)
+    return data
+
+
+def _dump_plan(plan: EditPlan) -> dict:
+    data = plan.model_dump(by_alias=True, mode="json")
+    for item in data.get("items", []):
+        for key in ("gain_db", "fade_in_s", "fade_out_s"):
+            if item.get(key) is None:
+                item.pop(key, None)
+    return data
 
 
 @router.get("")
@@ -68,7 +103,7 @@ def _candidate(path: Path, audio: Path, body: Draft):
 def get_editor(episode_id: str, part_id: str, request: Request):
     path, _audio = _paths(request, episode_id, part_id)
     plan, revision = _read(path)
-    return {"plan": plan.model_dump(by_alias=True), "revision": revision}
+    return {"plan": _dump_plan(plan), "revision": revision}
 
 
 def _history_plan(path: Path, revision: str) -> EditPlan:
@@ -126,7 +161,7 @@ def load_history(episode_id: str, part_id: str, version: str, revision: str, req
     # A draft may deliberately be incomplete or exceed the removal budget.
     # Preserve it for repair; normal preview/save will still perform the audit.
     candidate = archived if drafts else _candidate(path, audio, Draft(revision=revision, items=archived.items))
-    return {"items": [item.model_dump() for item in candidate.items], "revision": actual}
+    return {"items": _dump_items(candidate.items), "revision": actual}
 
 
 @router.put("/draft-backups")
@@ -173,7 +208,8 @@ def backup_draft(episode_id: str, part_id: str, body: Draft, request: Request):
 def save_editor(episode_id: str, part_id: str, body: Draft, request: Request):
     path, audio = _paths(request, episode_id, part_id)
     plan = _candidate(path, audio, body)
-    raw = plan.model_dump_json(by_alias=True, indent=2).encode("utf-8")
+    data = _dump_plan(plan)
+    raw = json.dumps(data, indent=2).encode("utf-8")
     # Save the previous revision before atomically replacing the working plan.
     history = path.parent / "editor-history"
     if history.is_symlink():
@@ -209,5 +245,120 @@ def preview_editor(episode_id: str, part_id: str, body: Draft, request: Request)
     return FileResponse(
         rendered, media_type="audio/wav", filename=f"{part_id}-preview.wav",
         headers={"Cache-Control": "no-store"},
+        background=BackgroundTask(temporary.cleanup),
+    )
+
+
+@router.post("/splice-preview")
+@exclusive_edit
+def preview_splice(episode_id: str, part_id: str, body: SplicePreviewRequest, request: Request):
+    path, audio = _paths(request, episode_id, part_id)
+    plan, current_rev = _read(path)
+    if body.revision != current_rev:
+        raise HTTPException(409, "The plan changed in another session. Reload before auditioning; your draft has not been saved.")
+
+    if body.cut_id:
+        items = body.items if body.items is not None else plan.items
+        item = next((it for it in items if it.id == body.cut_id), None)
+        if not item:
+            raise HTTPException(404, f"Cut {body.cut_id!r} not found in plan")
+        start, end = item.start, item.end
+    elif body.start is not None and body.end is not None:
+        start, end = float(body.start), float(body.end)
+    else:
+        raise HTTPException(422, "Either cut_id or both start and end must be specified")
+
+    if not (math.isfinite(start) and math.isfinite(end)):
+        raise HTTPException(422, "start and end must be finite numbers")
+    if start < 0 or end > plan.source.duration or end < start:
+        raise HTTPException(422, f"Range [{start}, {end}] is out of bounds [0, {plan.source.duration}]")
+
+    pre_roll = max(0.1, min(10.0, float(body.pre_roll_s)))
+    post_roll = max(0.1, min(10.0, float(body.post_roll_s)))
+    window_start = max(0.0, start - pre_roll)
+    window_end = min(plan.source.duration, end + post_roll)
+
+    if window_end <= window_start:
+        raise HTTPException(422, "Audition window duration must be greater than zero")
+
+    temporary = tempfile.TemporaryDirectory(prefix="podcast-splice-")
+    output_path = Path(temporary.name) / f"{part_id}-splice.wav"
+    config = load_config(_resolve_profile_config_path(plan.profile.name, base_dir=request.app.state.project_root))
+
+    try:
+        if body.mode == "original":
+            dur = max(0.001, window_end - window_start)
+            args = [
+                "-ss", f"{window_start:.6f}",
+                "-t", f"{dur:.6f}",
+                "-i", str(audio),
+                "-c:a", "pcm_s16le",
+                str(output_path),
+            ]
+            run_ffmpeg(args, config)
+        else:
+            left_dur = start - window_start
+            right_dur = window_end - end
+            if left_dur < 0.005 and right_dur < 0.005:
+                raise HTTPException(422, "Cut occupies the entire audition window")
+            elif left_dur < 0.005:
+                dur = max(0.001, window_end - end)
+                args = [
+                    "-ss", f"{end:.6f}",
+                    "-t", f"{dur:.6f}",
+                    "-i", str(audio),
+                    "-c:a", "pcm_s16le",
+                    str(output_path),
+                ]
+                run_ffmpeg(args, config)
+            elif right_dur < 0.005:
+                dur = max(0.001, start - window_start)
+                args = [
+                    "-ss", f"{window_start:.6f}",
+                    "-t", f"{dur:.6f}",
+                    "-i", str(audio),
+                    "-c:a", "pcm_s16le",
+                    str(output_path),
+                ]
+                run_ffmpeg(args, config)
+            else:
+                xf_ms = body.crossfade_ms if body.crossfade_ms is not None else plan.render.crossfade_ms
+                xf_s = xf_ms / 1000.0
+                d = max(0.001, min(xf_s, left_dur / 2, right_dur / 2))
+                curve = body.crossfade_curve if body.crossfade_curve in {"tri", "qsin", "esin", "log", "hsin"} else getattr(plan.render, "crossfade_curve", "tri")
+                if xf_ms == 0:
+                    filtergraph = (
+                        f"[0:a]atrim=start={window_start:.6f}:end={start:.6f},asetpts=PTS-STARTPTS[left];"
+                        f"[0:a]atrim=start={end:.6f}:end={window_end:.6f},asetpts=PTS-STARTPTS[right];"
+                        f"[left][right]concat=n=2:v=0:a=1[out]"
+                    )
+                else:
+                    filtergraph = (
+                        f"[0:a]atrim=start={window_start:.6f}:end={start:.6f},asetpts=PTS-STARTPTS[left];"
+                        f"[0:a]atrim=start={end:.6f}:end={window_end:.6f},asetpts=PTS-STARTPTS[right];"
+                        f"[left][right]acrossfade=d={d:.6f}:c1={curve}:c2={curve}[out]"
+                    )
+                args = [
+                    "-i", str(audio),
+                    "-filter_complex", filtergraph,
+                    "-map", "[out]",
+                    "-c:a", "pcm_s16le",
+                    str(output_path),
+                ]
+                run_ffmpeg(args, config)
+    except Exception:
+        temporary.cleanup()
+        raise
+
+    return FileResponse(
+        output_path,
+        media_type="audio/wav",
+        filename=f"{part_id}-splice-{body.mode}.wav",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Audition-Mode": body.mode,
+            "X-Audition-Window-Start": f"{window_start:.3f}",
+            "X-Audition-Window-End": f"{window_end:.3f}",
+        },
         background=BackgroundTask(temporary.cleanup),
     )

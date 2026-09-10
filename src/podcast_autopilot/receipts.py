@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +28,10 @@ def write_receipt(
     output_path = Path(output_path)
 
     loudness = measure_loudness(output_path, config)
+
+    def finite_measurement(key: str) -> float | None:
+        value = float(loudness.get(key, "nan"))
+        return value if math.isfinite(value) else None
 
     receipt = {
         "schema": RECEIPT_SCHEMA_ID,
@@ -51,13 +58,24 @@ def write_receipt(
         },
         "ffmpeg_version": ffmpeg_version(config),
         "loudness": {
-            "input_i": float(loudness.get("input_i", "nan")),
-            "input_tp": float(loudness.get("input_tp", "nan")),
-            "input_lra": float(loudness.get("input_lra", "nan")),
-            "input_thresh": float(loudness.get("input_thresh", "nan")),
+            "input_i": finite_measurement("input_i"),
+            "input_tp": finite_measurement("input_tp"),
+            "input_lra": finite_measurement("input_lra"),
+            "input_thresh": finite_measurement("input_thresh"),
         },
     }
 
     receipt_path = Path(out_dir) / "receipt.json"
-    receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    data = json.dumps(receipt, indent=2, allow_nan=False)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=receipt_path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, receipt_path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return receipt_path

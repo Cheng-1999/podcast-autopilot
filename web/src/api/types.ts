@@ -115,6 +115,9 @@ export interface PlanItem {
   end: number;
   reason: string;
   enabled: boolean;
+  gain_db?: number | null;
+  fade_in_s?: number | null;
+  fade_out_s?: number | null;
 }
 
 export interface PlanSource {
@@ -164,6 +167,7 @@ export interface AISuggestResult {
   ok: boolean;
   suggestions: AISuggestedCut[];
 }
+
 
 export interface AISuggestStatus {
   profile: string;

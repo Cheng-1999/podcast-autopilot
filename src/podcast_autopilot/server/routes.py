@@ -887,6 +887,7 @@ def get_peaks(episode_id: str, part_id: str, request: Request, buckets: int = 20
 
 
 @router.get("/episodes/{episode_id}/parts/{part_id}/qc")
+@exclusive_edit
 def get_part_qc(
     episode_id: str,
     part_id: str,
@@ -894,17 +895,26 @@ def get_part_qc(
     min_silence_sec: float = 3.0,
     target_loudness_lufs: float = -16.0,
     max_true_peak_dbtp: float = -1.0,
+    variant: str = "source",
 ) -> dict:
+    if variant not in ("source", "edited"):
+        raise HTTPException(422, "QC variant must be source or edited")
+    if (not all(math.isfinite(value) for value in (min_silence_sec, target_loudness_lufs, max_true_peak_dbtp))
+            or min_silence_sec <= 0):
+        raise HTTPException(422, "QC settings must be finite and minimum silence duration must be positive")
     project_root = _project_root(request)
     ref = _ref_or_404(project_root, episode_id)
     part_dir = _part_dir_or_404(project_root, episode_id, ref, part_id)
 
-    wav = _part_wav_for_peaks(ref, part_dir, part_id)
+    wav = part_dir / f"{part_id}.edited.wav" if variant == "edited" else _part_wav_for_peaks(ref, part_dir, part_id)
+    if variant == "edited" and not wav.is_file():
+        raise HTTPException(404, "Edited WAV not found; render the part before checking export QC")
     if wav is None:
         raise HTTPException(404, "no audio found for part; expected clean audio or the source file")
 
     config = load_config(None)
     try:
+        source_hash = audit_mod.sha256_of_file(wav)
         report = qc_mod.measure_qc(
             wav,
             config,
@@ -912,10 +922,18 @@ def get_part_qc(
             target_loudness_lufs=target_loudness_lufs,
             max_true_peak_dbtp=max_true_peak_dbtp,
         )
+        if audit_mod.sha256_of_file(wav) != source_hash:
+            raise HTTPException(409, "Audio changed during QC; run the check again")
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(500, f"QC analysis failed: {exc}") from exc
 
-    return report.to_dict()
+    result = {**report.to_dict(), "analyzed_audio": {"variant": variant, "filename": wav.name, "sha256": source_hash}}
+    if variant == "edited":
+        from ..export_freshness import check_export_receipt
+        result["render_receipt"] = check_export_receipt(part_dir, part_id, source_hash)
+    return result
 
 
 # --- clips ------------------------------------------------------------------

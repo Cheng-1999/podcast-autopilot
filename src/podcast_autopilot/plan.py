@@ -36,10 +36,14 @@ class PlanItem(BaseModel):
     end: float
     reason: str = ""
     enabled: bool = True
+    gain_db: float | None = None
+    fade_in_s: float | None = None
+    fade_out_s: float | None = None
 
 
 class RenderSettings(BaseModel):
     crossfade_ms: int = 20
+    crossfade_curve: str = "tri"
     sample_rate: int | None = None
     loudness_target_i: float = -16.0
     loudness_target_tp: float = -1.5
@@ -78,7 +82,12 @@ def save_plan(plan: EditPlan, path: Path) -> None:
         protected_ids = {item.id for item in previous.items if item.kind == "protect" and item.enabled}
         if not protected_ids.issubset({item.id for item in plan.items if item.kind == "protect"}):
             raise ValueError("Refusing to discard protected regions; review or disable them in the editor first")
-    Path(path).write_text(plan.model_dump_json(by_alias=True, indent=2), encoding="utf-8")
+    data = plan.model_dump(by_alias=True, mode="json")
+    for item in data.get("items", []):
+        for key in ("gain_db", "fade_in_s", "fade_out_s"):
+            if item.get(key) is None:
+                item.pop(key, None)
+    Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 def make_identity_keep_plan(source: SourceInfo, profile: ProfileInfo, created: str) -> EditPlan:

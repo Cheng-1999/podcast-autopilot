@@ -8,6 +8,7 @@ from pathlib import Path
 from .plan import EditPlan
 
 ALLOWED_KINDS = {"keep", "cut", "fade", "filler", "repeat", "clip", "protect"}
+ALLOWED_CROSSFADE_CURVES = {"tri", "qsin", "esin", "log", "hsin"}
 
 # "filler" and "repeat" items are proposal annotations nested inside a "keep"
 # span (a human flips enabled=true to turn one into an actual cut at apply
@@ -102,6 +103,21 @@ def audit_plan(plan: EditPlan, audio_path: Path) -> AuditResult:
             errors.append(
                 f"item {item.id}: range [{item.start}, {item.end}] out of bounds [0, {duration}]"
             )
+        if item.gain_db is not None:
+            if not math.isfinite(item.gain_db):
+                errors.append(f"item {item.id}: gain_db must be finite, got {item.gain_db}")
+            elif not (-30.0 <= item.gain_db <= 30.0):
+                errors.append(f"item {item.id}: gain_db out of range [-30, 30] dB, got {item.gain_db}")
+        if item.fade_in_s is not None:
+            if not math.isfinite(item.fade_in_s) or item.fade_in_s < 0:
+                errors.append(f"item {item.id}: fade_in_s must be non-negative, got {item.fade_in_s}")
+        if item.fade_out_s is not None:
+            if not math.isfinite(item.fade_out_s) or item.fade_out_s < 0:
+                errors.append(f"item {item.id}: fade_out_s must be non-negative, got {item.fade_out_s}")
+
+    curve = getattr(plan.render, "crossfade_curve", "tri")
+    if curve not in ALLOWED_CROSSFADE_CURVES:
+        errors.append(f"render.crossfade_curve: unknown curve '{curve}', allowed: {sorted(ALLOWED_CROSSFADE_CURVES)}")
 
     # Ordering and overlap are contract-level properties of the whole plan:
     # disabled items must still be sorted and non-overlapping so that

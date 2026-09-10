@@ -46,6 +46,26 @@ def ai_check(
     typer.echo(json.dumps({"ok": True, "provider": provider, "scope": "synthetic protocol only; not audio quality or sandbox certification"}))
 
 
+@app.command("benchmark")
+def benchmark(
+    corpus: Optional[Path] = typer.Option(None, "--corpus", help="Path to custom evaluation corpus directory containing JSON benchmark cases"),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="Optional path to write benchmark JSON report"),
+) -> None:
+    """Run autonomous podcast edit benchmark evaluation comparing against human ground truth."""
+    from .eval_benchmark import run_benchmark_suite
+
+    results = run_benchmark_suite(corpus)
+    formatted = json.dumps(results, indent=2)
+    if output:
+        output_path = Path(output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(formatted, encoding="utf-8")
+        typer.echo(f"Benchmark results written to {output_path}")
+    typer.echo(formatted)
+    if not results["summary"]["all_passed"]:
+        raise typer.Exit(1)
+
+
 def _load_app_config(config_path: Optional[Path]) -> AppConfig:
     return load_config(config_path)
 

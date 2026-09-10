@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { change, cutSelection, protectSelection, toggleEdit, undo, redo } from "../src/editor/draft";
+import { change, cutSelection, protectSelection, toggleEdit, undo, redo, updateItem } from "../src/editor/draft";
 import type { PlanItem } from "../src/api/types";
 
 const keep: PlanItem = { id: "keep", kind: "keep", start: 0, end: 60, enabled: true, reason: "" };
@@ -52,6 +52,13 @@ describe("editor draft", () => {
     ]);
     expect(undo(change({ past: [], present: original, future: [] }, revised)).present).toEqual(original);
     expect(new Set(revised.map(item => item.id)).size).toBe(revised.length);
+  });
+  it("updates item properties such as clip gain and fades", () => {
+    const original = [keep];
+    const updated = updateItem(original, "keep", { gain_db: 3.5, fade_in_s: 0.1 });
+    expect(updated[0].gain_db).toBe(3.5);
+    expect(updated[0].fade_in_s).toBe(0.1);
+    expect(original[0].gain_db).toBeUndefined();
   });
   it("drops the redo branch when another edit is made", () => {
     const first = change({ past: [], present: [keep], future: [] }, []);

@@ -107,16 +107,27 @@ dense/loud passages can genuinely look filled; the editor does not invent gaps.
    or enter exact start/end seconds. Number inputs support 0.01-second steps.
 2. **Listen to selection** auditions the cleaned source. **Cut selection** changes
    only the draft. Undo/redo includes manual cuts and filler/repeat decisions.
-3. **Render edited preview** renders the entire part with the production renderer,
+3. **Splice-only A/B auditioning**: Audition a localized window around any cut or selection
+   without rendering the full recording. **Audition Cut [A]** previews the splice with cut
+   removed and crossfade applied. **Audition Original [B]** previews the uncut original audio
+   over the exact same window. Configurable pre-roll and post-roll durations (0.1s to 5.0s,
+   default 1.5s) allow precise verification of splice transparency.
+4. **Clip gain and crossfade curves**: Select any cut or segment to adjust individual
+   **Clip Gain** (-12 dB to +12 dB), **Fade In** (0.00s to 5.00s), and **Fade Out**
+   (0.00s to 5.00s) in the contextual item inspector. The global **Crossfade curve** dropdown
+   supports `tri` (linear/triangular), `qsin` (quarter-sine), `esin` (exponential), `log`
+   (logarithmic), and `hsin` (half-sine) with immediate rendering into FFmpeg acrossfade filter graphs.
+5. **Render edited preview** renders the entire part with the production renderer,
    including its crossfades and profile settings. The separate preview player uses
    edited time; the waveform and transcript always use source time. Changing the
    draft makes the old preview unavailable until rendered again.
-4. **Save** validates and atomically replaces the plan. **Save & apply** also queues
+6. **Save** validates and atomically replaces the plan. **Save & apply** also queues
    the existing pipeline to update the episode export. **Download edited WAV**
    downloads the current part preview; it is not the assembled episode MP3.
 
 Shortcuts: Space plays/pauses the source; Ctrl/Cmd+Z undoes; Ctrl/Cmd+Shift+Z
-redoes; Delete cuts the selection. Text/number fields keep their normal keyboard behavior.
+redoes; Delete cuts the selection; 'A' auditions cut splice; 'B' auditions original uncut audio.
+Text/number fields keep their normal keyboard behavior.
 
 ## Data and concurrency
 
@@ -144,12 +155,13 @@ redoes; Delete cuts the selection. Text/number fields keep their normal keyboard
 ## API
 
 `GET /api/episodes/{episode}/parts/{part}/editor` returns `{plan, revision}`.
-`PUT` at the same URL accepts `{revision, items}` and returns the saved snapshot.
+`PUT` at the same URL accepts `{revision, items, render}` and returns the saved snapshot.
 `POST .../editor/preview` accepts the same draft and returns a WAV without saving it.
+`POST .../editor/splice-preview` accepts `{draft, cut_id, cut_start_s, cut_end_s, pre_roll_s, post_roll_s, mode: "cut"|"original", render}` and returns localized audition WAV audio.
 `GET .../plan/ai-suggest/runs` lists historical multi-CLI proposal and review runs with provenance.
 `GET .../plan/ai-suggest/runs/{run_id}` retrieves detailed candidate decisions and reviewer votes.
 `GET .../parts/{part}/qc` evaluates EBU R128 loudness, true peak, clipping, DC offset, and silence spans.
-The server retains canonical source/profile/render settings; clients submit only items.
+The server retains canonical source/profile settings; clients submit items and optional render overrides.
 
 ## Verification
 

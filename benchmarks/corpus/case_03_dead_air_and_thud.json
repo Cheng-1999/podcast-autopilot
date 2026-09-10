@@ -1,0 +1,21 @@
+{
+  "case_id": "case_03_dead_air_and_thud",
+  "title": "Long dead air gap with mic bump",
+  "description": "3.5-second silence gap while consulting notes, plus transient thud.",
+  "duration": 18.0,
+  "gold_cuts": [
+    {
+      "start": 5.0,
+      "end": 8.2,
+      "kind": "cut",
+      "label": "dead air gap"
+    },
+    {
+      "start": 13.0,
+      "end": 13.4,
+      "kind": "cut",
+      "label": "table thud"
+    }
+  ],
+  "gold_protected": []
+}
