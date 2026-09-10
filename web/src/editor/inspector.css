@@ -40,29 +40,137 @@
   border-bottom: var(--border-subtle);
 }
 
+/* Fixed columns so a queue scans down, not across: time, kind, reason,
+   confidence, consensus, actions. One row is one decision. */
 .editor-queue .queue-row {
-  display: flex;
+  display: grid;
+  /* Fixed tracks, not content-sized ones: every row must put Accept under
+     Accept and the confidence gauge under the confidence gauge. */
+  grid-template-columns: 112px 44px minmax(0, 1fr) 86px 80px 184px;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 6px 0;
+  column-gap: 6px;
+  min-height: var(--row-height);
   border-bottom: var(--border-subtle);
 }
 
+.editor-queue .queue-row:hover {
+  background: var(--surface-hover);
+}
+
 .editor-queue .queue-row .editor-range {
-  flex: 1 1 180px;
+  flex: none;
+  flex-direction: row;
+  gap: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  padding: 0;
+  font-size: var(--font-size-xs);
+}
+
+.editor-queue .queue-kind {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-queue .queue-reason {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .editor-queue .queue-conf {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+
+.editor-queue .queue-consensus {
+  display: flex;
+  min-width: 0;
+}
+
+.editor-queue .queue-badge {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  font-size: var(--font-size-xs);
+  border: 1px solid var(--text-muted);
+  border-radius: var(--radius-max);
+  color: var(--text-muted);
+}
+
+.editor-queue .queue-badge.disputed {
+  color: var(--semantic-amber);
+  border-color: color-mix(in srgb, var(--semantic-amber) 55%, transparent);
+}
+
+.editor-queue .queue-badge.approved {
+  color: var(--semantic-green);
+  border-color: color-mix(in srgb, var(--semantic-green) 55%, transparent);
+}
+
+.editor-queue .queue-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+/* Equal-width actions so Accept sits under Accept down the whole queue. */
+.editor-queue .queue-actions .dense-btn {
+  width: 52px;
+  min-width: 52px;
+  height: 22px;
+  padding: 0 4px;
+  overflow: hidden;
+}
+
+/* A and B are one letter and one job; the decision buttons share a width. */
+.editor-queue .queue-actions .dense-btn.narrow {
+  width: 34px;
+  min-width: 34px;
+}
+
+.editor-queue .queue-actions .dense-btn.wide {
+  width: auto;
+  padding: 0 8px;
+}
+
+.editor-queue .queue-state {
+  width: 52px;
+  flex: none;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.editor-queue .queue-why {
+  grid-column: 1 / -1;
+  margin-bottom: 3px;
+}
+
+.editor-queue .queue-why > summary {
+  font-size: var(--font-size-xs);
+  line-height: 15px;
+  color: var(--text-muted);
+}
+
+.editor-queue .queue-why p {
+  margin: 2px 0 2px 14px;
 }
 
 .editor-queue .queue-bar {
   display: block;
-  width: 60px;
-  height: 4px;
+  flex: 1;
+  height: 6px;
   background: var(--surface-elevated);
   border: var(--border-subtle);
 }
@@ -133,6 +241,7 @@
   flex-direction: column;
   gap: 4px;
   list-style: none;
+  padding-inline-start: 0;
 }
 
 .editor-qc .qc-list li {
@@ -162,4 +271,9 @@
 
 @media (max-width: 760px) {
   .editor-qc .qc-table-wrap { overflow-x: auto; }
+  /* No room for six columns: the row wraps and keeps its reading order. */
+  .editor-queue .queue-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
+  .editor-queue .queue-reason { flex: 1 1 100%; white-space: normal; }
+  .editor-queue .queue-actions { flex: 1 1 100%; justify-content: flex-start; }
+  .editor-queue .queue-conf { width: auto; flex: 1 1 120px; }
 }

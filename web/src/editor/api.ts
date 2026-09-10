@@ -28,8 +28,10 @@ export async function loadSavedVersion(episode: string, part: string, version: s
   return (await checked(await fetch(`${endpoint(episode, part)}/history/${encodeURIComponent(version)}?revision=${encodeURIComponent(revision)}&drafts=${drafts}`))).json();
 }
 
-export async function backupProjectDraft(episode: string, part: string, revision: string, items: PlanItem[]): Promise<void> {
-  await checked(await fetch(`${endpoint(episode, part)}/draft-backups`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ revision, items }) }));
+export async function backupProjectDraft(episode: string, part: string, revision: string, items: PlanItem[], render?: unknown): Promise<void> {
+  const payload: Record<string, unknown> = { revision, items };
+  if (render) payload.render = render;
+  await checked(await fetch(`${endpoint(episode, part)}/draft-backups`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }));
 }
 
 export async function loadEditor(episode: string, part: string): Promise<EditorSnapshot> {

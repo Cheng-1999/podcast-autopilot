@@ -107,24 +107,34 @@ dense/loud passages can genuinely look filled; the editor does not invent gaps.
 
 The editor is one compact workspace instead of a vertical stack of panels:
 
-1. **Header**: Back, Audio Editor, episode title, part selector.
-2. **Actions bar**: Undo, Redo, save state, project-backup state, Save,
-   Save & apply, Reload saved plan.
-3. **Transport**: the cleaned-source player, playhead time over total length in
-   tabular figures, Listen to selection, Time window, Previous/Next window,
-   Zoom to selection, Timeline position, and the stereo Source monitor when the
-   part has two channels. There is one transport for the whole workspace.
+1. **Header**: one row. Back, Audio Editor, episode title, part selector, then
+   Undo, Redo, save state, project-backup state, Save, Save & apply and Reload
+   saved plan hard right. Below 760px it wraps into stacked groups.
+2. **Transport**: a play/pause button (its accessible name is Play or Pause),
+   one clock reading playhead over total length in tabular figures, a hairline
+   seek bar, Listen to selection, Time window, Previous/Next window, Zoom to
+   selection, and the stereo Source monitor when the part has two channels.
+   There is one transport and one clock for the whole workspace; the `<audio>`
+   element is still in the page but carries no native controls.
 4. **Overview**: a 44px minimap of the entire recording drawn from the existing
    2,000-bucket peaks. Enabled cuts are red ticks along the top, enabled
-   protections amber, the white line is the playhead and the blue rectangle is
+   protections amber, the pale line is the playhead and the blue rectangle is
    the detail viewport. Click or drag anywhere on it to move the time window.
+   Its colours are read from the design tokens, not written into the canvas.
+   The thin **Timeline position** slider under it is the keyboard equivalent of
+   that drag, and the only other way to move the window.
 5. **Timeline**: the detail waveform, unchanged in behaviour and labels.
 6. **Selection row**: Start, End, Cut selection, Protect selection from cuts,
    Audition Cut [A], Audition Original [B], pre-roll, post-roll, Crossfade curve.
 7. **Item inspector row**: shown only while the selection matches an item. It
-   carries the kind and reason, Clip gain (-12 to +12 dB), Fade in, Fade out
-   (0.00 to 5.00 s) and its own A/B audition buttons.
-8. **Main grid**: transcript on the left, tabbed inspector on the right.
+   carries the kind and reason, Clip gain (-12 to +12 dB), Fade in and Fade out
+   (0.00 to 5.00 s). Auditioning lives in the selection row and in the Queue and
+   Edits rows, not here. Moving the selection by any manual route (waveform
+   drag, Start/End fields, a transcript word, `[` or `]`) releases the pinned
+   item, so clip gain and fades always edit what is selected now.
+8. **Shortcut chips**: one `kbd` chip per shortcut with its action, right
+   aligned under the selection row.
+9. **Main grid**: transcript on the left, tabbed inspector on the right.
 
 The inspector tabs are **Queue** (autopilot decisions), **Edits** (the cut and
 proposal list), **AI** (AI suggestions and AI review history), **Versions**
@@ -149,7 +159,10 @@ segment is one span and everything below still works at segment resolution.
   (`.tx-cut`); words inside a disabled proposal are amber with a dotted
   underline (`.tx-proposal`); words inside enabled protection have an amber
   background (`.tx-protect`).
-- Clicking a marked span selects that item, which opens the item inspector row.
+- Clicking a marked span selects that item, which opens the item inspector row;
+  clicking an unmarked word releases it again.
+- Words are keyboard reachable: Tab to a word, Enter or Space selects it, and
+  Shift+Enter extends the selection from the anchor word.
 - The word under the playhead is highlighted and scrolled into view, except for
   three seconds after you scroll the pane yourself.
 - The search box filters segments; it does not change the plan.
@@ -169,6 +182,11 @@ segment is one span and everything below still works at segment resolution.
 4. The **Crossfade curve** applies to the whole part: `tri` (linear), `qsin`
    (equal power), `esin` (exponential), `log` (logarithmic), `hsin` (half sine).
    It is written into the FFmpeg acrossfade filter graph on render and export.
+   Because it is exported audio, changing it counts as an unsaved change on its
+   own: Save becomes available, the status reads Unsaved, the navigation and
+   close guards warn, and the browser and project draft backups carry it. A
+   draft written before render settings joined the draft identity restores with
+   the saved plan's own curve.
 5. **Preview tab, Render edited preview** renders the entire part with the
    production renderer, including its crossfades and profile settings. The
    preview player uses edited time; the waveform and transcript always use source
@@ -185,21 +203,44 @@ Text, number and select fields keep their normal keyboard behaviour.
 ## Autopilot queue (Queue tab)
 
 **Run autopilot** tiers the current proposals into auto, needs review and
-rejected, writes `autopilot.json` for the part, and replaces the draft with the
-returned plan; the undo stack starts again from that plan, exactly as Reload
-does. **Run with fresh AI review** is offered only when an AI suggest command is
-configured and available. Running with unsaved edits asks for confirmation
-first, because the returned plan replaces them.
+rejected, writes `autopilot.json` for the part, and **writes a new `plan.json`
+over the saved plan**: the run is a server-side save, not a draft-only
+operation. The previous revision is moved into `editor-history/` and is
+reachable from the Versions tab, and any other session holding the old revision
+will get a 409 on its next save. Because of that the button always asks for
+confirmation, whether or not the draft is dirty, and the prompt says what is
+replaced. The returned plan becomes the draft as one undo step, so a single
+**Undo** returns to the pre-run draft, and the browser recovery draft is left
+in place. **Run with fresh AI review** is offered only when an AI suggest
+command is configured and available.
 
-Each row shows the time range, kind, reason, confidence as a flat bar and a
-number, the review consensus when there is one, A/B audition buttons, and
-**Accept** or **Skip**. Accept enables that item in the draft as one undoable
-step; **Accept all auto** enables every still-disabled auto-tier item in a
-single step. Skipping hides a row for this browser tab only (`sessionStorage`
-key `autopilot.queue.skipped:<episode>:<part>`) and never changes the plan.
-Reviewer votes sit in a collapsed block. Nothing in this tab writes to the
-project until you Save: accepting a decision leaves the editor Unsaved, and Undo
-restores the previous decision.
+Each row is a fixed six-column grid so a queue scans downward: time range,
+kind, reason (one line, full text on hover), confidence as a flat bar and a
+number, the review consensus badge when there is one, then A, B and **Accept**
+or **Skip**. Tier rules, missing-decision notes and reviewer votes sit in the
+collapsed block under the row; a tier with no rows is not rendered at all.
+Accept enables that item in the draft as one undoable step; **Accept all auto**
+enables every still-disabled auto-tier item that has not been skipped, in a
+single step.
+
+**Skip** is a durable decline, not a per-tab hide. It PATCHes
+`.../editor/autopilot/declined` with the current plan revision, and a later
+autopilot run tiers a declined candidate no higher than needs review. A
+declined row shows **Declined** and an **Undecline** button under *Show
+skipped*. Declines recorded by another session arrive with the autopilot record.
+When the PATCH fails, including a 409 from a stale revision, the skip stays in
+this browser (`sessionStorage` key `autopilot.queue.skipped:<episode>:<part>`)
+and an alert says it was not written to the project.
+
+A decision can carry `item_id: null` when the tier engine rejected the candidate
+before it reached the plan, because it overlapped protected audio, an existing
+cut or a pause cut. Those are listed under rejected with their time, reason and
+consensus, and with no Accept and no A/B: select the range from the row and use
+the selection row's audition buttons instead.
+
+Apart from the run itself, nothing in this tab writes to the plan until you
+Save: accepting a decision leaves the editor Unsaved, and Undo restores the
+previous decision.
 
 Proposals with no autopilot decision yet are still listed under needs review,
 with confidence read from the proposal reason using the same rule as the
@@ -208,11 +249,13 @@ backend, so the queue is useful before the first run.
 ## Audio QC (QC tab)
 
 **Check source** measures the cleaned source; **Check export** measures the
-saved export and stays disabled until one exists. Neither button changes audio,
+saved export and stays disabled until one exists. A rendered browser preview is
+never that file, so it does not enable the button. Neither button changes audio,
 and nothing is measured until you ask. The table lists integrated loudness, true
 peak, loudness range, sample peak, RMS, clipped samples and DC offset with the
 profile target and a pass/fail dot; loudness range, sample peak and RMS are
-advisory. Long silence spans are listed and clickable: choosing one moves the
+advisory. An amber DC offset reads as a warning, never as a failure: the dot and
+the words say the same thing. Long silence spans are listed and clickable: choosing one moves the
 selection and the playhead to that span. Export freshness reports `current`,
 `stale` with the mismatching inputs, or `unverified` when there is no receipt.
 

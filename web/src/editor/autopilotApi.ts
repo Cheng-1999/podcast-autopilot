@@ -10,7 +10,9 @@ export interface AutopilotReview {
 }
 
 export interface AutopilotDecision {
-  item_id: string;
+  /** null when the tier engine rejected the candidate before it reached the
+   * plan: it overlapped protected audio, an existing cut or a pause cut. */
+  item_id: string | null;
   kind: string;
   start: number;
   end: number;
@@ -40,6 +42,9 @@ export interface AutopilotRecord {
   policy: Record<string, unknown>;
   decisions: AutopilotDecision[];
   summary: AutopilotSummary;
+  /** Candidates the human declined. Records written before declines were
+   * persisted carry no field at all, which reads as "nothing declined". */
+  declined?: string[];
 }
 
 export interface AutopilotRunResult {
@@ -50,6 +55,21 @@ export interface AutopilotRunResult {
 
 const endpoint = (episode: string, part: string) =>
   `/api/episodes/${encodeURIComponent(episode)}/parts/${encodeURIComponent(part)}/editor/autopilot`;
+
+/** Request that failed with a status the caller has to distinguish (409). */
+export class AutopilotRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "AutopilotRequestError";
+  }
+}
+
+/** Decline key for a candidate that never became a plan item: the backend
+ * matches on the range, rounded to milliseconds. */
+export function declinedKey(decision: { item_id: string | null; start: number; end: number }): string {
+  if (decision.item_id) return decision.item_id;
+  return `ai:${decision.start.toFixed(3)}-${decision.end.toFixed(3)}`;
+}
 
 /** Latest autopilot record for the part, or null when none has been written yet. */
 export async function fetchAutopilot(episode: string, part: string): Promise<AutopilotRecord | null> {
@@ -65,6 +85,17 @@ export async function runAutopilot(episode: string, part: string, revision: stri
     body: JSON.stringify({ revision, profile, run_ai: runAi }),
   });
   if (!response.ok) throw new Error((await response.text()) || `HTTP ${response.status}`);
+  return response.json();
+}
+
+/** Persist the declined set. A later autopilot run tiers these candidates no
+ * higher than review. 409 means another session moved the plan on. */
+export async function patchDeclined(episode: string, part: string, revision: string, declined: string[]): Promise<AutopilotRecord> {
+  const response = await fetch(`${endpoint(episode, part)}/declined`, {
+    method: "PATCH", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ revision, declined }),
+  });
+  if (!response.ok) throw new AutopilotRequestError((await response.text()) || `HTTP ${response.status}`, response.status);
   return response.json();
 }
 

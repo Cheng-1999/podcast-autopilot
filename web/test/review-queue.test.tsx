@@ -90,9 +90,19 @@ async function renderQueue(props: Partial<Parameters<typeof ReviewQueue>[0]> = {
   return handlers;
 }
 
+function skipButton(itemId: string): HTMLButtonElement {
+  return Array.from(row(itemId)!.querySelectorAll("button")).find(b => b.textContent === "editor.queue.skip")!;
+}
+
+async function settle() {
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+}
+
 beforeEach(() => {
   sessionStorage.clear();
   vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue(record);
+  vi.spyOn(autopilotApi, "patchDeclined").mockImplementation(async (_episode, _part, _revision, declined) => ({ ...record, declined }));
+  vi.spyOn(window, "confirm").mockReturnValue(true);
 });
 
 afterEach(() => {
@@ -158,17 +168,18 @@ describe("ReviewQueue", () => {
     expect(onRun).toHaveBeenCalledWith(runResult);
   });
 
-  it("asks for confirmation before replacing an unsaved draft", async () => {
+  it("asks for confirmation before every run, including with a clean draft", async () => {
     const run = vi.spyOn(autopilotApi, "runAutopilot").mockResolvedValue(runResult);
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    await renderQueue({ dirty: true });
+    // The run rewrites the plan on disk, so a clean draft is not a free pass.
+    await renderQueue({ dirty: false });
     await act(async () => { buttons("editor.queue.run")[0].click(); });
     expect(confirm).toHaveBeenCalledWith("editor.queue.dirtyConfirm");
     expect(run).not.toHaveBeenCalled();
 
     confirm.mockReturnValue(true);
     await act(async () => { buttons("editor.queue.run")[0].click(); });
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    await settle();
     expect(run).toHaveBeenCalledTimes(1);
   });
 
@@ -205,6 +216,91 @@ describe("ReviewQueue", () => {
     expect(onAcceptMany).toHaveBeenCalledWith(["filler-1"]);
   });
 
+  it("accepts all pending auto rows but never one the user skipped", async () => {
+    const twoAuto: AutopilotRecord = {
+      ...record,
+      decisions: [
+        record.decisions[0],
+        { ...record.decisions[2], tier: "auto", rules: ["confidence 0.83 >= 0.80"] },
+        record.decisions[1],
+      ],
+    };
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue(twoAuto);
+    const { onAcceptMany } = await renderQueue();
+    await act(async () => { buttons("editor.queue.acceptAll")[0].click(); });
+    // Both auto rows, in confidence order, not just the first one.
+    expect(onAcceptMany).toHaveBeenLastCalledWith(["filler-1", "repeat-1"]);
+    await act(async () => { skipButton("repeat-1").click(); });
+    await settle();
+    expect(row("repeat-1")).toBeNull();
+    await act(async () => { buttons("editor.queue.acceptAll")[0].click(); });
+    expect(onAcceptMany).toHaveBeenLastCalledWith(["filler-1"]);
+  });
+
+  it("does not render a tier group with no rows", async () => {
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue({ ...record, decisions: record.decisions.slice(0, 1) });
+    await renderQueue({ items: [items[0], items[4]] });
+    expect(container.querySelector('[data-tier="auto"]')).not.toBeNull();
+    expect(container.querySelector('[data-tier="rejected"]')).toBeNull();
+    expect(container.querySelector('[data-tier="review"]')).toBeNull();
+  });
+
+  it("lists a candidate that never reached the plan under rejected, with no accept", async () => {
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue({
+      ...record,
+      decisions: [...record.decisions, {
+        item_id: null, kind: "cut", start: 30.5, end: 33.25, reason: "AI: aside", confidence: 0.7,
+        tier: "rejected", rules: ["overlaps protected audio"], consensus: "incomplete", reviews: [],
+      }],
+    });
+    await renderQueue();
+    const orphan = row("ai:30.500-33.250")!;
+    expect(orphan).not.toBeNull();
+    expect(container.querySelector('[data-tier="rejected"]')!.contains(orphan)).toBe(true);
+    const labels = Array.from(orphan.querySelectorAll("button")).map(button => button.textContent);
+    expect(labels).not.toContain("editor.queue.accept");
+    expect(labels).not.toContain("editor.queue.auditionCut");
+    expect(labels).not.toContain("editor.queue.auditionOriginal");
+    expect(orphan.textContent).toContain("editor.queue.notInPlan");
+    expect(orphan.textContent).toContain("editor.consensus.incomplete");
+    expect(orphan.textContent).toContain("overlaps protected audio");
+  });
+
+  it("persists a skip to the project record and offers Undecline", async () => {
+    const patch = vi.spyOn(autopilotApi, "patchDeclined").mockImplementation(async (_e, _p, _r, declined) => ({ ...record, declined }));
+    await renderQueue();
+    await act(async () => { skipButton("ai-0001").click(); });
+    await settle();
+    expect(patch).toHaveBeenCalledWith("ep1", "part1", "rev1", ["ai-0001"]);
+    expect(row("ai-0001")).toBeNull();
+    await act(async () => { buttons("editor.queue.showSkipped")[0].click(); });
+    expect(row("ai-0001")!.textContent).toContain("editor.queue.declined");
+    const undecline = Array.from(row("ai-0001")!.querySelectorAll("button")).find(b => b.textContent === "editor.queue.undecline")!;
+    await act(async () => { undecline.click(); });
+    await settle();
+    expect(patch).toHaveBeenLastCalledWith("ep1", "part1", "rev1", []);
+    expect(row("ai-0001")!.textContent).not.toContain("editor.queue.declined");
+  });
+
+  it("keeps a skip in this browser and alerts when the project rejects it", async () => {
+    vi.spyOn(autopilotApi, "patchDeclined").mockRejectedValue(new autopilotApi.AutopilotRequestError("The plan changed in another session.", 409));
+    await renderQueue();
+    await act(async () => { skipButton("ai-0001").click(); });
+    await settle();
+    expect(row("ai-0001")).toBeNull();
+    expect(sessionStorage.getItem("autopilot.queue.skipped:ep1:part1")).toBe('["ai-0001"]');
+    const alert = container.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toContain("editor.queue.declineFailed");
+    expect(alert.textContent).toContain("The plan changed in another session.");
+  });
+
+  it("keeps a decline recorded by another session out of the queue", async () => {
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue({ ...record, declined: ["filler-1"] });
+    await renderQueue();
+    expect(row("filler-1")).toBeNull();
+    expect(buttons("editor.queue.acceptAll")[0].disabled).toBe(true);
+  });
+
   it("disables accept all when no auto item is pending", async () => {
     await renderQueue({ items: items.map(item => item.id === "filler-1" ? { ...item, enabled: true } : item) });
     expect(buttons("editor.queue.acceptAll")[0].disabled).toBe(true);
@@ -212,8 +308,7 @@ describe("ReviewQueue", () => {
 
   it("hides a skipped row and persists the skip in sessionStorage", async () => {
     await renderQueue();
-    const skip = Array.from(row("ai-0001")!.querySelectorAll("button")).find(b => b.textContent === "editor.queue.skip")!;
-    await act(async () => { skip.click(); });
+    await act(async () => { skipButton("ai-0001").click(); });
     expect(row("ai-0001")).toBeNull();
     expect(sessionStorage.getItem("autopilot.queue.skipped:ep1:part1")).toBe('["ai-0001"]');
     expect(container.textContent).toContain("editor.queue.skipped[count=1]");

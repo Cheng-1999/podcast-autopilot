@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { PlanItem } from "../api/types";
 import { resampleForView } from "../lib/waveform";
+import { paletteFor, withAlpha } from "./canvasTokens";
 import { useLocale } from "../i18n";
 
 export const OVERVIEW_HEIGHT = 44;
@@ -57,12 +58,14 @@ export function Overview({ peaks, duration, items, offset, span, time, disabled,
     element.width = Math.max(1, Math.round(width * dpr));
     element.height = Math.round(height * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#0f1216";
+    const palette = paletteFor(element);
+    const wave = withAlpha(palette["--semantic-blue"], 0.55);
+    ctx.fillStyle = palette["--surface-bg"];
     ctx.fillRect(0, 0, width, height);
     const x = (seconds: number) => duration > 0 ? Math.max(0, Math.min(width, seconds / duration * width)) : 0;
     const centre = height / 2, amplitude = height / 2 - 3;
     const columns = resampleForView(peaks, duration, 0, duration, width);
-    ctx.fillStyle = "#41638e";
+    ctx.fillStyle = wave;
     columns.forEach(([low, high], index) => {
       const upper = Math.min(1, Math.max(-1, high / 32768)) * amplitude;
       const lower = Math.min(1, Math.max(-1, low / 32768)) * amplitude;
@@ -70,21 +73,21 @@ export function Overview({ peaks, duration, items, offset, span, time, disabled,
     });
     for (const item of items) {
       if (!item.enabled) continue;
-      if (item.kind === "protect") ctx.fillStyle = "#f5a524";
-      else if (["cut", "filler", "repeat"].includes(item.kind)) ctx.fillStyle = "#e5484d";
+      if (item.kind === "protect") ctx.fillStyle = palette["--semantic-amber"];
+      else if (["cut", "filler", "repeat"].includes(item.kind)) ctx.fillStyle = palette["--semantic-red"];
       else continue;
       ctx.fillRect(x(item.start), 0, Math.max(1, x(item.end) - x(item.start)), 4);
     }
-    ctx.strokeStyle = "rgba(255,255,255,.55)";
+    ctx.strokeStyle = withAlpha(palette["--text-primary"], 0.7);
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(x(time) + 0.5, 0);
     ctx.lineTo(x(time) + 0.5, height);
     ctx.stroke();
     const view = viewportRect(offset, duration, span, width);
-    ctx.fillStyle = "rgba(76,141,255,.14)";
+    ctx.fillStyle = withAlpha(palette["--semantic-blue"], 0.14);
     ctx.fillRect(view.x, 0, view.width, height);
-    ctx.strokeStyle = "#4c8dff";
+    ctx.strokeStyle = palette["--semantic-blue"];
     ctx.strokeRect(view.x + 0.5, 0.5, Math.max(1, view.width - 1), height - 1);
   }, [peaks, duration, items, offset, span, time, width]);
   function moveTo(clientX: number) {

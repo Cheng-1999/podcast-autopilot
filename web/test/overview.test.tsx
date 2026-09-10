@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Overview, offsetFromFraction, viewportRect } from "../src/editor/Overview";
+import { paletteFor, withAlpha } from "../src/editor/canvasTokens";
 
 vi.mock("../src/i18n", () => ({
   useLocale: () => ({ locale: "en", t: (key: string) => key }),
@@ -58,5 +59,47 @@ describe("Overview canvas", () => {
     expect(canvas).not.toBeNull();
     expect(canvas!.getAttribute("aria-label")).toBe("editor.overview");
     expect(canvas!.getAttribute("role")).toBe("img");
+  });
+
+  it("moves the window from the pointer x only, ignoring y and the canvas origin", () => {
+    const offsets: number[] = [];
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root.render(<Overview peaks={[]} duration={600} items={[]} offset={0} span={60} time={0}
+      disabled={false} onOffset={value => offsets.push(value)} />));
+    const canvas = container.querySelector("canvas.editor-overview") as HTMLCanvasElement;
+    canvas.getBoundingClientRect = () => ({ left: 100, top: 40, width: 400, height: 44, right: 500, bottom: 84, x: 100, y: 40, toJSON: () => ({}) });
+    const down = (clientX: number, clientY: number) => act(() => {
+      const event = new MouseEvent("pointerdown", { bubbles: true, cancelable: true, clientX, clientY });
+      canvas.dispatchEvent(event);
+    });
+    // Middle of the strip: 300 s centred in a 60 s window.
+    down(300, 60);
+    // Same x, different y: the same offset.
+    down(300, 999);
+    // The rectangle's left edge is subtracted, so x=100 is the start.
+    down(100, 60);
+    expect(offsets[0]).toBeCloseTo(270, 6);
+    expect(offsets[1]).toBeCloseTo(270, 6);
+    expect(offsets[2]).toBe(0);
+  });
+
+});
+
+describe("canvas tokens", () => {
+  it("keeps a token colour's hue when an overlay needs alpha", () => {
+    expect(withAlpha("#4C8DFF", 0.14)).toBe("rgba(76, 141, 255, 0.14)");
+    expect(withAlpha(" #0F1216 ", 1)).toBe("rgba(15, 18, 22, 1)");
+    expect(withAlpha("var(--missing)", 0.5)).toBe("var(--missing)");
+  });
+
+  it("falls back to the token values when the document defines nothing", () => {
+    const palette = paletteFor(document.createElement("canvas"));
+    expect(palette["--surface-bg"]).toBe("#0F1216");
+    expect(palette["--semantic-red"]).toBe("#E5484D");
+    document.documentElement.style.setProperty("--semantic-red", "#123456");
+    expect(paletteFor(document.createElement("canvas"))["--semantic-red"]).toBe("#123456");
+    document.documentElement.style.removeProperty("--semantic-red");
   });
 });

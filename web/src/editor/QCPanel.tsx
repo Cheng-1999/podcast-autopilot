@@ -89,7 +89,8 @@ export function QCPanel({ id, part, disabled, editedAvailable, onSelect }: QCPan
       },
       {
         key: "dcOffset", label: t("editor.qc.dcOffset"), value: number(data.dc_offset, 3),
-        target: t("editor.qc.targetZero"), dot: dcDot, status: dcDot === "amber" ? t("editor.qc.fail") : verdict(dcDot),
+        // Amber is a warning, never a failure: the dot and the words agree.
+        target: t("editor.qc.targetZero"), dot: dcDot, status: verdict(dcDot),
       },
     ];
   }

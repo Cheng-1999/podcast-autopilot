@@ -64,3 +64,23 @@ export function enableMany(items: PlanItem[], ids: string[]): PlanItem[] {
 export function updateItem(items: PlanItem[], id: string, patch: Partial<PlanItem>): PlanItem[] {
   return items.map(row => row.id === id ? { ...row, ...patch } : row);
 }
+
+export const DEFAULT_CROSSFADE_CURVE = "tri";
+
+/** Crossfade curve stored in a plan's render block, or the apply-stage default. */
+export function crossfadeCurveOf(render: unknown): string {
+  const value = (render as { crossfade_curve?: unknown } | null | undefined)?.crossfade_curve;
+  return typeof value === "string" && value ? value : DEFAULT_CROSSFADE_CURVE;
+}
+
+export interface DraftRender { crossfadeCurve: string }
+
+/** A draft is dirty when its items or its render settings differ from the saved
+ * plan. Render settings count: the crossfade curve is exported audio, not a
+ * viewing preference, so Save, the navigation guard and the project backup all
+ * read this one rule. */
+export function isDirty(snapshot: { plan: { items: PlanItem[]; render?: unknown } } | null, items: PlanItem[], render: DraftRender): boolean {
+  if (!snapshot) return false;
+  if (JSON.stringify(items) !== JSON.stringify(snapshot.plan.items)) return true;
+  return render.crossfadeCurve !== crossfadeCurveOf(snapshot.plan.render);
+}

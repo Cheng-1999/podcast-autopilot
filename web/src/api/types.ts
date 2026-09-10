@@ -118,6 +118,7 @@ export interface PlanItem {
   gain_db?: number | null;
   fade_in_s?: number | null;
   fade_out_s?: number | null;
+  confidence?: number | null;
 }
 
 export interface PlanSource {

@@ -47,6 +47,10 @@ function fire(element: Element, type: string, init: MouseEventInit = {}) {
   act(() => { element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, ...init })); });
 }
 
+function key(element: Element, name: string, init: KeyboardEventInit = {}) {
+  act(() => { element.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true, ...init })); });
+}
+
 afterEach(() => {
   act(() => root?.unmount());
   container?.remove();
@@ -101,8 +105,47 @@ describe("EditorTranscript", () => {
     expect(seek).toHaveBeenCalledWith(0);
     expect(select).toHaveBeenLastCalledWith({ start: 0, end: 0.5 });
     expect(selectItem).toHaveBeenCalledWith("cut-1");
+    // An unmarked word releases the inspector instead of leaving it pinned.
     fire(words()[3], "pointerdown");
-    expect(selectItem).toHaveBeenCalledTimes(1);
+    expect(selectItem).toHaveBeenLastCalledWith(null);
+  });
+
+  it("keeps the global word index while a search filters the transcript", () => {
+    const seek = vi.fn(), select = vi.fn(), selectItem = vi.fn();
+    render(<EditorTranscript segments={segments} items={items} currentTime={0} disabled={false}
+      onSeek={seek} onSelect={select} onSelectItem={selectItem} />);
+    const search = container.querySelector("input")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(search, "second");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const visible = words();
+    expect(visible).toHaveLength(4);
+    // The first visible word is unit 4 ("um"), not unit 0: its time and its
+    // mark both come from the second segment.
+    fire(visible[0], "pointerdown");
+    expect(select).toHaveBeenLastCalledWith({ start: 3, end: 3.4 });
+    expect(selectItem).toHaveBeenLastCalledWith("filler-1");
+    expect(visible[0].className).toContain("tx-proposal");
+    fire(visible[2], "pointerdown");
+    expect(select).toHaveBeenLastCalledWith({ start: 3.8, end: 4.6 });
+    expect(seek).toHaveBeenLastCalledWith(3.8);
+  });
+
+  it("selects and extends word ranges from the keyboard", () => {
+    const seek = vi.fn(), select = vi.fn(), selectItem = vi.fn();
+    render(<EditorTranscript segments={segments} items={items} currentTime={0} disabled={false}
+      onSeek={seek} onSelect={select} onSelectItem={selectItem} />);
+    const spans = words();
+    expect(spans[0].getAttribute("tabindex")).toBe("0");
+    expect(spans[0].getAttribute("role")).toBe("button");
+    key(spans[1], "Enter");
+    expect(select).toHaveBeenLastCalledWith({ start: 0.5, end: 1.1 });
+    expect(seek).toHaveBeenLastCalledWith(0.5);
+    key(spans[5], "Enter", { shiftKey: true });
+    expect(select).toHaveBeenLastCalledWith({ start: 0.5, end: 3.8 });
+    key(spans[3], " ");
+    expect(select).toHaveBeenLastCalledWith({ start: 1.8, end: 3 });
   });
 
   it("selects from the first to the last dragged word across segments", () => {

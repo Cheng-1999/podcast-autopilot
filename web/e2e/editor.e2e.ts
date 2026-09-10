@@ -26,7 +26,8 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   let items = [{ id: "keep", kind: "keep", start: 0, end: 60, reason: "identity", enabled: true }];
   const originalItems = structuredClone(items);
   let backedUpItems = structuredClone(items);
-  const plan = () => ({ schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels }, profile: { name: "default" }, items });
+  let renderConf: Record<string, unknown> | undefined;
+  const plan = () => ({ schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels }, profile: { name: "default" }, items, render: renderConf });
   const episode = { id: "editor-test", title: "The conversation worth keeping", episode: 1, parts: ["voice.wav"], parts_detail: [{ stem: "voice" }], status: "done", reapply_command: null };
   await page.route("**/api/**", async route => {
     const path = new URL(route.request().url()).pathname;
@@ -59,7 +60,7 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
         saves++;
         const draft = route.request().postDataJSON();
         if (draft.revision !== revision) return route.fulfill({ status: 409, json: { detail: "The plan changed in another session. Reload before saving." } });
-        items = draft.items; revision += "x";
+        items = draft.items; renderConf = draft.render; revision += "x";
       }
       return route.fulfill({ json: { plan: plan(), revision } });
     }
@@ -211,6 +212,19 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.locator(".editor-status")).toContainText("Plan saved");
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem("autopilot.editor.draft:editor-test:voice"))).toBeNull();
+  // The crossfade curve is exported audio: changing it alone is an unsaved
+  // change, is recoverable, and Save persists it.
+  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+  await page.getByLabel("Crossfade curve", { exact: true }).selectOption("qsin");
+  await expect(page.locator(".editor-status")).toContainText("Unsaved");
+  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+  await expect.poll(() => page.evaluate(() => {
+    const raw = sessionStorage.getItem("autopilot.editor.draft:editor-test:voice");
+    return raw ? JSON.parse(raw).render?.crossfade_curve : null;
+  })).toBe("qsin");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByLabel("Crossfade curve", { exact: true })).toHaveValue("qsin");
+  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
   const savesBeforeRestore = saves;
   await tab("Versions").click();
   await page.locator("summary").filter({ hasText: /^Saved versions$/ }).click();
@@ -292,6 +306,7 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
   let items: Array<Record<string, unknown>> = [keep, filler];
   let saves = 0;
   let runs = 0;
+  let declined: string[] = [];
   const plan = () => ({ schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels: 1 }, profile: { name: "default" }, items });
   const episode = { id: "queue-test", title: "Tiered decisions", episode: 1, parts: ["voice.wav"], parts_detail: [{ stem: "voice" }], status: "done", reapply_command: null };
   const record = {
@@ -316,21 +331,39 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
     if (path === "/api/episodes") return route.fulfill({ json: [episode] });
     if (path === "/api/episodes/queue-test") return route.fulfill({ json: episode });
     if (path === "/api/ai-suggest/status") return route.fulfill({ json: { profile: "default", profile_config_found: true, configured: true, executable_available: true, reasons: [] } });
+    if (path.endsWith("/editor/autopilot/declined")) {
+      const body = route.request().postDataJSON();
+      if (body.revision !== revision) return route.fulfill({ status: 409, body: "The plan changed in another session." });
+      declined = body.declined;
+      return route.fulfill({ json: { ...record, declined } });
+    }
     if (path.endsWith("/editor/autopilot")) {
       if (route.request().method() !== "POST") return route.fulfill({ status: 404, body: "not found" });
       runs++;
       expect(route.request().postDataJSON()).toEqual({ revision, profile: "default", run_ai: false });
       items = [keep, filler, aiCut];
-      return route.fulfill({ json: { plan: plan(), revision, autopilot: record } });
+      return route.fulfill({ json: { plan: plan(), revision, autopilot: { ...record, declined } } });
     }
     if (path.endsWith("/qc")) return route.fulfill({ json: qcReport });
-    if (path.endsWith("/peaks")) return route.fulfill({ json: { start: 0, end: 60, peaks: Array.from({ length: 600 }, (_, i) => [-6000 - (i % 13) * 900, 5000 + (i % 19) * 850]), buckets: 600 } });
+    if (path.endsWith("/peaks")) {
+      const query = new URL(route.request().url()).searchParams;
+      return route.fulfill({ json: { start: Number(query.get("start")), end: Number(query.get("end")), peaks: Array.from({ length: 600 }, (_, i) => [-6000 - (i % 13) * 900, 5000 + (i % 19) * 850]), buckets: 600 } });
+    }
     if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [{ id: 1, start: 0, end: 60, text: "One long take.", words: words([["One", 0, 12.4], ["long", 12.4, 20], ["take.", 20, 60]]) }] } });
     if (path.endsWith("/editor")) {
       if (route.request().method() === "PUT") saves++;
       return route.fulfill({ json: { plan: plan(), revision } });
     }
-    if (path.includes("/media/")) return route.fulfill({ contentType: "audio/wav", body: wav(60) });
+    if (path.includes("/media/")) {
+      // Range support: without it the detail waveform never loads and the
+      // screenshot below would only ever show the retry message.
+      const bytes = wav(60), requestRange = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers()["range"] ?? "");
+      if (requestRange) {
+        const start = Number(requestRange[1]), end = Math.min(bytes.length - 1, requestRange[2] ? Number(requestRange[2]) : bytes.length - 1);
+        return route.fulfill({ status: 206, headers: { "Content-Range": `bytes ${start}-${end}/${bytes.length}` }, contentType: "audio/wav", body: bytes.subarray(start, end + 1) });
+      }
+      return route.fulfill({ contentType: "audio/wav", body: bytes });
+    }
     return route.fulfill({ status: 404, body: "not found" });
   });
   await page.goto("/episodes/queue-test/editor");
@@ -340,12 +373,34 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
   // A proposal with no autopilot record is queued for review with parsed confidence.
   await expect(page.locator('[data-tier="review"] .queue-row')).toHaveCount(1);
   await expect(page.locator('[data-item="filler-0001"]')).toContainText("0.91");
+  // The transport is custom: no native player, one clock, a play button that plays.
+  expect(await page.locator(".editor-transport audio").evaluate((audio: HTMLAudioElement) => audio.controls)).toBe(false);
+  await expect(page.locator(".transport-clock")).toHaveText("00:00.0 / 01:00.0");
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  await expect.poll(() => page.locator("audio").first().evaluate((audio: HTMLAudioElement) => audio.paused)).toBe(false);
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect.poll(() => page.locator("audio").first().evaluate((audio: HTMLAudioElement) => audio.paused)).toBe(true);
+  await expect(page.getByText("Detailed waveform ·", { exact: false })).toBeVisible();
+  // An empty tier group is not rendered at all.
+  await expect(page.locator('[data-tier="rejected"]')).toHaveCount(0);
+  // The run rewrites the plan on disk, so it always confirms first.
+  page.once("dialog", dialog => dialog.accept());
   await page.getByRole("button", { name: "Run autopilot", exact: true }).click();
   await expect(page.locator('[data-tier="auto"] .queue-row')).toHaveCount(1);
   await expect(page.locator('[data-tier="review"] .queue-row')).toHaveCount(1);
   await expect(page.getByText("Review disputed — listen before accepting", { exact: true })).toBeVisible();
   expect(runs).toBe(1);
   await expect(page.locator(".editor-items .editor-item")).toHaveCount(2);
+  // Skip is a durable no: written to the project, and Accept all auto respects it.
+  await page.locator('[data-item="filler-0001"]').getByRole("button", { name: "Skip", exact: true }).click();
+  await expect(page.locator('[data-item="filler-0001"]')).toHaveCount(0);
+  await expect.poll(() => declined).toEqual(["filler-0001"]);
+  await expect(page.getByRole("button", { name: "Accept all auto", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "Show skipped", exact: true }).click();
+  await expect(page.locator('[data-item="filler-0001"]')).toContainText("Declined");
+  await page.locator('[data-item="filler-0001"]').getByRole("button", { name: "Undecline", exact: true }).click();
+  await expect.poll(() => declined).toEqual([]);
+  await expect(page.getByRole("button", { name: "Accept all auto", exact: true })).toBeEnabled();
   await page.getByRole("button", { name: "Accept all auto", exact: true }).click();
   await expect(page.locator('[data-item="filler-0001"]')).toContainText("Accepted");
   await page.locator('[data-item="ai-0001"]').getByRole("button", { name: "Accept", exact: true }).click();

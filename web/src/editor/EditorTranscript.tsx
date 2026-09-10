@@ -62,7 +62,9 @@ interface Props {
   disabled: boolean;
   onSeek: (time: number) => void;
   onSelect: (range: Selection) => void;
-  onSelectItem: (itemId: string) => void;
+  /** null when the picked words carry no edit, so the inspector never stays
+   * pinned to an item the selection has moved away from. */
+  onSelectItem: (itemId: string | null) => void;
 }
 
 /** Transcript-driven editing: read the words, select them, cut what you read. */
@@ -111,8 +113,7 @@ export function EditorTranscript({ segments, items, currentTime, disabled, onSee
     if (!extend) anchor.current = index;
     onSelect(range);
     if (!extend) onSeek(units[index].start);
-    const mark = marks[index];
-    if (!extend && mark?.itemId) onSelectItem(mark.itemId);
+    if (!extend) onSelectItem(marks[index]?.itemId ?? null);
   }
 
   return <div className="editor-transcript-pane">
@@ -140,10 +141,19 @@ export function EditorTranscript({ segments, items, currentTime, disabled, onSee
             const active = index === activeIndex;
             return <span key={index} data-unit={index} ref={active ? activeRef : undefined}
               className={`tx-word${mark.className ? ` ${mark.className}` : ""}${active ? " tx-active" : ""}`}
+              role="button" tabIndex={disabled ? -1 : 0}
               onPointerDown={event => {
                 if (disabled) return;
                 event.preventDefault();
                 dragging.current = true;
+                pick(index, event.shiftKey);
+              }}
+              onKeyDown={event => {
+                // Enter or Space picks the word; Shift+Enter extends from the
+                // anchor. stopPropagation keeps Space off the transport.
+                if (disabled || (event.key !== "Enter" && event.key !== " ")) return;
+                event.preventDefault();
+                event.stopPropagation();
                 pick(index, event.shiftKey);
               }}>{unit.text}{unit.text.endsWith(" ") ? "" : " "}</span>;
           })}

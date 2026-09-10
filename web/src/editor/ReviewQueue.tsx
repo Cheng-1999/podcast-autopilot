@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { PlanItem } from "../api/types";
 import type { AutopilotDecision, AutopilotRecord, AutopilotRunResult, AutopilotTier } from "./autopilotApi";
-import { fetchAutopilot, isQueueCandidate, runAutopilot } from "./autopilotApi";
+import { declinedKey, fetchAutopilot, isQueueCandidate, patchDeclined, runAutopilot } from "./autopilotApi";
 import { useLocale } from "../i18n";
 import { formatDecimal, formatTimeTenths } from "../lib/format";
 import "./inspector.css";
@@ -22,15 +22,22 @@ const TIER_DOT: Record<AutopilotTier, string> = { auto: "green", review: "amber"
 const VOTES = ["approve", "reject", "abstain", "error", "unconfigured"] as const;
 
 interface QueueRow {
-  item: PlanItem;
+  /** Identity in the declined set: the plan item id, or the range key of a
+   * candidate the tier engine never put into the plan. */
+  key: string;
+  item: PlanItem | null;
   decision: AutopilotDecision | null;
   tier: AutopilotTier;
   confidence: number;
+  start: number;
+  end: number;
+  kind: string;
+  reason: string;
 }
 
 /** Same rule as the backend: explicit confidence, else parsed from the proposal reason. */
 function rowConfidence(item: PlanItem): number {
-  const explicit = (item as { confidence?: number | null }).confidence;
+  const explicit = item.confidence;
   if (typeof explicit === "number" && Number.isFinite(explicit)) return explicit;
   if (item.kind === "filler") {
     const match = /p=(\d+\.\d+)/.exec(item.reason);
@@ -54,15 +61,16 @@ function readSkipped(key: string): string[] {
 }
 
 export function ReviewQueue(props: ReviewQueueProps) {
-  const { id, part, profile, revision, items, disabled, dirty, aiReady } = props;
+  const { id, part, profile, revision, items, disabled, aiReady } = props;
   const { t, locale } = useLocale();
   const [ranRecord, setRanRecord] = useState<AutopilotRecord | null>(null);
   const [running, setRunning] = useState(false);
   const [runAi, setRunAi] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
+  const [declineError, setDeclineError] = useState<string | null>(null);
   const [showSkipped, setShowSkipped] = useState(false);
   const storageKey = `autopilot.queue.skipped:${id}:${part}`;
-  const [skipped, setSkipped] = useState<string[]>(() => readSkipped(storageKey));
+  const [localDeclined, setLocalDeclined] = useState<string[]>(() => readSkipped(storageKey));
   const [storageFailed, setStorageFailed] = useState(false);
 
   const recordQuery = useQuery({
@@ -76,23 +84,46 @@ export function ReviewQueue(props: ReviewQueueProps) {
     const seen = new Set<string>();
     const built: QueueRow[] = [];
     for (const decision of record?.decisions ?? []) {
-      const item = byId.get(decision.item_id);
-      if (!item) continue;
-      seen.add(item.id);
-      built.push({ item, decision, tier: decision.tier, confidence: decision.confidence });
+      const item = decision.item_id ? byId.get(decision.item_id) ?? null : null;
+      // A decision naming an item the draft no longer holds has nothing to act on.
+      if (decision.item_id && !item) continue;
+      if (item) seen.add(item.id);
+      built.push({
+        key: declinedKey(decision), item, decision,
+        // A candidate that never reached the plan is a rejection whatever tier
+        // the policy would otherwise have given it.
+        tier: item ? decision.tier : "rejected",
+        confidence: decision.confidence,
+        start: item?.start ?? decision.start,
+        end: item?.end ?? decision.end,
+        kind: decision.kind,
+        reason: decision.reason,
+      });
     }
     for (const item of items) {
       if (seen.has(item.id) || item.enabled || !isQueueCandidate(item)) continue;
-      built.push({ item, decision: null, tier: "review", confidence: rowConfidence(item) });
+      built.push({
+        key: item.id, item, decision: null, tier: "review", confidence: rowConfidence(item),
+        start: item.start, end: item.end, kind: item.kind, reason: item.reason,
+      });
     }
-    return built.sort((a, b) => b.confidence - a.confidence || a.item.start - b.item.start);
+    return built.sort((a, b) => b.confidence - a.confidence || a.start - b.start);
   }, [items, record]);
 
-  const visible = showSkipped ? rows : rows.filter(row => !skipped.includes(row.item.id));
-  const pendingAuto = rows.filter(row => row.tier === "auto" && !row.item.enabled).map(row => row.item.id);
+  // The project record is the durable declined set; the browser copy keeps a
+  // decline visible when the PATCH could not be written.
+  const declined = useMemo(
+    () => new Set<string>([...(record?.declined ?? []), ...localDeclined]),
+    [record, localDeclined],
+  );
+  const visible = showSkipped ? rows : rows.filter(row => !declined.has(row.key));
+  const pendingAuto = rows
+    .filter(row => row.tier === "auto" && row.item && !row.item.enabled && !declined.has(row.key))
+    .map(row => row.item!.id);
 
   async function handleRun() {
-    if (dirty && typeof window.confirm === "function" && !window.confirm(t("editor.queue.dirtyConfirm"))) return;
+    // The run replaces the plan on disk, not only the draft, so it always asks.
+    if (typeof window.confirm === "function" && !window.confirm(t("editor.queue.dirtyConfirm"))) return;
     setRunning(true);
     setRunError(null);
     try {
@@ -106,13 +137,26 @@ export function ReviewQueue(props: ReviewQueueProps) {
     }
   }
 
-  function handleSkip(itemId: string) {
-    const next = skipped.includes(itemId) ? skipped : [...skipped, itemId];
-    setSkipped(next);
+  function persist(next: string[]) {
     try {
       sessionStorage.setItem(storageKey, JSON.stringify(next));
+      setStorageFailed(false);
     } catch {
       setStorageFailed(true);
+    }
+  }
+
+  async function setDeclinedFor(key: string, next: boolean) {
+    const local = next ? [...new Set([...localDeclined, key])] : localDeclined.filter(entry => entry !== key);
+    setLocalDeclined(local);
+    persist(local);
+    setDeclineError(null);
+    const target = next ? [...new Set([...declined, key])] : [...declined].filter(entry => entry !== key);
+    try {
+      setRanRecord(await patchDeclined(id, part, revision, target));
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      setDeclineError(`${t("editor.queue.declineFailed")} ${detail}`);
     }
   }
 
@@ -156,6 +200,7 @@ export function ReviewQueue(props: ReviewQueueProps) {
 
       <p>{t("editor.queue.hint")}</p>
       {runError && <p role="alert">{runError}</p>}
+      {declineError && <p role="alert">{declineError}</p>}
       {recordQuery.isError && <p role="alert">{(recordQuery.error as Error).message}</p>}
       {loading && <p role="status">{t("editor.loading")}</p>}
 
@@ -180,6 +225,8 @@ export function ReviewQueue(props: ReviewQueueProps) {
 
       {hasBoard && TIERS.map(tier => {
         const group = visible.filter(row => row.tier === tier);
+        // An empty tier is not news; it only costs a row of height.
+        if (group.length === 0) return null;
         return (
           <div key={tier} data-tier={tier}>
             <div className="queue-group-head">
@@ -187,74 +234,95 @@ export function ReviewQueue(props: ReviewQueueProps) {
               <span className="label-caps">{t(`editor.queue.tier.${tier}`)}</span>
               <span className="mono">{t("editor.queue.groupCount", { count: group.length })}</span>
             </div>
-            {group.map(({ item, decision, confidence }) => (
-              <div className="queue-row" key={item.id} data-item={item.id}>
-                <button
-                  className="editor-range"
-                  title={t("editor.queue.selectRange")}
-                  onClick={() => props.onSelect({ start: item.start, end: item.end }, item.id)}
-                >
-                  <span className="mono">
-                    {formatTimeTenths(item.start, locale)} – {formatTimeTenths(item.end, locale)}
-                  </span>
-                  <span>{decision?.reason ?? item.reason}</span>
-                </button>
-                <span className="label-caps">{kindLabel(decision?.kind ?? item.kind)}</span>
-                <span className="queue-conf" title={t("editor.queue.confidence")}>
-                  <span className={`queue-bar${confidence < 0.5 ? " low" : ""}`}>
-                    <i style={{ width: `${Math.round(Math.min(Math.max(confidence, 0), 1) * 100)}%` }} />
-                  </span>
-                  <span className="mono">{formatDecimal(confidence, locale, 2)}</span>
-                </span>
-                {decision?.consensus && <span className="label-caps">{t(`editor.consensus.${decision.consensus}`)}</span>}
-                <button
-                  className="dense-btn"
-                  aria-label={t("editor.queue.auditionCutLabel")}
-                  disabled={disabled}
-                  onClick={() => props.onAudition("cut", item.id)}
-                >
-                  {t("editor.queue.auditionCut")}
-                </button>
-                <button
-                  className="dense-btn"
-                  aria-label={t("editor.queue.auditionOriginalLabel")}
-                  disabled={disabled}
-                  onClick={() => props.onAudition("original", item.id)}
-                >
-                  {t("editor.queue.auditionOriginal")}
-                </button>
-                {item.enabled ? (
-                  <span className="label-caps">{t("editor.queue.accepted")}</span>
-                ) : (
-                  <button className="dense-btn primary" disabled={disabled} onClick={() => props.onToggle(item.id)}>
-                    {t("editor.queue.accept")}
+            {group.map(row => {
+              const { item, decision } = row;
+              const reviews = decision?.reviews ?? [];
+              const isDeclined = declined.has(row.key);
+              return (
+                <div className="queue-row" key={row.key} data-item={item?.id ?? row.key}>
+                  <button
+                    className="editor-range mono"
+                    title={t("editor.queue.selectRange")}
+                    onClick={() => props.onSelect({ start: row.start, end: row.end }, item?.id)}
+                  >
+                    {formatTimeTenths(row.start, locale)} – {formatTimeTenths(row.end, locale)}
                   </button>
-                )}
-                <button className="dense-btn" disabled={disabled} onClick={() => handleSkip(item.id)}>
-                  {t("editor.queue.skip")}
-                </button>
-                {decision && decision.rules.length > 0 && (
-                  <span className="queue-meta">{t("editor.queue.rules")}: {decision.rules.join(" · ")}</span>
-                )}
-                {!decision && <span className="queue-meta">{t("editor.queue.noDecision")}</span>}
-                {decision?.reviews && decision.reviews.length > 0 && (
-                  <details>
-                    <summary>{t("editor.queue.votes")}</summary>
-                    <p>{t("editor.reviewAdvisory")}</p>
-                    {decision.reviews.map(review => (
+                  <span className="label-caps queue-kind">{kindLabel(row.kind)}</span>
+                  <span className="queue-reason" title={row.reason}>{row.reason}</span>
+                  <span className="queue-conf" title={t("editor.queue.confidence")}>
+                    <span className={`queue-bar${row.confidence < 0.5 ? " low" : ""}`}>
+                      <i style={{ width: `${Math.round(Math.min(Math.max(row.confidence, 0), 1) * 100)}%` }} />
+                    </span>
+                    <span className="mono">{formatDecimal(row.confidence, locale, 2)}</span>
+                  </span>
+                  <span className="queue-consensus">
+                    {decision?.consensus && (
+                      <span className={`queue-badge ${decision.consensus}`} title={t(`editor.consensus.${decision.consensus}`)}>{t(`editor.consensus.${decision.consensus}`)}</span>
+                    )}
+                  </span>
+                  <span className="queue-actions">
+                    {isDeclined ? (
+                      <>
+                        <span className="queue-state">{t("editor.queue.declined")}</span>
+                        <button className="dense-btn wide" disabled={disabled} onClick={() => void setDeclinedFor(row.key, false)}>
+                          {t("editor.queue.undecline")}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {item && (
+                          <>
+                            <button
+                              className="dense-btn narrow"
+                              aria-label={t("editor.queue.auditionCutLabel")}
+                              disabled={disabled}
+                              onClick={() => props.onAudition("cut", item.id)}
+                            >
+                              {t("editor.queue.auditionCut")}
+                            </button>
+                            <button
+                              className="dense-btn narrow"
+                              aria-label={t("editor.queue.auditionOriginalLabel")}
+                              disabled={disabled}
+                              onClick={() => props.onAudition("original", item.id)}
+                            >
+                              {t("editor.queue.auditionOriginal")}
+                            </button>
+                            {item.enabled ? (
+                              <span className="queue-state">{t("editor.queue.accepted")}</span>
+                            ) : (
+                              <button className="dense-btn primary" disabled={disabled} onClick={() => props.onToggle(item.id)}>
+                                {t("editor.queue.accept")}
+                              </button>
+                            )}
+                          </>
+                        )}
+                        <button className="dense-btn" disabled={disabled} onClick={() => void setDeclinedFor(row.key, true)}>
+                          {t("editor.queue.skip")}
+                        </button>
+                      </>
+                    )}
+                  </span>
+                  <details className="queue-why">
+                    <summary>{reviews.length > 0 ? t("editor.queue.votes") : t("editor.queue.rules")}</summary>
+                    {!item && <p>{t("editor.queue.notInPlan")}</p>}
+                    {decision && decision.rules.length > 0 && <p>{t("editor.queue.rules")}: {decision.rules.join(" · ")}</p>}
+                    {!decision && <p>{t("editor.queue.noDecision")}</p>}
+                    {reviews.length > 0 && <p>{t("editor.reviewAdvisory")}</p>}
+                    {reviews.map(review => (
                       <p key={review.provider}>{review.provider}: {voteLabel(review.decision)} · {review.reason}</p>
                     ))}
                   </details>
-                )}
-              </div>
-            ))}
+                </div>
+              );
+            })}
           </div>
         );
       })}
 
-      {skipped.length > 0 && (
+      {declined.size > 0 && (
         <div className="queue-meta">
-          <span>{t("editor.queue.skipped", { count: skipped.length })}</span>
+          <span>{t("editor.queue.skipped", { count: declined.size })}</span>
           <button className="dense-btn" onClick={() => setShowSkipped(!showSkipped)}>
             {t(showSkipped ? "editor.queue.hideSkipped" : "editor.queue.showSkipped")}
           </button>

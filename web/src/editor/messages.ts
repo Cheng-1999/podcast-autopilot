@@ -110,6 +110,13 @@ export const editorEn = {
   "editor.crossfadeCurveEsin": "Exponential (esin)",
   "editor.crossfadeCurveLog": "Logarithmic (log)",
   "editor.crossfadeCurveHsin": "Half-sine (hsin)",
+  "editor.play": "Play",
+  "editor.pause": "Pause",
+  "editor.playhead": "Playhead position",
+  "editor.shortcutIn": "Selection start at playhead",
+  "editor.shortcutOut": "Selection end at playhead",
+  "editor.shortcutAuditionCut": "Audition cut",
+  "editor.shortcutAuditionOriginal": "Audition original",
 };
 
 type EditorMessages = { [K in keyof typeof editorEn]: string };
@@ -226,6 +233,13 @@ export const editorZhTW: EditorMessages = {
   "editor.crossfadeCurveEsin": "指數 (esin)",
   "editor.crossfadeCurveLog": "對數 (log)",
   "editor.crossfadeCurveHsin": "半正弦 (hsin)",
+  "editor.play": "播放",
+  "editor.pause": "暫停",
+  "editor.playhead": "播放頭位置",
+  "editor.shortcutIn": "以播放頭設定選取起點",
+  "editor.shortcutOut": "以播放頭設定選取終點",
+  "editor.shortcutAuditionCut": "試聽剪除後",
+  "editor.shortcutAuditionOriginal": "試聽原始",
 };
 
 export const editorZhCN: EditorMessages = {
@@ -338,6 +352,13 @@ export const editorZhCN: EditorMessages = {
   "editor.crossfadeCurveEsin": "指数 (esin)",
   "editor.crossfadeCurveLog": "对数 (log)",
   "editor.crossfadeCurveHsin": "半正弦 (hsin)",
+  "editor.play": "播放",
+  "editor.pause": "暂停",
+  "editor.playhead": "播放头位置",
+  "editor.shortcutIn": "以播放头设定选取起点",
+  "editor.shortcutOut": "以播放头设定选取终点",
+  "editor.shortcutAuditionCut": "试听剪除后",
+  "editor.shortcutAuditionOriginal": "试听原始",
 };
 
 export const editorJa: EditorMessages = {
@@ -450,6 +471,13 @@ export const editorJa: EditorMessages = {
   "editor.crossfadeCurveEsin": "指数 (esin)",
   "editor.crossfadeCurveLog": "対数 (log)",
   "editor.crossfadeCurveHsin": "半正弦波 (hsin)",
+  "editor.play": "再生",
+  "editor.pause": "一時停止",
+  "editor.playhead": "再生ヘッド位置",
+  "editor.shortcutIn": "再生ヘッドで選択開始",
+  "editor.shortcutOut": "再生ヘッドで選択終了",
+  "editor.shortcutAuditionCut": "カットを試聴",
+  "editor.shortcutAuditionOriginal": "元音声を試聴",
 };
 
 export const editorKo: EditorMessages = {
@@ -562,6 +590,13 @@ export const editorKo: EditorMessages = {
   "editor.crossfadeCurveEsin": "지수 (esin)",
   "editor.crossfadeCurveLog": "로그 (log)",
   "editor.crossfadeCurveHsin": "반사인파 (hsin)",
+  "editor.play": "재생",
+  "editor.pause": "일시정지",
+  "editor.playhead": "재생 헤드 위치",
+  "editor.shortcutIn": "재생 헤드를 선택 시작으로",
+  "editor.shortcutOut": "재생 헤드를 선택 끝으로",
+  "editor.shortcutAuditionCut": "잘라낸 부분 미리 듣기",
+  "editor.shortcutAuditionOriginal": "원본 미리 듣기",
 };
 
 export const editorEs: EditorMessages = {
@@ -694,4 +729,11 @@ export const editorEs: EditorMessages = {
   "editor.crossfadeCurveEsin": "Exponencial (esin)",
   "editor.crossfadeCurveLog": "Logarítmica (log)",
   "editor.crossfadeCurveHsin": "Semisenoidal (hsin)",
+  "editor.play": "Reproducir",
+  "editor.pause": "Pausar",
+  "editor.playhead": "Posición del cursor de reproducción",
+  "editor.shortcutIn": "Inicio de selección en el cursor",
+  "editor.shortcutOut": "Fin de selección en el cursor",
+  "editor.shortcutAuditionCut": "Escuchar el corte",
+  "editor.shortcutAuditionOriginal": "Escuchar el original",
 };

@@ -9,7 +9,7 @@ import { loadEditor, saveEditor, renderPreview, loadSavedVersion, backupProjectD
 import { SavedVersions } from "./SavedVersions";
 import { AIReviewHistory } from "./AIReviewHistory";
 import { ChannelMonitor, type MonitorMode } from "./channelMonitor";
-import { change, undo, redo, cutSelection, enableMany, protectSelection, toggleEdit, updateItem, type History, type Selection } from "./draft";
+import { change, crossfadeCurveOf, isDirty, undo, redo, cutSelection, enableMany, protectSelection, toggleEdit, updateItem, type History, type Selection } from "./draft";
 import { Timeline } from "./Timeline";
 import { Overview } from "./Overview";
 import { EditorTranscript } from "./EditorTranscript";
@@ -29,17 +29,21 @@ export function AudioEditorPage() {
   const parts = episode?.parts_detail?.map(p => p.stem) ?? episode?.parts.map(p => p.replace(/\.[^.]+$/, "")) ?? [];
   const active = parts.includes(part) ? part : parts[0] ?? "";
   const exported = Boolean(episode?.parts_detail?.find(detail => detail.stem === active)?.loudness_after);
+  // One header row: identity on the left, part on the right, draft actions last.
+  const identity = <>
+    <div className="editor-title">
+      <button className="dense-btn" onClick={() => { if (guard.current()) navigate(`/episodes/${id}`); }}>{t("nav.back")}</button>
+      <h1>{t("editor.title")}</h1><span>{episode?.title}</span>
+    </div>
+    <select aria-label={t("editor.title")} value={active} onChange={event => { if (guard.current()) setPart(event.target.value); }}>
+      {parts.map(stem => <option key={stem}>{stem}</option>)}
+    </select>
+  </>;
   return <section className="audio-editor">
-    <header className="editor-header">
-      <div><button className="dense-btn" onClick={() => { if (guard.current()) navigate(`/episodes/${id}`); }}>{t("nav.back")}</button>
-        <h1>{t("editor.title")}</h1><span>{episode?.title}</span></div>
-      <select aria-label={t("editor.title")} value={active} onChange={event => { if (guard.current()) setPart(event.target.value); }}>
-        {parts.map(stem => <option key={stem}>{stem}</option>)}
-      </select>
-    </header>
     {error && <p role="alert">{error.message}</p>}
-    {!episode ? <p>{t("editor.loading")}</p> : !active ? <p>{t("editor.prepare")}</p> :
-      <EditorSession key={`${id}/${active}`} id={id} part={active} reapply={episode.reapply_command} exported={exported} setGuard={fn => { guard.current = fn; }} />}
+    {!episode ? <><header className="editor-header">{identity}</header><p>{t("editor.loading")}</p></> :
+      !active ? <><header className="editor-header">{identity}</header><p>{t("editor.prepare")}</p></> :
+        <EditorSession key={`${id}/${active}`} id={id} part={active} reapply={episode.reapply_command} exported={exported} identity={identity} setGuard={fn => { guard.current = fn; }} />}
   </section>;
 }
 
@@ -54,7 +58,7 @@ function storedTab(): Tab {
   } catch { return "queue"; }
 }
 
-function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; part: string; reapply: string | null; exported: boolean; setGuard: (fn: () => boolean) => void }) {
+function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id: string; part: string; reapply: string | null; exported: boolean; identity: ReactNode; setGuard: (fn: () => boolean) => void }) {
   const { t, locale } = useLocale();
   const navigate = useNavigate();
   const [snapshot, setSnapshot] = useState<EditorSnapshot | null>(null);
@@ -83,6 +87,7 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
   const [auditionUrl, setAuditionUrl] = useState<string | null>(null);
   const auditionAudio = useRef<HTMLAudioElement>(null);
   const [crossfadeCurve, setCrossfadeCurve] = useState<string>("tri");
+  const [playing, setPlaying] = useState(false);
   useEffect(() => () => { if (auditionUrl) URL.revokeObjectURL(auditionUrl); }, [auditionUrl]);
   const audio = useRef<HTMLAudioElement>(null);
   const monitor = useRef<ChannelMonitor | null>(null);
@@ -94,6 +99,9 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
   const mounted = useRef(true);
   const loadingGeneration = useRef(0);
   const initializedView = useRef(false);
+  // An autopilot run leaves the pre-run recovery draft in place: Undo is the
+  // in-app way back, and the stored draft is the way back after a crash.
+  const keepDraft = useRef(false);
   const { data: peaks, error: peaksError } = useQuery({ queryKey: ["peaks", id, part], queryFn: () => fetchPeaks(id, part) });
   const { data: transcript } = useQuery({ queryKey: ["transcript", id, part], queryFn: () => fetchTranscript(id, part) });
   const profileName = snapshot?.plan.profile.name ?? "";
@@ -101,9 +109,12 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
   const aiStatus = useQuery({ queryKey: ["ai-suggest-status", profileName], queryFn: () => fetchAiSuggestStatus(profileName), enabled: profileName !== "" });
   const aiReady = Boolean(aiStatus.data?.configured && aiStatus.data.executable_available);
   const itemsKey = JSON.stringify(history.present);
-  const backupIdentity = JSON.stringify([snapshot?.revision, itemsKey]);
+  const backupIdentity = JSON.stringify([snapshot?.revision, itemsKey, crossfadeCurve]);
   const backupStatus = projectBackupItems === backupIdentity ? projectBackup : "pending";
-  const dirty = snapshot !== null && itemsKey !== JSON.stringify(snapshot.plan.items);
+  // The crossfade curve is exported audio, not a viewing preference: it counts
+  // as an unsaved change everywhere items do.
+  const dirty = isDirty(snapshot, history.present, { crossfadeCurve });
+  const renderConf = () => ({ ...((snapshot?.plan.render as Record<string, unknown>) ?? {}), crossfade_curve: crossfadeCurve });
   const backupPending = recovery !== null || unreadableBackup !== null;
   const stale = preview !== null && preview.items !== itemsKey;
   const duration = snapshot?.plan.source.duration ?? 0;
@@ -114,12 +125,12 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
     const timer = window.setTimeout(() => {
       setProjectBackupItems(backupIdentity);
       setProjectBackup("pending");
-      void backupProjectDraft(id, part, snapshot.revision, history.present)
+      void backupProjectDraft(id, part, snapshot.revision, history.present, { ...((snapshot.plan.render as Record<string, unknown>) ?? {}), crossfade_curve: crossfadeCurve })
         .then(() => { if (!cancelled) setProjectBackup("saved"); })
         .catch(err => { if (!cancelled) { setProjectBackup("failed"); setProjectBackupError((err as Error).message); } });
     }, 1500);
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [id, part, snapshot, history.present, backupIdentity, dirty, backupPending, busy, storageAttempt]);
+  }, [id, part, snapshot, history.present, backupIdentity, crossfadeCurve, dirty, backupPending, busy, storageAttempt]);
   const validRange = Number.isFinite(selection.start) && Number.isFinite(selection.end) && selection.start >= 0 && selection.end <= duration && selection.end - selection.start >= 0.01;
   const reload = useCallback(async (offerRecovery = true) => {
     const generation = ++loadingGeneration.current;
@@ -128,8 +139,8 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
       const result = await loadEditor(id, part);
       if (!mounted.current || generation !== loadingGeneration.current) return;
       setSnapshot(result); setHistory({ past: [], present: result.plan.items, future: [] }); setSaved(false);
-      const renderConf = result.plan.render as { crossfade_curve?: string } | undefined;
-      if (renderConf?.crossfade_curve) setCrossfadeCurve(renderConf.crossfade_curve);
+      setCrossfadeCurve(crossfadeCurveOf(result.plan.render));
+      keepDraft.current = false;
       if (!initializedView.current) {
         initializedView.current = true;
         if (result.plan.source.duration > 10) setZoom(result.plan.source.duration / 10);
@@ -153,14 +164,15 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
     if (!snapshot || backupPending) return;
     try {
       if (dirty) {
-        const data: StoredDraft = { version: 1, revision: snapshot.revision, sourceHash: snapshot.plan.source.sha256, items: history.present };
+        keepDraft.current = false;
+        const data: StoredDraft = { version: 1, revision: snapshot.revision, sourceHash: snapshot.plan.source.sha256, items: history.present, render: { crossfade_curve: crossfadeCurve } };
         const raw = JSON.stringify(data);
         if (raw.length > 4_000_000) throw new Error("Draft storage limit reached");
         sessionStorage.setItem(draftKey(id, part), raw);
-      } else sessionStorage.removeItem(draftKey(id, part));
+      } else if (!keepDraft.current) sessionStorage.removeItem(draftKey(id, part));
       setStorageFailed(false);
     } catch { setStorageFailed(true); }
-  }, [snapshot, history.present, dirty, backupPending, id, part, storageAttempt]);
+  }, [snapshot, history.present, crossfadeCurve, dirty, backupPending, id, part, storageAttempt]);
   useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
   useEffect(() => {
     const check = () => !busy && (!dirty || window.confirm(t("review.leaveConfirm")));
@@ -181,6 +193,12 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
     if (audio.current) audio.current.currentTime = value;
     setTime(value);
   }
+  /** Every manual way of moving the selection releases the pinned item, so the
+   * inspector row and its clip gain always describe what is selected now. */
+  function selectRange(range: Selection) {
+    setSelection(range);
+    setSelectedItemId(null);
+  }
   function focusRange(range: Selection, itemId?: string) {
     setSelection(range);
     setSelectedItemId(itemId ?? null);
@@ -200,6 +218,11 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
     if (!audio.current) return;
     editedAudio.current?.pause();
     try { await audio.current.play(); } catch (err) { setError((err as Error).message); }
+  }
+  function togglePlayback() {
+    stopAt.current = null;
+    if (audio.current?.paused) void playSource();
+    else audio.current?.pause();
   }
   async function handleAudition(mode: "cut" | "original", cutId?: string) {
     if (!snapshot || busy || auditioning !== null) return;
@@ -246,6 +269,7 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
       else if (event.key === "[" || event.key === "]") {
         event.preventDefault();
         const at = latest.current.time;
+        setSelectedItemId(null);
         setSelection(current => event.key === "[" ? { start: at, end: Math.max(at, current.end) } : { start: Math.min(current.start, at), end: at });
       } else if (event.shiftKey && (event.key === "A" || event.key === "B")) {
         event.preventDefault();
@@ -262,10 +286,11 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
     if (!snapshot || busy || backupPending) return;
     setBusy(true); setError("");
     try {
-      const renderConf = { ...((snapshot.plan.render as Record<string, unknown>) ?? {}), crossfade_curve: crossfadeCurve };
-      const result = await saveEditor(id, part, snapshot.revision, history.present, renderConf);
-      // The echoed canonical items make dirty=false, clearing the backup effect.
-      setSnapshot(result); setSaved(true);
+      const result = await saveEditor(id, part, snapshot.revision, history.present, renderConf());
+      // The echoed canonical items and render settings make dirty=false,
+      // clearing the backup effect.
+      keepDraft.current = false;
+      setSnapshot(result); setCrossfadeCurve(crossfadeCurveOf(result.plan.render)); setSaved(true);
       if (apply) { await runEpisode(id, parseReapplyOptions(reapply)); navigate(`/episodes/${id}`); }
     } catch (err) { setError((err as Error).message); }
     finally { if (mounted.current) setBusy(false); }
@@ -274,8 +299,7 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
     if (!snapshot || busy) return;
     setBusy(true); setRendering(true); setError(""); audio.current?.pause(); editedAudio.current?.pause(); auditionAudio.current?.pause();
     try {
-      const renderConf = { ...((snapshot.plan.render as Record<string, unknown>) ?? {}), crossfade_curve: crossfadeCurve };
-      const blob = await renderPreview(id, part, snapshot.revision, history.present, renderConf);
+      const blob = await renderPreview(id, part, snapshot.revision, history.present, renderConf());
       if (mounted.current) setPreview({ url: URL.createObjectURL(blob), items: itemsKey });
     } catch (err) { if (mounted.current) setError((err as Error).message); }
     finally { if (mounted.current) { setBusy(false); setRendering(false); } }
@@ -290,16 +314,47 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
   const selectedItem = selectedItemId ? history.present.find(it => it.id === selectedItemId) : undefined;
   const matchedItem = selectedItem ?? (validRange ? (history.present.find(it => Math.abs(it.start - selection.start) < 0.01 && Math.abs(it.end - selection.end) < 0.01) ?? history.present.find(it => it.kind === "keep" && it.start <= selection.start && it.end >= selection.end)) : undefined);
   const editable = ["cut", "filler", "repeat", "protect"];
+  const played = duration > 0 ? Math.max(0, Math.min(100, time / duration * 100)) : 0;
+  const shortcuts: Array<[string, string]> = [
+    ["Space", `${t("editor.play")} / ${t("editor.pause")}`],
+    ["Ctrl+Z", t("editor.undo")],
+    ["Ctrl+Shift+Z", t("editor.redo")],
+    ["Del", t("editor.cut")],
+    ["[", t("editor.shortcutIn")],
+    ["]", t("editor.shortcutOut")],
+    ["Shift+A", t("editor.shortcutAuditionCut")],
+    ["Shift+B", t("editor.shortcutAuditionOriginal")],
+  ];
   const panel = (name: Tab, children: ReactNode) =>
     <div className="editor-panel" role="tabpanel" id={`editor-panel-${name}`} aria-labelledby={`editor-tab-${name}`} hidden={tab !== name} key={name}>{children}</div>;
   return <>
+    <header className="editor-header">
+      {identity}
+      <div className="editor-actions">
+        <button className="dense-btn" disabled={busy || !history.past.length} onClick={() => setHistory(undo)}>{t("editor.undo")}</button>
+        <button className="dense-btn" disabled={busy || !history.future.length} onClick={() => setHistory(redo)}>{t("editor.redo")}</button>
+        <span className="editor-status" role="status">{dirty ? t("review.unsaved") : saved ? t("editor.saved") : ""}</span>
+        {dirty && backupStatus && <span className="editor-backup" role={backupStatus === "failed" ? "alert" : "status"}>{t(`editor.projectBackup.${backupStatus}`)}{backupStatus === "failed" && ` ${projectBackupError}`}</span>}
+        {dirty && backupStatus === "failed" && <button className="dense-btn" onClick={() => setStorageAttempt(value => value + 1)}>{t("editor.retryBackup")}</button>}
+        <button className="dense-btn" disabled={busy || !snapshot || !dirty} onClick={() => void save()}>{t("common.save")}</button>
+        <button data-tour="review-reapply" className="dense-btn primary" disabled={busy || backupPending || !snapshot} onClick={() => void save(true)}>{t("editor.saveApply")}</button>
+        <button className="dense-btn" disabled={busy} onClick={() => { if ((!dirty && !backupPending) || window.confirm(t("review.leaveConfirm"))) void reload(false); }}>{t("editor.reload")}</button>
+      </div>
+    </header>
     {error && <p className="editor-error" role="alert">{error}</p>}
     {storageFailed && <div><p role="alert">{t("editor.storageFailed")}</p><button className="dense-btn" onClick={() => setStorageAttempt(value => value + 1)}>{t("editor.retryBackup")}</button></div>}
     {backupPending && snapshot && <section className="editor-surface" aria-label={t("editor.recoveryTitle")}>
       <h2>{t("editor.recoveryTitle")}</h2>
       <p>{unreadableBackup !== null ? t("editor.unreadableBackup") : recovery && canRestore(recovery, snapshot.revision, snapshot.plan.source.sha256) ? t("editor.recoveryHint") : t("editor.recoveryConflict")}</p>
       <div className="editor-toolbar">
-        <button className="dense-btn primary" disabled={busy || !recovery || !canRestore(recovery, snapshot.revision, snapshot.plan.source.sha256)} onClick={() => { if (recovery) { setHistory(change(history, recovery.items)); setRecovery(null); } }}>{t("editor.restoreDraft")}</button>
+        <button className="dense-btn primary" disabled={busy || !recovery || !canRestore(recovery, snapshot.revision, snapshot.plan.source.sha256)} onClick={() => {
+          if (!recovery) return;
+          setHistory(change(history, recovery.items));
+          // A draft written before render settings joined the draft keeps the
+          // saved plan's own curve.
+          if (recovery.render) setCrossfadeCurve(crossfadeCurveOf(recovery.render));
+          setRecovery(null);
+        }}>{t("editor.restoreDraft")}</button>
         <button className="dense-btn" onClick={() => {
           const url = URL.createObjectURL(new Blob([unreadableBackup ?? JSON.stringify(recovery, null, 2)], { type: "application/json" }));
           const link = document.createElement("a"); link.href = url; link.download = `${part}-draft.json`; link.click();
@@ -311,27 +366,23 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
         }}>{t("editor.discardDraft")}</button>
       </div>
     </section>}
-    <div className="editor-toolbar editor-actions">
-      <button className="dense-btn" disabled={busy || !history.past.length} onClick={() => setHistory(undo)}>{t("editor.undo")}</button>
-      <button className="dense-btn" disabled={busy || !history.future.length} onClick={() => setHistory(redo)}>{t("editor.redo")}</button>
-      <span className="editor-status" role="status">{dirty ? t("review.unsaved") : saved ? t("editor.saved") : ""}</span>
-      {dirty && backupStatus && <span role={backupStatus === "failed" ? "alert" : "status"}>{t(`editor.projectBackup.${backupStatus}`)}{backupStatus === "failed" && ` ${projectBackupError}`}</span>}
-      {dirty && backupStatus === "failed" && <button className="dense-btn" onClick={() => setStorageAttempt(value => value + 1)}>{t("editor.retryBackup")}</button>}
-      <button className="dense-btn" disabled={busy || !snapshot || !dirty} onClick={() => void save()}>{t("common.save")}</button>
-      <button data-tour="review-reapply" className="dense-btn primary" disabled={busy || backupPending || !snapshot} onClick={() => void save(true)}>{t("editor.saveApply")}</button>
-      <button className="dense-btn" disabled={busy} onClick={() => { if ((!dirty && !backupPending) || window.confirm(t("review.leaveConfirm"))) void reload(false); }}>{t("editor.reload")}</button>
-    </div>
     {!snapshot ? <p>{busy ? t("editor.loading") : t("editor.prepare")}</p> : <>
       <section className="editor-surface editor-stage">
         <div className="editor-toolbar editor-transport">
           <span className="label-caps">{t("editor.source")}</span>
-          <audio ref={audio} controls preload="metadata" src={mediaUrl(id, `parts/${part}/${part}.clean.wav`)}
-            onPlay={() => { editedAudio.current?.pause(); void monitor.current?.resume().catch(err => { audio.current?.pause(); setError(err.message); }); }} onError={() => setError(t("editor.audioError"))}
+          <button className="dense-btn transport-play" aria-label={playing ? t("editor.pause") : t("editor.play")}
+            disabled={busy || duration <= 0} onClick={togglePlayback}>{playing ? "❚❚" : "▶"}</button>
+          <output className="mono transport-clock">{formatTimeTenths(time, locale)} / {formatTimeTenths(duration, locale)}</output>
+          <input className="transport-seek" type="range" aria-label={t("editor.playhead")} min="0" max={duration || 1} step="0.1"
+            value={Math.min(Math.max(time, 0), duration)} disabled={busy || duration <= 0} onChange={event => seek(event.target.valueAsNumber)}
+            style={{ background: `linear-gradient(to right, var(--semantic-blue) ${played}%, var(--surface-elevated) ${played}%)` }} />
+          <audio ref={audio} preload="metadata" src={mediaUrl(id, `parts/${part}/${part}.clean.wav`)}
+            onPlay={() => { setPlaying(true); editedAudio.current?.pause(); void monitor.current?.resume().catch(err => { audio.current?.pause(); setError(err.message); }); }}
+            onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)} onError={() => setError(t("editor.audioError"))}
             onTimeUpdate={() => {
               const source = audio.current!; setTime(source.currentTime);
               if (stopAt.current !== null && source.currentTime >= stopAt.current) { source.pause(); stopAt.current = null; }
             }} />
-          <output className="mono">{formatTimeTenths(time, locale)} / {formatTimeTenths(duration, locale)}</output>
           <button className="dense-btn" disabled={!validRange || busy} onClick={() => { seek(selection.start); stopAt.current = selection.end; void playSource(); }}>{t("editor.listen")}</button>
           <label>{t("editor.window")}<select aria-label={t("editor.window")} value={zoom === 1 ? "all" : [2, 5, 10, 15, 30, 60].find(seconds => Math.abs(duration / zoom - seconds) < 0.001) ?? "custom"} onChange={event => {
             const width = event.target.value === "all" ? duration : Math.min(duration, Number(event.target.value));
@@ -345,7 +396,6 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
           <button className="dense-btn" disabled={offset <= 0 || zoom === 1} onClick={() => setOffset(Math.max(0, Math.min(offset, duration - duration / zoom) - duration / zoom))}>{t("editor.previousWindow")}</button>
           <button className="dense-btn" disabled={offset >= duration - duration / zoom || zoom === 1} onClick={() => setOffset(Math.min(duration - duration / zoom, offset + duration / zoom))}>{t("editor.nextWindow")}</button>
           <button className="dense-btn" disabled={!validRange} onClick={() => { const width = Math.min(duration, Math.max(2, (selection.end - selection.start) * 1.4)); setZoom(duration / width); setOffset(Math.max(0, selection.start - width * 0.15)); }}>{t("editor.fitSelection")}</button>
-          <label className="editor-scroll">{t("editor.position")}<input type="range" min="0" max={Math.max(0, duration - duration / zoom)} step="0.01" value={Math.min(offset, duration - duration / zoom)} onChange={e => setOffset(Number(e.target.value))} /></label>
           {snapshot.plan.source.channels === 2 && <label>{t("editor.sourceMonitor")}
             <select aria-label={t("editor.sourceMonitor")} value={monitorMode} disabled={monitorBusy} onChange={async event => {
               const mode = event.target.value as MonitorMode;
@@ -366,10 +416,12 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
         </div>
         {peaksError && <p role="alert">{peaksError.message}</p>}
         <Overview peaks={peaks?.peaks ?? []} duration={duration} items={history.present} offset={offset} span={span} time={time} disabled={busy || backupPending} onOffset={setOffset} />
-        <Timeline id={id} part={part} peaks={peaks?.peaks ?? []} duration={duration} items={history.present} selection={selection} time={time} zoom={zoom} offset={offset} disabled={busy || backupPending} label={t("editor.hint")} onSelect={setSelection} onSeek={seek} />
+        {/* The minimap is the pointer scrubber; this thin range is its keyboard equivalent. */}
+        <label className="editor-scroll">{t("editor.position")}<input type="range" min="0" max={Math.max(0, duration - duration / zoom)} step="0.01" value={Math.min(offset, duration - duration / zoom)} onChange={e => setOffset(Number(e.target.value))} /></label>
+        <Timeline id={id} part={part} peaks={peaks?.peaks ?? []} duration={duration} items={history.present} selection={selection} time={time} zoom={zoom} offset={offset} disabled={busy || backupPending} label={t("editor.hint")} onSelect={selectRange} onSeek={seek} />
         <div className="editor-toolbar editor-selection">
-          <label>{t("editor.start")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.start) ? selection.start : ""} disabled={busy} onChange={e => setSelection({ ...selection, start: e.target.valueAsNumber })} /></label>
-          <label>{t("editor.end")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.end) ? selection.end : ""} disabled={busy} onChange={e => setSelection({ ...selection, end: e.target.valueAsNumber })} /></label>
+          <label>{t("editor.start")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.start) ? selection.start : ""} disabled={busy} onChange={e => selectRange({ ...selection, start: e.target.valueAsNumber })} /></label>
+          <label>{t("editor.end")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.end) ? selection.end : ""} disabled={busy} onChange={e => selectRange({ ...selection, end: e.target.valueAsNumber })} /></label>
           <button className="dense-btn primary" disabled={!validRange || busy || backupPending} onClick={cut}>{t("editor.cut")}</button>
           <button className="dense-btn" disabled={!validRange || busy || backupPending} onClick={() => {
             try {
@@ -417,17 +469,17 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
                 setSaved(false);
               }} />
             </label>
-            <button className="dense-btn" title={t("editor.auditionCut")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("cut", matchedItem.kind === "cut" ? matchedItem.id : undefined)}>A</button>
-            <button className="dense-btn" title={t("editor.auditionOriginal")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("original", matchedItem.kind === "cut" ? matchedItem.id : undefined)}>B</button>
           </div>
         )}
         <audio ref={auditionAudio} style={{ display: "none" }} />
-        <p className="editor-shortcuts">{t("editor.shortcuts")}</p>
+        <div className="editor-shortcuts" aria-label={t("editor.shortcuts")}>
+          {shortcuts.map(([keys, label]) => <span className="shortcut-chip" key={keys}><kbd className="kbd-hint">{keys}</kbd>{label}</span>)}
+        </div>
       </section>
       <div className="editor-columns">
         <div className="editor-transcript">
           <EditorTranscript segments={transcript?.segments ?? []} items={history.present} currentTime={time} disabled={busy || backupPending}
-            onSeek={seek} onSelect={setSelection} onSelectItem={setSelectedItemId} />
+            onSeek={seek} onSelect={selectRange} onSelectItem={setSelectedItemId} />
         </div>
         <div className="editor-inspector">
           <div className="editor-tabs" role="tablist" aria-label={t("editor.inspector")}>
@@ -437,8 +489,12 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
           {panel("queue", <ReviewQueue id={id} part={part} profile={snapshot.plan.profile.name} revision={snapshot.revision} items={history.present}
             disabled={busy || backupPending} dirty={dirty} aiReady={aiReady}
             onRun={result => {
+              // One undo step back to the pre-run draft; the stored recovery
+              // draft stays until the next edit or save.
+              keepDraft.current = true;
               setSnapshot({ plan: result.plan, revision: result.revision });
-              setHistory({ past: [], present: result.plan.items, future: [] });
+              setHistory(current => change(current, result.plan.items));
+              setCrossfadeCurve(crossfadeCurveOf(result.plan.render));
               setPreview(null); setSaved(false); setError("");
             }}
             onSelect={(range, itemId) => focusRange(range, itemId)}
@@ -488,7 +544,9 @@ function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; 
             } catch (err) { if (mounted.current) setError((err as Error).message); }
             finally { if (mounted.current) setBusy(false); }
           }} />)}
-          {panel("qc", <QCPanel id={id} part={part} disabled={busy || backupPending} editedAvailable={exported || (preview !== null && !stale)}
+          {/* Check export measures the saved export on disk, so only a real
+              export enables it: a browser preview is never that file. */}
+          {panel("qc", <QCPanel id={id} part={part} disabled={busy || backupPending} editedAvailable={exported}
             onSelect={range => focusRange(range)} />)}
           {panel("preview", <section className="editor-preview">
             <div><h2>{t("editor.preview")}</h2><p>{t("editor.previewHint")}</p></div>

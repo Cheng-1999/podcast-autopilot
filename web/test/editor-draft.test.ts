@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { change, cutSelection, enableMany, protectSelection, toggleEdit, undo, redo, updateItem } from "../src/editor/draft";
+import { change, crossfadeCurveOf, cutSelection, enableMany, isDirty, protectSelection, toggleEdit, undo, redo, updateItem } from "../src/editor/draft";
 import type { PlanItem } from "../src/api/types";
 
 const keep: PlanItem = { id: "keep", kind: "keep", start: 0, end: 60, enabled: true, reason: "" };
@@ -82,6 +82,28 @@ describe("editor draft", () => {
     expect(updated[0].fade_in_s).toBe(0.1);
     expect(original[0].gain_db).toBeUndefined();
   });
+  it("reads the crossfade curve from a plan's render block, defaulting to tri", () => {
+    expect(crossfadeCurveOf({ crossfade_curve: "qsin" })).toBe("qsin");
+    expect(crossfadeCurveOf({ crossfade_ms: 12 })).toBe("tri");
+    expect(crossfadeCurveOf(undefined)).toBe("tri");
+    expect(crossfadeCurveOf(null)).toBe("tri");
+    expect(crossfadeCurveOf({ crossfade_curve: 5 })).toBe("tri");
+  });
+
+  it("counts a changed crossfade curve as an unsaved change, like a changed item", () => {
+    const snapshot = { plan: { items: [keep], render: { crossfade_ms: 12 } } };
+    expect(isDirty(snapshot, [keep], { crossfadeCurve: "tri" })).toBe(false);
+    // Render settings are exported audio, so Save, the guard and the backup
+    // must all see this as dirty.
+    expect(isDirty(snapshot, [keep], { crossfadeCurve: "qsin" })).toBe(true);
+    expect(isDirty(snapshot, [{ ...keep, end: 50 }], { crossfadeCurve: "tri" })).toBe(true);
+    // A plan that already stores qsin is clean at qsin and dirty back at tri.
+    const curved = { plan: { items: [keep], render: { crossfade_curve: "qsin" } } };
+    expect(isDirty(curved, [keep], { crossfadeCurve: "qsin" })).toBe(false);
+    expect(isDirty(curved, [keep], { crossfadeCurve: "tri" })).toBe(true);
+    expect(isDirty(null, [keep], { crossfadeCurve: "qsin" })).toBe(false);
+  });
+
   it("drops the redo branch when another edit is made", () => {
     const first = change({ past: [], present: [keep], future: [] }, []);
     expect(change(undo(first), [{ ...keep, end: 50 }]).future).toEqual([]);
