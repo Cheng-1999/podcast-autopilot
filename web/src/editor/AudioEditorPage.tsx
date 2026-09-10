@@ -67,6 +67,10 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
   const [time, setTime] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [offset, setOffset] = useState(0);
+  // One id per manual window move, plus when it happened: the playhead stops
+  // dragging the view for three seconds so page-scroll never fights the user.
+  const [viewMoveId, setViewMoveId] = useState(0);
+  const movedViewAt = useRef(0);
   const [busy, setBusy] = useState(false);
   const [rendering, setRendering] = useState(false);
   const [error, setError] = useState("");
@@ -119,6 +123,8 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
   const stale = preview !== null && preview.items !== itemsKey;
   const duration = snapshot?.plan.source.duration ?? 0;
   const span = duration / (zoom || 1) || duration;
+  const maxOffset = Math.max(0, duration - span);
+  const windowStart = Math.min(Math.max(0, offset), maxOffset);
   useEffect(() => {
     if (!snapshot || !dirty || backupPending || busy) return;
     let cancelled = false;
@@ -187,11 +193,22 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     // Per-viewer convenience only: a browser that refuses storage still switches.
     try { sessionStorage.setItem(TAB_STORAGE, next); } catch { /* ignore */ }
   }
-  function seek(value: number) {
-
+  /** Every manual way of moving the window goes through here, so the transcript
+   * can follow it and playback can leave it alone for a moment. */
+  function moveView(next: number) {
+    movedViewAt.current = Date.now();
+    setOffset(next);
+    setViewMoveId(id => id + 1);
+  }
+  /** `follow` centres the window when the new playhead is outside it: a word
+   * clicked at 03:15 must not leave the waveform showing 00:00–00:10. Callers
+   * that place the window themselves (focusRange) pass false. */
+  function seek(value: number, follow = true) {
     stopAt.current = null;
     if (audio.current) audio.current.currentTime = value;
     setTime(value);
+    if (follow && zoom > 1 && duration > 0 && (value < windowStart || value > windowStart + span))
+      setOffset(Math.max(0, Math.min(maxOffset, value - span / 2)));
   }
   /** Every manual way of moving the selection releases the pinned item, so the
    * inspector row and its clip gain always describe what is selected now. */
@@ -202,8 +219,8 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
   function focusRange(range: Selection, itemId?: string) {
     setSelection(range);
     setSelectedItemId(itemId ?? null);
-    setOffset(Math.max(0, range.start - 1));
-    seek(range.start);
+    moveView(Math.max(0, range.start - 1));
+    seek(range.start, false);
   }
   const cut = useCallback(() => {
     if (busy || backupPending) return;
@@ -380,8 +397,12 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
             onPlay={() => { setPlaying(true); editedAudio.current?.pause(); void monitor.current?.resume().catch(err => { audio.current?.pause(); setError(err.message); }); }}
             onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)} onError={() => setError(t("editor.audioError"))}
             onTimeUpdate={() => {
-              const source = audio.current!; setTime(source.currentTime);
-              if (stopAt.current !== null && source.currentTime >= stopAt.current) { source.pause(); stopAt.current = null; }
+              const source = audio.current!, at = source.currentTime; setTime(at);
+              if (stopAt.current !== null && at >= stopAt.current) { source.pause(); stopAt.current = null; return; }
+              // DAW page-scroll: the playhead reaching the edge turns the page,
+              // unless the user moved the window in the last three seconds.
+              if (source.paused || zoom <= 1 || duration <= 0 || Date.now() - movedViewAt.current < 3000) return;
+              if (at < windowStart || at >= windowStart + span) setOffset(Math.max(0, Math.min(maxOffset, at)));
             }} />
           <button className="dense-btn" disabled={!validRange || busy} onClick={() => { seek(selection.start); stopAt.current = selection.end; void playSource(); }}>{t("editor.listen")}</button>
           <label>{t("editor.window")}<select aria-label={t("editor.window")} value={zoom === 1 ? "all" : [2, 5, 10, 15, 30, 60].find(seconds => Math.abs(duration / zoom - seconds) < 0.001) ?? "custom"} onChange={event => {
@@ -393,9 +414,9 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
             {[2, 5, 10, 15, 30, 60].map(seconds => <option key={seconds} value={seconds} disabled={seconds >= duration}>{t("editor.secondsWindow", { seconds })}</option>)}
             <option value="all">{t("editor.fitAll")}</option><option value="custom" disabled>{t("editor.customWindow")}</option>
           </select></label>
-          <button className="dense-btn" disabled={offset <= 0 || zoom === 1} onClick={() => setOffset(Math.max(0, Math.min(offset, duration - duration / zoom) - duration / zoom))}>{t("editor.previousWindow")}</button>
-          <button className="dense-btn" disabled={offset >= duration - duration / zoom || zoom === 1} onClick={() => setOffset(Math.min(duration - duration / zoom, offset + duration / zoom))}>{t("editor.nextWindow")}</button>
-          <button className="dense-btn" disabled={!validRange} onClick={() => { const width = Math.min(duration, Math.max(2, (selection.end - selection.start) * 1.4)); setZoom(duration / width); setOffset(Math.max(0, selection.start - width * 0.15)); }}>{t("editor.fitSelection")}</button>
+          <button className="dense-btn" disabled={offset <= 0 || zoom === 1} onClick={() => moveView(Math.max(0, windowStart - span))}>{t("editor.previousWindow")}</button>
+          <button className="dense-btn" disabled={offset >= duration - duration / zoom || zoom === 1} onClick={() => moveView(Math.min(maxOffset, offset + span))}>{t("editor.nextWindow")}</button>
+          <button className="dense-btn" disabled={!validRange} onClick={() => { const width = Math.min(duration, Math.max(2, (selection.end - selection.start) * 1.4)); setZoom(duration / width); moveView(Math.max(0, selection.start - width * 0.15)); }}>{t("editor.fitSelection")}</button>
           {snapshot.plan.source.channels === 2 && <label>{t("editor.sourceMonitor")}
             <select aria-label={t("editor.sourceMonitor")} value={monitorMode} disabled={monitorBusy} onChange={async event => {
               const mode = event.target.value as MonitorMode;
@@ -415,9 +436,9 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
           </label>}
         </div>
         {peaksError && <p role="alert">{peaksError.message}</p>}
-        <Overview peaks={peaks?.peaks ?? []} duration={duration} items={history.present} offset={offset} span={span} time={time} disabled={busy || backupPending} onOffset={setOffset} />
+        <Overview peaks={peaks?.peaks ?? []} duration={duration} items={history.present} offset={offset} span={span} time={time} disabled={busy || backupPending} onOffset={moveView} />
         {/* The minimap is the pointer scrubber; this thin range is its keyboard equivalent. */}
-        <label className="editor-scroll">{t("editor.position")}<input type="range" min="0" max={Math.max(0, duration - duration / zoom)} step="0.01" value={Math.min(offset, duration - duration / zoom)} onChange={e => setOffset(Number(e.target.value))} /></label>
+        <label className="editor-scroll">{t("editor.position")}<input type="range" min="0" max={Math.max(0, duration - duration / zoom)} step="0.01" value={Math.min(offset, duration - duration / zoom)} onChange={e => moveView(Number(e.target.value))} /></label>
         <Timeline id={id} part={part} peaks={peaks?.peaks ?? []} duration={duration} items={history.present} selection={selection} time={time} zoom={zoom} offset={offset} disabled={busy || backupPending} label={t("editor.hint")} onSelect={selectRange} onSeek={seek} />
         <div className="editor-toolbar editor-selection">
           <label>{t("editor.start")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.start) ? selection.start : ""} disabled={busy} onChange={e => selectRange({ ...selection, start: e.target.valueAsNumber })} /></label>
@@ -432,8 +453,8 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
           }}>{t("editor.protectSelection")}</button>
           <button className="dense-btn" disabled={!validRange || busy || auditioning !== null} onClick={() => void handleAudition("cut")}>{auditioning === "cut" ? t("editor.auditioning") : t("editor.auditionCut")}</button>
           <button className="dense-btn" disabled={!validRange || busy || auditioning !== null} onClick={() => void handleAudition("original")}>{auditioning === "original" ? t("editor.auditioning") : t("editor.auditionOriginal")}</button>
-          <label>{t("editor.auditionPreroll")}<input type="number" min="0.1" max="10" step="0.5" value={preRoll} disabled={busy || auditioning !== null} onChange={e => setPreRoll(e.target.valueAsNumber || 1.5)} /></label>
-          <label>{t("editor.auditionPostroll")}<input type="number" min="0.1" max="10" step="0.5" value={postRoll} disabled={busy || auditioning !== null} onChange={e => setPostRoll(e.target.valueAsNumber || 1.5)} /></label>
+          <label>{t("editor.auditionPreroll")}<input type="number" min="0.1" max="5" step="0.1" value={preRoll} disabled={busy || auditioning !== null} onChange={e => setPreRoll(e.target.valueAsNumber || 1.5)} /></label>
+          <label>{t("editor.auditionPostroll")}<input type="number" min="0.1" max="5" step="0.1" value={postRoll} disabled={busy || auditioning !== null} onChange={e => setPostRoll(e.target.valueAsNumber || 1.5)} /></label>
           <label>{t("editor.crossfadeCurve")}
             <select aria-label={t("editor.crossfadeCurve")} value={crossfadeCurve} disabled={busy} onChange={e => { setCrossfadeCurve(e.target.value); setSaved(false); }}>
               <option value="tri">{t("editor.crossfadeCurveTri")}</option>
@@ -479,6 +500,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
       <div className="editor-columns">
         <div className="editor-transcript">
           <EditorTranscript segments={transcript?.segments ?? []} items={history.present} currentTime={time} disabled={busy || backupPending}
+            viewStart={windowStart} viewMoveId={viewMoveId}
             onSeek={seek} onSelect={selectRange} onSelectItem={setSelectedItemId} />
         </div>
         <div className="editor-inspector">

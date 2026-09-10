@@ -43,9 +43,9 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
       return route.fulfill({ json: { start: Number(query.get("start")), end: Number(query.get("end")), peaks: Array.from({ length: 600 }, (_, i) => [-6000 - (i % 13) * 900, 5000 + (i % 19) * 850]), buckets: 600 } });
     }
     if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [
-      { id: 1, start: 0, end: 10, text: "Today we are talking about how to tell a better story.", words: words([["Today", 0, 0.4], ["we", 0.4, 0.8], ["are", 0.8, 1.2], ["talking", 1.2, 2], ["about", 2, 2.6], ["how", 2.6, 3.2], ["to", 3.2, 3.6], ["tell", 3.6, 4.2], ["a", 4.2, 4.4], ["better", 4.4, 5.2], ["story.", 5.2, 10]]) },
-      { id: 2, start: 10, end: 15, text: "Let me start that again.", words: words([["Let", 10, 10.4], ["me", 10.4, 10.8], ["start", 10.8, 11.4], ["that", 11.4, 12], ["again.", 12, 15]]) },
-      { id: 3, start: 15, end: 60, text: "The best conversations leave room to think.", words: words([["The", 15, 15.4], ["best", 15.4, 16], ["conversations", 16, 17.2], ["leave", 17.2, 17.8], ["room", 17.8, 18.4], ["to", 18.4, 18.8], ["think.", 18.8, 60]]) },
+      { id: 1, start: 0, end: 10, text: "Today we are talking about how to tell a better story.", words: words([["Today", 0, 0.4], [" we", 0.4, 0.8], [" are", 0.8, 1.2], [" talking", 1.2, 2], [" about", 2, 2.6], [" how", 2.6, 3.2], [" to", 3.2, 3.6], [" tell", 3.6, 4.2], [" a", 4.2, 4.4], [" better", 4.4, 5.2], [" story.", 5.2, 10]]) },
+      { id: 2, start: 10, end: 15, text: "Let me start that again.", words: words([["Let", 10, 10.4], [" me", 10.4, 10.8], [" start", 10.8, 11.4], [" that", 11.4, 12], [" again.", 12, 15]]) },
+      { id: 3, start: 15, end: 60, text: "The best conversations leave room to think.", words: words([["The", 15, 15.4], [" best", 15.4, 16], [" conversations", 16, 17.2], [" leave", 17.2, 17.8], [" room", 17.8, 18.4], [" to", 18.4, 18.8], [" think.", 18.8, 60]]) },
     ] } });
     if (path.endsWith("/editor/preview")) return route.fulfill({ contentType: "audio/wav", body: wav(3) });
     if (path.endsWith("/editor/splice-preview")) return route.fulfill({ contentType: "audio/wav", body: wav(3) });
@@ -157,6 +157,9 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await page.mouse.up();
   expect(Number(await page.getByLabel("Start (seconds)").inputValue())).toBeCloseTo(0, 2);
   expect(Number(await page.getByLabel("End (seconds)").inputValue())).toBeCloseTo(3.2, 2);
+  // The words are printed verbatim: the pane adds no separator of its own.
+  expect(await page.locator(".tx-seg").first().evaluate(line => [...line.querySelectorAll(".tx-word")].map(word => word.textContent).join("")))
+    .toBe("Today we are talking about how to tell a better story.");
   await page.getByLabel("Start (seconds)").fill("10");
   await page.getByLabel("End (seconds)").fill("15");
   await page.getByRole("button", { name: "Protect selection from cuts", exact: true }).click();
@@ -349,7 +352,7 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
       const query = new URL(route.request().url()).searchParams;
       return route.fulfill({ json: { start: Number(query.get("start")), end: Number(query.get("end")), peaks: Array.from({ length: 600 }, (_, i) => [-6000 - (i % 13) * 900, 5000 + (i % 19) * 850]), buckets: 600 } });
     }
-    if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [{ id: 1, start: 0, end: 60, text: "One long take.", words: words([["One", 0, 12.4], ["long", 12.4, 20], ["take.", 20, 60]]) }] } });
+    if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [{ id: 1, start: 0, end: 60, text: "One long take.", words: words([["One", 0, 12.4], [" long", 12.4, 20], [" take.", 20, 60]]) }] } });
     if (path.endsWith("/editor")) {
       if (route.request().method() === "PUT") saves++;
       return route.fulfill({ json: { plan: plan(), revision } });
@@ -445,4 +448,82 @@ for (const mode of ["stereo", "left", "right"]) test(`channel monitor ${mode} re
   }, { javascript, mode });
   expect(rendered[0]).toEqual(Array(256).fill(mode === "right" ? -0.5 : 0.25));
   expect(rendered[1]).toEqual(Array(256).fill(mode === "left" ? 0.25 : -0.5));
+});
+
+test("the transcript, the window and the marks all follow the same timeline", async ({ page }) => {
+  const browserErrors: string[] = [];
+  page.on("pageerror", error => browserErrors.push(error.message));
+  await page.addInitScript(() => { localStorage.setItem("autopilot.locale", "en"); localStorage.setItem("autopilot.tour.status", "dismissed"); });
+  // A leading silence cut overlaps the whole first word (Whisper starts it
+  // 0.3 s early); the manual cut covers 60% of one word and none of its
+  // neighbours.
+  const items = [
+    { id: "keep", kind: "keep", start: 0, end: 60, reason: "identity", enabled: true },
+    { id: "pause-0001", kind: "cut", start: 0.3, end: 1.6, reason: "pause 1.30s -> 0.30s", enabled: true },
+    { id: "cut-0001", kind: "cut", start: 30, end: 30.6, reason: "manual", enabled: true },
+  ];
+  const chinese = "大家好,今天我們聊業績。";
+  const plan = () => ({ schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels: 1 }, profile: { name: "default" }, items });
+  const episode = { id: "sync-test", title: "Words on the timeline", episode: 1, parts: ["voice.wav"], parts_detail: [{ stem: "voice" }], status: "done", reapply_command: null };
+  await page.route("**/api/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/health")) return route.fulfill({ json: { ffmpeg_ok: true, whisper_models: {}, free_disk_bytes: 10000000000, lan_ip: "127.0.0.1" } });
+    if (path === "/api/episodes") return route.fulfill({ json: [episode] });
+    if (path === "/api/episodes/sync-test") return route.fulfill({ json: episode });
+    if (path === "/api/ai-suggest/status") return route.fulfill({ json: { profile: "default", profile_config_found: true, configured: true, executable_available: true, reasons: [] } });
+    if (path.endsWith("/peaks")) {
+      const query = new URL(route.request().url()).searchParams;
+      return route.fulfill({ json: { start: Number(query.get("start")), end: Number(query.get("end")), peaks: Array.from({ length: 600 }, (_, i) => [-6000 - (i % 13) * 900, 5000 + (i % 19) * 850]), buckets: 600 } });
+    }
+    if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [
+      { id: 1, start: 1.23, end: 3.3, text: chinese, words: words([
+        [chinese.slice(0, 2), 1.23, 1.5], [chinese.slice(2, 3), 1.5, 1.79], [",", 1.79, 1.9], [chinese.slice(4, 6), 1.9, 2.2],
+        [chinese.slice(6, 8), 2.2, 2.5], [chinese.slice(8, 9), 2.5, 2.7], [chinese.slice(9, 11), 2.7, 3.1], [chinese.slice(11), 3.1, 3.3],
+      ]) },
+      { id: 2, start: 29, end: 31.8, text: "The best part starts here.", words: words([["The", 29, 29.5], [" best", 29.5, 30], [" part", 30, 31], [" starts", 31, 31.4], [" here.", 31.4, 31.8]]) },
+      { id: 3, start: 39.5, end: 45, text: "One more thing before we finish.", words: words([["One", 39.5, 40], [" more", 40, 40.6], [" thing", 40.6, 41], [" before", 41, 41.5], [" we", 41.5, 42], [" finish.", 42, 45]]) },
+    ] } });
+    if (path.endsWith("/editor")) return route.fulfill({ json: { plan: plan(), revision: "r1" } });
+    if (path.includes("/media/")) {
+      const bytes = wav(60), requestRange = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers()["range"] ?? "");
+      if (requestRange) {
+        const start = Number(requestRange[1]), end = Math.min(bytes.length - 1, requestRange[2] ? Number(requestRange[2]) : bytes.length - 1);
+        return route.fulfill({ status: 206, headers: { "Content-Range": `bytes ${start}-${end}/${bytes.length}` }, contentType: "audio/wav", body: bytes.subarray(start, end + 1) });
+      }
+      return route.fulfill({ contentType: "audio/wav", body: bytes });
+    }
+    return route.fulfill({ status: 404, body: "not found" });
+  });
+  await page.goto("/episodes/sync-test/editor");
+  await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
+  const position = page.getByLabel("Timeline position", { exact: true });
+  const lines = page.locator(".tx-seg");
+
+  // Chinese keeps no separators and English keeps its own: the pane adds none.
+  await expect(lines.first().locator(".tx-word")).toHaveCount(8);
+  expect(await lines.first().evaluate(line => [...line.querySelectorAll(".tx-word")].map(word => word.textContent).join(""))).toBe(chinese);
+  expect(await lines.nth(1).evaluate(line => [...line.querySelectorAll(".tx-word")].map(word => word.textContent).join(""))).toBe("The best part starts here.");
+
+  // The pause cut removes silence, not the word it overlaps; only the word the
+  // manual cut mostly covers is struck through.
+  await expect(lines.first().locator(".tx-cut")).toHaveCount(0);
+  await expect(page.locator(".tx-cut")).toHaveCount(1);
+  await expect(page.locator(".tx-cut")).toHaveText("part");
+
+  // Clicking a word far outside the 10 s window brings the window to it.
+  await expect(position).toHaveValue("0");
+  const source = page.locator(".editor-transport audio");
+  await expect.poll(() => source.evaluate((audio: HTMLAudioElement) => audio.readyState)).toBeGreaterThan(0);
+  await lines.nth(2).locator(".tx-word").nth(1).click();
+  expect(Number(await page.getByLabel("Start (seconds)").inputValue())).toBeCloseTo(40, 2);
+  await expect(position).toHaveValue("35");
+  await expect.poll(() => source.evaluate((audio: HTMLAudioElement) => audio.currentTime)).toBeGreaterThan(39);
+
+  // Playing past the end of a 2 s window turns the page.
+  await page.getByLabel("Time window", { exact: true }).selectOption("2");
+  await expect(position).toHaveValue("39");
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  await expect.poll(() => page.getByLabel("Timeline position", { exact: true }).inputValue().then(Number), { timeout: 15000 }).toBeGreaterThan(40);
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  expect(browserErrors).toEqual([]);
 });

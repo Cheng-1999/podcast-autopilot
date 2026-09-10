@@ -20,6 +20,11 @@ export interface UnitMark {
 }
 
 const PROPOSAL_KINDS = ["cut", "filler", "repeat"];
+/** `plan-pauses` writes this prefix; such a cut only shortens silence between
+ * words, so it never means the words around it are gone. */
+const PAUSE_REASON = "pause ";
+/** Share of a word an edit must cover before the word is decorated. */
+const MARK_COVERAGE = 0.5;
 
 /** Units of one segment: word spans when timings exist, else the whole line. */
 export function segmentUnits(segment: TranscriptSegment): Array<Omit<TranscriptUnit, "index">> {
@@ -35,15 +40,31 @@ export function flattenUnits(segments: TranscriptSegment[]): TranscriptUnit[] {
   return units;
 }
 
+/** True when an edit covers at least half of the word — equivalently, when the
+ * word's midpoint falls inside it. Whisper starts a word 0.2–0.4 s before the
+ * audible onset, so a silence cut that ends just inside the first word of a
+ * sentence must not strike that whole word out. */
+export function coversUnit(item: PlanItem, start: number, end: number): boolean {
+  const overlap = Math.min(item.end, end) - Math.max(item.start, start);
+  if (overlap <= 0) return false;
+  const span = end - start;
+  return span <= 0 || overlap >= span * MARK_COVERAGE;
+}
+
+/** A pause cut removes silence between words, never the words themselves. */
+function decorates(item: PlanItem): boolean {
+  return PROPOSAL_KINDS.includes(item.kind) && !(item.reason ?? "").startsWith(PAUSE_REASON);
+}
+
 /** Edit decoration for a time range: enabled cuts win over protection, and a
  * disabled proposal is only a suggestion. */
 export function markFor(start: number, end: number, items: PlanItem[]): UnitMark {
-  const overlaps = (item: PlanItem) => item.start < end && item.end > start;
-  const cut = items.find(item => item.enabled && PROPOSAL_KINDS.includes(item.kind) && overlaps(item));
+  const covers = (item: PlanItem) => coversUnit(item, start, end);
+  const cut = items.find(item => item.enabled && decorates(item) && covers(item));
   if (cut) return { className: "tx-cut", itemId: cut.id };
-  const protect = items.find(item => item.enabled && item.kind === "protect" && overlaps(item));
+  const protect = items.find(item => item.enabled && item.kind === "protect" && covers(item));
   if (protect) return { className: "tx-protect", itemId: protect.id };
-  const proposal = items.find(item => !item.enabled && PROPOSAL_KINDS.includes(item.kind) && overlaps(item));
+  const proposal = items.find(item => !item.enabled && decorates(item) && covers(item));
   if (proposal) return { className: "tx-proposal", itemId: proposal.id };
   return { className: "", itemId: null };
 }
@@ -60,6 +81,11 @@ interface Props {
   items: PlanItem[];
   currentTime: number;
   disabled: boolean;
+  /** Start of the waveform window, so a manual window move can bring the same
+   * words into view. */
+  viewStart?: number;
+  /** Bumped once per manual window move; the transcript follows only then. */
+  viewMoveId?: number;
   onSeek: (time: number) => void;
   onSelect: (range: Selection) => void;
   /** null when the picked words carry no edit, so the inspector never stays
@@ -68,7 +94,7 @@ interface Props {
 }
 
 /** Transcript-driven editing: read the words, select them, cut what you read. */
-export function EditorTranscript({ segments, items, currentTime, disabled, onSeek, onSelect, onSelectItem }: Props) {
+export function EditorTranscript({ segments, items, currentTime, disabled, viewStart, viewMoveId, onSeek, onSelect, onSelectItem }: Props) {
   const { t, locale } = useLocale();
   const [query, setQuery] = useState("");
   const body = useRef<HTMLDivElement>(null);
@@ -99,6 +125,21 @@ export function EditorTranscript({ segments, items, currentTime, disabled, onSee
     programmatic.current = true;
     element.scrollIntoView?.({ block: "nearest" });
   }, [activeIndex]);
+
+  // The window move that triggers the scroll carries its own start; reading it
+  // from a ref keeps the effect keyed to the move alone.
+  const view = useRef({ units, viewStart });
+  view.current = { units, viewStart };
+  useEffect(() => {
+    const pane = body.current;
+    if (!viewMoveId || !pane || Date.now() - scrolledAt.current < 3000) return;
+    const start = view.current.viewStart ?? 0;
+    const index = view.current.units.findIndex(unit => unit.end > start);
+    const element = index >= 0 ? pane.querySelector<HTMLElement>(`[data-unit="${index}"]`) : null;
+    if (!element) return;
+    programmatic.current = true;
+    element.scrollIntoView?.({ block: "nearest" });
+  }, [viewMoveId]);
 
   useEffect(() => {
     const stop = () => { dragging.current = false; };
@@ -139,6 +180,9 @@ export function EditorTranscript({ segments, items, currentTime, disabled, onSee
             const index = base + position;
             const mark = marks[index] ?? { className: "", itemId: null };
             const active = index === activeIndex;
+            // Word text is printed exactly as transcribed: Whisper keeps the
+            // separator inside the token (" career"), and Chinese has none at
+            // all. `.tx-seg` preserves those spaces with `white-space: pre-wrap`.
             return <span key={index} data-unit={index} ref={active ? activeRef : undefined}
               className={`tx-word${mark.className ? ` ${mark.className}` : ""}${active ? " tx-active" : ""}`}
               role="button" tabIndex={disabled ? -1 : 0}
@@ -155,7 +199,7 @@ export function EditorTranscript({ segments, items, currentTime, disabled, onSee
                 event.preventDefault();
                 event.stopPropagation();
                 pick(index, event.shiftKey);
-              }}>{unit.text}{unit.text.endsWith(" ") ? "" : " "}</span>;
+              }}>{unit.text}</span>;
           })}
         </p>;
       })}

@@ -3,7 +3,7 @@ import { act, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PlanItem, TranscriptSegment } from "../src/api/types";
-import { EditorTranscript, flattenUnits, markFor, rangeBetween, segmentUnits } from "../src/editor/EditorTranscript";
+import { EditorTranscript, coversUnit, flattenUnits, markFor, rangeBetween, segmentUnits } from "../src/editor/EditorTranscript";
 
 vi.mock("../src/i18n", () => ({
   useLocale: () => ({ locale: "en", t: (key: string) => key }),
@@ -27,7 +27,7 @@ const segments: TranscriptSegment[] = [
 ];
 
 const items: PlanItem[] = [
-  { id: "cut-1", kind: "cut", start: 0.4, end: 1.2, reason: "manual", enabled: true },
+  { id: "cut-1", kind: "cut", start: 0.2, end: 1.2, reason: "manual", enabled: true },
   { id: "filler-1", kind: "filler", start: 3, end: 3.4, reason: "filler:um p=0.91", enabled: false },
   { id: "protect-1", kind: "protect", start: 4.5, end: 6, reason: "Protected audio", enabled: true },
 ];
@@ -176,5 +176,71 @@ describe("EditorTranscript", () => {
     });
     expect(container.querySelectorAll(".tx-seg")).toHaveLength(1);
     expect(words()).toHaveLength(4);
+  });
+});
+
+// Real transcripts, word for word: Chinese has no separators at all and Whisper
+// keeps the English separator inside the token (" care" + "er" = " career").
+const chinese: TranscriptSegment = {
+  id: 7, start: 1.23, end: 3.3, text: "大家好,今天我們聊業績。",
+  words: [
+    { word: "大家", start: 1.23, end: 1.5, probability: 0.9 },
+    { word: "好", start: 1.5, end: 1.79, probability: 0.9 },
+    { word: ",", start: 1.79, end: 1.9, probability: 0.9 },
+    { word: "今天", start: 1.9, end: 2.2, probability: 0.9 },
+    { word: "我們", start: 2.2, end: 2.5, probability: 0.9 },
+    { word: "聊", start: 2.5, end: 2.7, probability: 0.9 },
+    { word: "業績", start: 2.7, end: 3.1, probability: 0.9 },
+    { word: "。", start: 3.1, end: 3.3, probability: 0.9 },
+  ],
+};
+const english: TranscriptSegment = {
+  id: 8, start: 0, end: 2.4, text: "Sales is a career worth learning.",
+  words: [
+    { word: "Sales", start: 0, end: 0.5, probability: 0.9 },
+    { word: " is", start: 0.5, end: 0.8, probability: 0.9 },
+    { word: " a", start: 0.8, end: 0.9, probability: 0.9 },
+    { word: " care", start: 0.9, end: 1.2, probability: 0.9 },
+    { word: "er", start: 1.2, end: 1.4, probability: 0.9 },
+    { word: " worth", start: 1.4, end: 1.8, probability: 0.9 },
+    { word: " learning.", start: 1.8, end: 2.4, probability: 0.9 },
+  ],
+};
+
+describe("transcript text and edit coverage", () => {
+  it("prints every word exactly as transcribed, adding no separators of its own", () => {
+    for (const segment of [chinese, english])
+      expect(segmentUnits(segment).map(unit => unit.text).join("")).toBe(segment.text);
+    render(<EditorTranscript segments={[chinese, english]} items={[]} currentTime={0} disabled={false}
+      onSeek={() => {}} onSelect={() => {}} onSelectItem={() => {}} />);
+    expect([...container.querySelectorAll(".tx-seg")].map(line =>
+      [...line.querySelectorAll(".tx-word")].map(word => word.textContent).join(""),
+    )).toEqual([chinese.text, english.text]);
+  });
+
+  it("leaves the words alone for a pause cut, which only shortens silence", () => {
+    // Whisper starts the first word 0.3 s before the audible onset, so the
+    // leading silence cut overlaps it entirely without removing any speech.
+    const pause: PlanItem[] = [{ id: "pause-1", kind: "cut", start: 0.3, end: 1.6, reason: "pause 1.30s -> 0.30s", enabled: true }];
+    expect(markFor(1.23, 1.5, pause)).toEqual({ className: "", itemId: null });
+    render(<EditorTranscript segments={[chinese]} items={pause} currentTime={0} disabled={false}
+      onSeek={() => {}} onSelect={() => {}} onSelectItem={() => {}} />);
+    expect(container.querySelectorAll(".tx-cut")).toHaveLength(0);
+    expect(container.querySelectorAll(".tx-word")).toHaveLength(8);
+  });
+
+  it("marks a word only when the edit covers at least half of it", () => {
+    const item = (start: number, end: number, kind: string, enabled = true): PlanItem[] =>
+      [{ id: "x", kind, start, end, reason: kind === "protect" ? "Protected audio" : "manual", enabled }];
+    expect(markFor(10, 11, item(10, 10.4, "cut"))).toEqual({ className: "", itemId: null });
+    expect(markFor(10, 11, item(10, 10.6, "cut"))).toEqual({ className: "tx-cut", itemId: "x" });
+    // 30% at the tail is still the same word being mostly kept.
+    expect(markFor(10, 11, item(10.7, 12, "cut"))).toEqual({ className: "", itemId: null });
+    expect(markFor(10, 11, item(10, 10.4, "protect"))).toEqual({ className: "", itemId: null });
+    expect(markFor(10, 11, item(10, 10.6, "protect"))).toEqual({ className: "tx-protect", itemId: "x" });
+    expect(markFor(10, 11, item(10, 10.4, "filler", false))).toEqual({ className: "", itemId: null });
+    expect(markFor(10, 11, item(10, 10.6, "filler", false))).toEqual({ className: "tx-proposal", itemId: "x" });
+    expect(coversUnit(item(10, 10.5, "cut")[0], 10, 11)).toBe(true);
+    expect(coversUnit(item(9, 10, "cut")[0], 10, 11)).toBe(false);
   });
 });
