@@ -6,6 +6,7 @@ const zhTW: Record<MessageKey, string> = {
   "profiles.empty": "找不到設定檔。請在 profiles/ 加入 .yaml 檔案後重試。",
   "profiles.retry": "重新載入設定檔",
   ...editorZhTW,
+  ...inspectorZhTW,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "儀表板",
   "nav.episodes": "集數",
@@ -222,3 +223,4 @@ const zhTW: Record<MessageKey, string> = {
 
 export default zhTW;
 import { editorZhTW } from "../../editor/messages";
+import { inspectorZhTW } from "../../editor/inspectorMessages";

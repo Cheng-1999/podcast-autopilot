@@ -5,6 +5,7 @@ const en = {
   "profiles.empty": "No profiles found. Add a .yaml file under profiles/, then retry.",
   "profiles.retry": "Retry profiles",
   ...editorEn,
+  ...inspectorEn,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "DASHBOARD",
   "nav.episodes": "Episodes",
@@ -269,3 +270,4 @@ export default en;
 
 export type MessageKey = keyof typeof en;
 import { editorEn } from "../../editor/messages";
+import { inspectorEn } from "../../editor/inspectorMessages";

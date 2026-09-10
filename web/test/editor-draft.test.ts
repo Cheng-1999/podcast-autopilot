@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { change, cutSelection, protectSelection, toggleEdit, undo, redo, updateItem } from "../src/editor/draft";
+import { change, cutSelection, enableMany, protectSelection, toggleEdit, undo, redo, updateItem } from "../src/editor/draft";
 import type { PlanItem } from "../src/api/types";
 
 const keep: PlanItem = { id: "keep", kind: "keep", start: 0, end: 60, enabled: true, reason: "" };
@@ -53,6 +53,28 @@ describe("editor draft", () => {
     expect(undo(change({ past: [], present: original, future: [] }, revised)).present).toEqual(original);
     expect(new Set(revised.map(item => item.id)).size).toBe(revised.length);
   });
+  it("enables a whole queue tier in one undoable step", () => {
+    const items: PlanItem[] = [
+      { ...keep, id: "filler-1", kind: "filler", start: 1, end: 2, enabled: false, reason: "filler:um p=0.91" },
+      { ...keep, id: "filler-2", kind: "filler", start: 3, end: 4, enabled: false, reason: "filler:ah p=0.88" },
+      { ...keep, id: "filler-3", kind: "filler", start: 5, end: 6, enabled: true, reason: "filler:so p=0.90" },
+    ];
+    const enabled = enableMany(items, ["filler-1", "filler-2", "filler-3", "missing"]);
+    expect(enabled.map(item => item.enabled)).toEqual([true, true, true]);
+    expect(items.map(item => item.enabled)).toEqual([false, false, true]);
+    const history = change({ past: [], present: items, future: [] }, enabled);
+    expect(history.past).toHaveLength(1);
+    expect(undo(history).present).toEqual(items);
+  });
+
+  it("refuses to bulk-enable a proposal that overlaps protected audio", () => {
+    const items: PlanItem[] = [
+      { ...keep, id: "protect-1", kind: "protect", start: 0, end: 10, enabled: true, reason: "Protected audio" },
+      { ...keep, id: "filler-1", kind: "filler", start: 1, end: 2, enabled: false, reason: "filler:um p=0.91" },
+    ];
+    expect(() => enableMany(items, ["filler-1"])).toThrow("protected");
+  });
+
   it("updates item properties such as clip gain and fades", () => {
     const original = [keep];
     const updated = updateItem(original, "keep", { gain_db: 3.5, fade_in_s: 0.1 });

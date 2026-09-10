@@ -1,4 +1,12 @@
 export const editorEn = {
+  "editor.overview": "Recording overview · click or drag to move the time window",
+  "editor.inspector": "Inspector",
+  "editor.tab.queue": "Queue",
+  "editor.tab.edits": "Edits",
+  "editor.tab.ai": "AI",
+  "editor.tab.versions": "Versions",
+  "editor.tab.qc": "QC",
+  "editor.tab.preview": "Preview",
   "editor.aiRunHint": "Read-only records for the current audio, transcript and profile. Historical votes do not validate your current draft.",
   "editor.aiRunUnverified": "Transcript-only evidence. Reviewer identity and model are not verified.",
   "editor.protectSelection": "Protect selection from cuts",
@@ -70,7 +78,7 @@ export const editorEn = {
   "editor.download": "Download edited WAV", "editor.zoom": "Zoom", "editor.position": "Timeline position", "editor.edits": "Cuts and suggestions",
   "editor.empty": "No cuts yet. Select a range on the waveform or enter start and end times.", "editor.prepare": "Run this episode first to prepare audio for editing.",
   "editor.rangeError": "Choose a range of at least 0.01 seconds within the recording.", "editor.overlapError": "This range overlaps an existing cut or fade. Undo the cut or choose a separate range.",
-  "editor.saved": "Plan saved. Use Save & apply to update the episode export.", "editor.shortcuts": "Space: play/pause · Ctrl+Z: undo · Ctrl+Shift+Z: redo · Delete: cut selection",
+  "editor.saved": "Plan saved. Use Save & apply to update the episode export.", "editor.shortcuts": "Space: play/pause · Ctrl+Z: undo · Ctrl+Shift+Z: redo · Delete: cut selection · [ and ]: set selection start and end at the playhead · Shift+A / Shift+B: audition cut or original",
   "editor.previewHint": "Rendered with the same cuts and crossfades as export. Playback time below refers to the edited audio.",
   "editor.reload": "Reload saved plan", "editor.loading": "Loading audio editor…", "editor.saveApply": "Save & apply", "editor.proposal": "Apply suggestion",
   "editor.aiHistory": "AI review history",
@@ -107,6 +115,14 @@ export const editorEn = {
 type EditorMessages = { [K in keyof typeof editorEn]: string };
 
 export const editorZhTW: EditorMessages = {
+  "editor.overview": "整段錄音總覽 · 點擊或拖曳移動時間視窗",
+  "editor.inspector": "檢視面板",
+  "editor.tab.queue": "待審佇列",
+  "editor.tab.edits": "剪輯",
+  "editor.tab.ai": "AI",
+  "editor.tab.versions": "版本",
+  "editor.tab.qc": "品質檢查",
+  "editor.tab.preview": "預覽",
   "editor.aiRunHint": "目前音訊、逐字稿與設定檔的唯讀紀錄。歷史意見不代表目前草稿已通過審查。",
   "editor.aiRunUnverified": "僅依逐字稿判斷。審查者身分與模型尚未驗證。",
   "editor.protectSelection": "保護選取音訊不被剪除",
@@ -178,7 +194,7 @@ export const editorZhTW: EditorMessages = {
   "editor.download": "下載剪輯 WAV", "editor.zoom": "縮放", "editor.position": "時間軸位置", "editor.edits": "剪輯與建議",
   "editor.empty": "尚無剪輯。請在波形上選取範圍，或輸入開始與結束時間。", "editor.prepare": "請先執行此集，準備可編輯的音訊。",
   "editor.rangeError": "請在錄音範圍內選取至少 0.01 秒。", "editor.overlapError": "此範圍與既有剪輯或淡化重疊。請復原剪輯或選取其他範圍。",
-  "editor.saved": "計畫已儲存。使用「儲存並套用」更新整集輸出。", "editor.shortcuts": "空白鍵：播放／暫停 · Ctrl+Z：復原 · Ctrl+Shift+Z：重做 · Delete：剪除選取範圍",
+  "editor.saved": "計畫已儲存。使用「儲存並套用」更新整集輸出。", "editor.shortcuts": "空白鍵：播放／暫停 · Ctrl+Z：復原 · Ctrl+Shift+Z：重做 · Delete：剪除選取範圍 · [ 與 ]：以播放頭設定選取起訖 · Shift+A／Shift+B：試聽剪除後或原始音訊",
   "editor.previewHint": "使用與輸出相同的剪輯與交叉淡化。下方播放時間對應剪輯後的音訊。",
   "editor.reload": "重新載入已儲存計畫", "editor.loading": "正在載入音訊編輯器…", "editor.saveApply": "儲存並套用", "editor.proposal": "套用建議",
   "editor.aiHistory": "AI 審查歷史紀錄",
@@ -213,6 +229,14 @@ export const editorZhTW: EditorMessages = {
 };
 
 export const editorZhCN: EditorMessages = {
+  "editor.overview": "整段录音总览 · 点击或拖动移动时间视窗",
+  "editor.inspector": "查看面板",
+  "editor.tab.queue": "待审队列",
+  "editor.tab.edits": "剪辑",
+  "editor.tab.ai": "AI",
+  "editor.tab.versions": "版本",
+  "editor.tab.qc": "质量检查",
+  "editor.tab.preview": "预览",
   "editor.aiRunHint": "当前音频、转写文本和配置的只读记录。历史意见不代表当前草稿已通过审查。",
   "editor.aiRunUnverified": "仅依据转写文本判断。审查者身份与模型尚未验证。",
   "editor.protectSelection": "保护选中音频不被剪除",
@@ -283,7 +307,7 @@ export const editorZhCN: EditorMessages = {
   "editor.stale": "预览已过期，请重新生成以收听最新剪辑。", "editor.download": "下载剪辑 WAV", "editor.zoom": "缩放", "editor.position": "时间轴位置", "editor.edits": "剪辑与建议",
   "editor.empty": "尚无剪辑。请在波形上选择范围，或输入开始与结束时间。", "editor.prepare": "请先运行此集，准备可编辑的音频。", "editor.rangeError": "请在录音范围内选择至少 0.01 秒。",
   "editor.overlapError": "此范围与已有剪辑或淡化重叠。请撤销剪辑或选择其他范围。", "editor.saved": "计划已保存。使用“保存并应用”更新整集输出。",
-  "editor.shortcuts": "空格：播放／暂停 · Ctrl+Z：撤销 · Ctrl+Shift+Z：重做 · Delete：剪除选区", "editor.previewHint": "使用与输出相同的剪辑与交叉淡化。下方播放时间对应剪辑后的音频。",
+  "editor.shortcuts": "空格：播放／暂停 · Ctrl+Z：撤销 · Ctrl+Shift+Z：重做 · Delete：剪除选区 · [ 与 ]：以播放头设定选区起止 · Shift+A／Shift+B：试听剪除后或原始音频", "editor.previewHint": "使用与输出相同的剪辑与交叉淡化。下方播放时间对应剪辑后的音频。",
   "editor.reload": "重新加载已保存计划", "editor.loading": "正在加载音频编辑器…", "editor.saveApply": "保存并应用", "editor.proposal": "应用建议",
   "editor.aiHistory": "AI 审查历史记录",
   "editor.aiHistoryHint": "查看过往 AI 提案、审查者投票与时间戳。浏览不会修改当前草稿。",
@@ -317,6 +341,14 @@ export const editorZhCN: EditorMessages = {
 };
 
 export const editorJa: EditorMessages = {
+  "editor.overview": "録音全体の概観 · クリックまたはドラッグで表示区間を移動",
+  "editor.inspector": "インスペクター",
+  "editor.tab.queue": "審査待ち",
+  "editor.tab.edits": "編集",
+  "editor.tab.ai": "AI",
+  "editor.tab.versions": "バージョン",
+  "editor.tab.qc": "品質チェック",
+  "editor.tab.preview": "プレビュー",
   "editor.aiRunHint": "現在の音声・文字起こし・プロファイルの閲覧専用記録です。過去の判断は現在の下書きの検証にはなりません。",
   "editor.aiRunUnverified": "文字起こしのみの判断です。レビュアーの身元とモデルは未検証です。",
   "editor.protectSelection": "選択範囲をカットから保護",
@@ -387,7 +419,7 @@ export const editorJa: EditorMessages = {
   "editor.stale": "プレビューが古くなりました。再生成して最新の編集を確認してください。", "editor.download": "編集済み WAV をダウンロード", "editor.zoom": "ズーム", "editor.position": "タイムライン位置", "editor.edits": "カットと提案",
   "editor.empty": "カットはありません。波形で範囲を選ぶか開始・終了時刻を入力してください。", "editor.prepare": "先にエピソードを実行して音声を準備してください。", "editor.rangeError": "録音内で 0.01 秒以上の範囲を選択してください。",
   "editor.overlapError": "既存のカットまたはフェードと重なっています。元に戻すか別の範囲を選択してください。", "editor.saved": "保存しました。「保存して適用」でエピソード出力を更新できます。",
-  "editor.shortcuts": "Space：再生／停止 · Ctrl+Z：元に戻す · Ctrl+Shift+Z：やり直す · Delete：選択範囲をカット", "editor.previewHint": "出力と同じカットとクロスフェードを使用します。以下の時刻は編集後の音声に対応します。",
+  "editor.shortcuts": "Space：再生／停止 · Ctrl+Z：元に戻す · Ctrl+Shift+Z：やり直す · Delete：選択範囲をカット · [ と ]：再生位置を選択範囲の開始・終了に設定 · Shift+A／Shift+B：カット後または元音声を試聴", "editor.previewHint": "出力と同じカットとクロスフェードを使用します。以下の時刻は編集後の音声に対応します。",
   "editor.reload": "保存済みプランを再読み込み", "editor.loading": "音声エディターを読み込み中…", "editor.saveApply": "保存して適用", "editor.proposal": "提案を適用",
   "editor.aiHistory": "AI 審査履歴",
   "editor.aiHistoryHint": "過去の AI 提案、審査者の投票、タイムスタンプを確認します。閲覧によって現在の下書きが変更されることはありません。",
@@ -421,6 +453,14 @@ export const editorJa: EditorMessages = {
 };
 
 export const editorKo: EditorMessages = {
+  "editor.overview": "전체 녹음 개요 · 클릭하거나 드래그해 표시 구간 이동",
+  "editor.inspector": "검사 패널",
+  "editor.tab.queue": "검토 대기",
+  "editor.tab.edits": "편집",
+  "editor.tab.ai": "AI",
+  "editor.tab.versions": "버전",
+  "editor.tab.qc": "품질 점검",
+  "editor.tab.preview": "미리 듣기",
   "editor.aiRunHint": "현재 오디오, 전사 및 프로필의 읽기 전용 기록입니다. 과거 판단은 현재 초안의 검증을 의미하지 않습니다.",
   "editor.aiRunUnverified": "전사 텍스트만 검토했습니다. 검토자 신원과 모델은 검증되지 않았습니다.",
   "editor.protectSelection": "선택 영역 자르기 방지",
@@ -491,7 +531,7 @@ export const editorKo: EditorMessages = {
   "editor.stale": "이전 미리 듣기입니다. 최신 편집을 들으려면 다시 생성하세요.", "editor.download": "편집 WAV 다운로드", "editor.zoom": "확대", "editor.position": "타임라인 위치", "editor.edits": "자르기 및 제안",
   "editor.empty": "아직 편집이 없습니다. 파형에서 범위를 선택하거나 시작과 끝 시간을 입력하세요.", "editor.prepare": "먼저 에피소드를 실행하여 편집할 오디오를 준비하세요.", "editor.rangeError": "녹음 범위 내에서 0.01초 이상을 선택하세요.",
   "editor.overlapError": "기존 자르기 또는 페이드와 겹칩니다. 실행 취소하거나 다른 범위를 선택하세요.", "editor.saved": "계획을 저장했습니다. 저장 및 적용으로 에피소드 출력을 갱신하세요.",
-  "editor.shortcuts": "Space: 재생/일시 정지 · Ctrl+Z: 실행 취소 · Ctrl+Shift+Z: 다시 실행 · Delete: 선택 영역 자르기", "editor.previewHint": "출력과 동일한 자르기와 크로스페이드를 사용합니다. 아래 시간은 편집된 오디오 기준입니다.",
+  "editor.shortcuts": "Space: 재생/일시 정지 · Ctrl+Z: 실행 취소 · Ctrl+Shift+Z: 다시 실행 · Delete: 선택 영역 자르기 · [ 와 ]: 재생 위치를 선택 시작과 끝으로 설정 · Shift+A / Shift+B: 자른 결과 또는 원본 미리 듣기", "editor.previewHint": "출력과 동일한 자르기와 크로스페이드를 사용합니다. 아래 시간은 편집된 오디오 기준입니다.",
   "editor.reload": "저장된 계획 다시 불러오기", "editor.loading": "오디오 편집기 불러오는 중…", "editor.saveApply": "저장 및 적용", "editor.proposal": "제안 적용",
   "editor.aiHistory": "AI 검토 이력",
   "editor.aiHistoryHint": "이전 AI 제안, 검토자 투표 및 타임스탬프를 검사합니다. 조회해도 현재 초안은 변경되지 않습니다.",
@@ -525,6 +565,14 @@ export const editorKo: EditorMessages = {
 };
 
 export const editorEs: EditorMessages = {
+  "editor.overview": "Vista general de la grabación · haga clic o arrastre para mover la ventana",
+  "editor.inspector": "Inspector",
+  "editor.tab.queue": "Cola",
+  "editor.tab.edits": "Ediciones",
+  "editor.tab.ai": "IA",
+  "editor.tab.versions": "Versiones",
+  "editor.tab.qc": "QC",
+  "editor.tab.preview": "Vista previa",
   "editor.aiRunHint": "Registros de solo lectura del audio, transcripción y perfil actuales. Los votos anteriores no validan el borrador actual.",
   "editor.aiRunUnverified": "Evaluación basada solo en la transcripción. Identidad y modelo del revisor sin verificar.",
   "editor.protectSelection": "Proteger selección de cortes",
@@ -611,7 +659,7 @@ export const editorEs: EditorMessages = {
   "editor.rangeError": "Elija un rango de al menos 0.01 segundos dentro de la grabación.",
   "editor.overlapError": "Este rango se superpone con un corte o fundido existente.",
   "editor.saved": "Plan guardado. Use Guardar y aplicar para actualizar la exportación.",
-  "editor.shortcuts": "Espacio: reproducir/pausar · Ctrl+Z: deshacer · Ctrl+Shift+Z: rehacer · Supr: cortar selección",
+  "editor.shortcuts": "Espacio: reproducir/pausar · Ctrl+Z: deshacer · Ctrl+Shift+Z: rehacer · Supr: cortar selección · [ y ]: fijar inicio y fin de la selección en el cursor · Shift+A / Shift+B: escuchar el corte o el original",
   "editor.previewHint": "Procesado con los mismos cortes y fundidos cruzados que la exportación.",
   "editor.reload": "Recargar plan guardado",
   "editor.loading": "Cargando editor de audio…",

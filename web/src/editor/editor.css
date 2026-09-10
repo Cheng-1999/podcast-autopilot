@@ -1,25 +1,63 @@
-.audio-editor { display: flex; flex-direction: column; gap: 16px; }
-.editor-header, .editor-header > div, .editor-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
-.editor-header { justify-content: space-between; }
-.editor-header h1 { font-size: 22px; margin: 0; }
-.audio-editor h2 { font-size: 14px; margin: 0 0 10px; }
-.audio-editor p { color: var(--text-muted); font-size: 13px; margin: 8px 0; }
-.editor-surface, .editor-preview, .editor-items { background: var(--surface-panel); border: var(--border-subtle); border-radius: var(--radius-max); padding: 16px; }
+.audio-editor { display: flex; flex-direction: column; gap: 10px; }
+.editor-header, .editor-header > div, .editor-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.editor-header { justify-content: space-between; background: var(--surface-panel); border: var(--border-subtle); border-radius: var(--radius-max); padding: 8px 12px; }
+.editor-header h1 { font-size: 16px; margin: 0; }
+.editor-header > div > span { color: var(--text-muted); font-size: var(--font-size-sm); }
+.audio-editor h2 { font-size: var(--font-size-md); margin: 0 0 8px; }
+.audio-editor p { color: var(--text-muted); font-size: var(--font-size-base); margin: 6px 0; }
+.editor-surface, .editor-preview, .editor-items { background: var(--surface-panel); border: var(--border-subtle); border-radius: var(--radius-max); padding: 12px; }
+.editor-actions { background: var(--surface-panel); border: var(--border-subtle); border-radius: var(--radius-max); padding: 8px 12px; }
+.editor-stage { display: flex; flex-direction: column; gap: 8px; padding: 12px; }
 .editor-timeline { display: block; width: 100%; height: 200px; cursor: crosshair; touch-action: none; }
-.audio-editor audio { display: block; width: 100%; height: 40px; margin: 10px 0; }
-.editor-toolbar label { display: flex; gap: 8px; align-items: center; font-size: 12px; }
-.editor-toolbar input[type=number] { width: 110px; }
-.audio-editor input[type=number], .audio-editor select { background: var(--surface-bg); border: var(--border-subtle); color: var(--text-primary); border-radius: var(--radius-max); padding: 6px 8px; }
+.editor-overview { display: block; width: 100%; cursor: pointer; touch-action: none; border: var(--border-subtle); }
+.audio-editor audio { display: block; width: 100%; height: 34px; margin: 0; }
+.editor-transport audio { flex: 1 1 240px; min-width: 0; width: auto; }
+.editor-transport output { font-variant-numeric: tabular-nums; color: var(--text-primary); font-size: var(--font-size-sm); }
+.editor-toolbar label { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: var(--font-size-sm); min-width: 0; }
+.editor-toolbar input[type=number] { width: 88px; }
+.audio-editor input[type=number], .audio-editor select { background: var(--surface-bg); border: var(--border-subtle); color: var(--text-primary); border-radius: var(--radius-max); padding: 5px 7px; font-size: var(--font-size-sm); max-width: 100%; min-width: 0; }
 .editor-toolbar input, .editor-header select { accent-color: #62d5b8; }
-.editor-scroll { flex: 1; min-width: 170px; }
+.editor-scroll { flex: 1; min-width: 150px; }
 .editor-scroll input { flex: 1; min-width: 60px; }
-.editor-selection, .editor-audition-bar, .editor-item-inspector { margin-top: 12px; padding-top: 12px; border-top: var(--border-subtle); }
-.editor-status { flex: 1; min-width: 80px; color: #62d5b8; font-size: 12px; }
-.audio-editor .editor-error { white-space: pre-wrap; color: var(--semantic-red); padding: 12px 0; }
-.editor-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
-.editor-transcript, .editor-items { height: 420px; min-width: 0; overflow: auto; }
-.editor-item { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: var(--border-subtle); }
-.editor-item label { font-size: 12px; display: flex; align-items: center; gap: 5px; }
-.editor-range { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; flex: 1; min-width: 0; background: none; border: none; color: var(--text-primary); cursor: pointer; text-align: left; overflow-wrap: anywhere; }
-.audio-editor button:focus-visible, .audio-editor input:focus-visible, .audio-editor a:focus-visible { outline: 2px solid #62d5b8; outline-offset: 3px; }
-@media (max-width: 760px) { .editor-columns { grid-template-columns: 1fr; } .editor-selection label, .editor-audition-bar label, .editor-item-inspector label { flex: 1; min-width: 120px; } .editor-header h1 { font-size: 18px; } }
+.editor-selection, .editor-item-inspector { padding-top: 8px; border-top: var(--border-subtle); }
+.editor-status { flex: 1; min-width: 80px; color: #62d5b8; font-size: var(--font-size-sm); }
+.editor-shortcuts { font-family: var(--font-mono); font-size: var(--font-size-xs); }
+.audio-editor .editor-error { white-space: pre-wrap; color: var(--semantic-red); padding: 8px 0; }
+.editor-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; align-items: start; }
+.editor-transcript, .editor-inspector { min-width: 0; }
+.editor-inspector { display: flex; flex-direction: column; gap: 8px; background: var(--surface-panel); border: var(--border-subtle); border-radius: var(--radius-max); padding: 10px; }
+.editor-tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: var(--border-subtle); padding-bottom: 8px; }
+.editor-tabs [role=tab] { font-size: var(--font-size-xs); text-transform: uppercase; letter-spacing: .06em; }
+.editor-panel { min-width: 0; max-height: 480px; overflow: auto; }
+.editor-panel .editor-surface, .editor-panel .editor-preview, .editor-panel .editor-items { border: none; background: none; padding: 0; }
+.editor-panel .editor-preview, .editor-panel .editor-surface { margin-bottom: 12px; }
+.editor-item { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: var(--border-subtle); }
+.editor-item label { font-size: var(--font-size-sm); display: flex; align-items: center; gap: 5px; }
+.editor-ab { display: flex; gap: 4px; }
+.editor-gain { font-size: var(--font-size-xs); color: var(--text-muted); }
+.editor-range { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 1; min-width: 0; background: none; border: none; color: var(--text-primary); cursor: pointer; text-align: left; overflow-wrap: anywhere; font-size: var(--font-size-sm); }
+
+/* Transcript-driven editing */
+.editor-transcript-pane { display: flex; flex-direction: column; height: 520px; background: var(--surface-panel); border: var(--border-subtle); border-radius: var(--radius-max); overflow: hidden; }
+.tx-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-bottom: var(--border-subtle); background: var(--surface-elevated); }
+.tx-head input { width: 140px; max-width: 45%; }
+.tx-body { flex: 1; overflow-y: auto; padding: 6px 10px; font-size: var(--font-size-base); line-height: 1.7; }
+.tx-seg { margin: 0 0 6px; color: var(--text-primary); }
+.tx-time { background: none; border: none; padding: 0 6px 0 0; color: var(--text-muted); font-size: var(--font-size-xs); cursor: pointer; font-variant-numeric: tabular-nums; }
+.tx-word { cursor: text; border-radius: var(--radius-max); }
+.tx-word:hover { background: var(--surface-hover); }
+.tx-active { background: var(--surface-active); color: var(--text-primary); }
+.tx-cut { color: var(--semantic-red); text-decoration: line-through; }
+.tx-proposal { color: var(--semantic-amber); text-decoration: underline dotted; text-underline-offset: 3px; }
+.tx-protect { background: rgba(245, 165, 36, .18); }
+.tx-empty { text-align: center; padding: 16px; }
+.audio-editor button:focus-visible, .audio-editor input:focus-visible, .audio-editor a:focus-visible, .tx-word:focus-visible { outline: 2px solid #62d5b8; outline-offset: 3px; }
+
+@media (max-width: 760px) {
+  .editor-columns { grid-template-columns: 1fr; }
+  .editor-selection label, .editor-item-inspector label, .editor-transport label { flex: 1; min-width: 110px; }
+  .editor-header h1 { font-size: 15px; }
+  .editor-transport audio { flex: 1 1 100%; }
+  .editor-transcript-pane { height: 360px; }
+  .editor-panel { max-height: none; }
+}

@@ -6,6 +6,7 @@ const zhCN: Record<MessageKey, string> = {
   "profiles.empty": "找不到配置。请在 profiles/ 添加 .yaml 文件后重试。",
   "profiles.retry": "重新加载配置",
   ...editorZhCN,
+  ...inspectorZhCN,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "仪表板",
   "nav.episodes": "剧集",
@@ -51,3 +52,4 @@ const zhCN: Record<MessageKey, string> = {
 
 export default zhCN;
 import { editorZhCN } from "../../editor/messages";
+import { inspectorZhCN } from "../../editor/inspectorMessages";

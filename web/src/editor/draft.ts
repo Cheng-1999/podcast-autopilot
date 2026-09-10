@@ -51,6 +51,16 @@ export function toggleEdit(items: PlanItem[], id: string): PlanItem[] {
   return items.map(row => row.id === id ? { ...row, enabled: !row.enabled } : row);
 }
 
+/** Enable every listed item in one step so the queue's "Accept all auto" is a
+ * single undo. Items already enabled or missing are left untouched; a conflict
+ * with protected audio throws exactly as toggleEdit does. */
+export function enableMany(items: PlanItem[], ids: string[]): PlanItem[] {
+  return ids.reduce((current, id) => {
+    const item = current.find(row => row.id === id);
+    return item && !item.enabled ? toggleEdit(current, id) : current;
+  }, items);
+}
+
 export function updateItem(items: PlanItem[], id: string, patch: Partial<PlanItem>): PlanItem[] {
   return items.map(row => row.id === id ? { ...row, ...patch } : row);
 }

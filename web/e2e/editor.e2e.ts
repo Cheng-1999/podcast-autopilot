@@ -13,6 +13,10 @@ function wav(seconds: number, channels = 1) {
   return bytes;
 }
 
+function words(rows: Array<[string, number, number]>) {
+  return rows.map(([word, start, end]) => ({ word, start, end, probability: 0.9 }));
+}
+
 for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes, previews, saves and protects stale drafts`, async ({ page }, testInfo) => {
   const browserErrors: string[] = [];
   page.on("pageerror", error => browserErrors.push(error.message));
@@ -37,7 +41,11 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
       const query = new URL(route.request().url()).searchParams;
       return route.fulfill({ json: { start: Number(query.get("start")), end: Number(query.get("end")), peaks: Array.from({ length: 600 }, (_, i) => [-6000 - (i % 13) * 900, 5000 + (i % 19) * 850]), buckets: 600 } });
     }
-    if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [{ id: 1, start: 0, end: 10, text: "Today we are talking about how to tell a better story.", words: [] }, { id: 2, start: 10, end: 15, text: "Let me start that again.", words: [] }, { id: 3, start: 15, end: 60, text: "The best conversations leave room to think.", words: [] }] } });
+    if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [
+      { id: 1, start: 0, end: 10, text: "Today we are talking about how to tell a better story.", words: words([["Today", 0, 0.4], ["we", 0.4, 0.8], ["are", 0.8, 1.2], ["talking", 1.2, 2], ["about", 2, 2.6], ["how", 2.6, 3.2], ["to", 3.2, 3.6], ["tell", 3.6, 4.2], ["a", 4.2, 4.4], ["better", 4.4, 5.2], ["story.", 5.2, 10]]) },
+      { id: 2, start: 10, end: 15, text: "Let me start that again.", words: words([["Let", 10, 10.4], ["me", 10.4, 10.8], ["start", 10.8, 11.4], ["that", 11.4, 12], ["again.", 12, 15]]) },
+      { id: 3, start: 15, end: 60, text: "The best conversations leave room to think.", words: words([["The", 15, 15.4], ["best", 15.4, 16], ["conversations", 16, 17.2], ["leave", 17.2, 17.8], ["room", 17.8, 18.4], ["to", 18.4, 18.8], ["think.", 18.8, 60]]) },
+    ] } });
     if (path.endsWith("/editor/preview")) return route.fulfill({ contentType: "audio/wav", body: wav(3) });
     if (path.endsWith("/editor/splice-preview")) return route.fulfill({ contentType: "audio/wav", body: wav(3) });
     if (path.endsWith("/editor/draft-backups")) {
@@ -69,6 +77,13 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await expect(page).toHaveURL(/\/editor$/);
   await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
   const canvas = page.locator(".editor-timeline");
+  // The inspector is tabbed: Queue is the default, and the choice is remembered.
+  const tab = (name: string) => page.getByRole("tab", { name: new RegExp(`^${name}$`, "i") });
+  await expect(tab("Queue")).toHaveAttribute("aria-selected", "true");
+  await expect(tab("Edits")).toHaveAttribute("aria-selected", "false");
+  await tab("AI").click();
+  await expect(tab("AI")).toHaveAttribute("aria-selected", "true");
+  expect(await page.evaluate(() => sessionStorage.getItem("autopilot.editor.tab"))).toBe("ai");
   const historyPanel = page.locator("details").filter({ has: page.locator("summary").filter({ hasText: /^AI review history/ }) });
   await expect(historyPanel).toHaveCount(1);
   await historyPanel.locator("summary").click();
@@ -134,6 +149,13 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await page.mouse.move(bounds.x + bounds.width / 6, bounds.y + 90);
   await page.mouse.down(); await page.mouse.move(bounds.x + bounds.width / 4, bounds.y + 90, { steps: 8 }); await page.mouse.up();
   expect(Number(await page.getByLabel("Start (seconds)").inputValue())).toBeCloseTo(10, 0);
+  // Transcript-driven editing: drag across words to select what they cover.
+  await page.locator(".tx-word").first().hover();
+  await page.mouse.down();
+  await page.locator(".tx-word").nth(5).hover();
+  await page.mouse.up();
+  expect(Number(await page.getByLabel("Start (seconds)").inputValue())).toBeCloseTo(0, 2);
+  expect(Number(await page.getByLabel("End (seconds)").inputValue())).toBeCloseTo(3.2, 2);
   await page.getByLabel("Start (seconds)").fill("10");
   await page.getByLabel("End (seconds)").fill("15");
   await page.getByRole("button", { name: "Protect selection from cuts", exact: true }).click();
@@ -161,6 +183,7 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await expect(page.locator(".editor-item")).toHaveCount(0);
   await page.getByRole("button", { name: "Redo", exact: true }).click();
   // A saved or generated cut stays in the plan and can be restored/re-enabled.
+  await tab("Edits").click();
   const cutToggle = page.getByRole("checkbox", { name: /Cut audio \(uncheck to restore\)/ });
   await expect(cutToggle).toBeChecked();
   await cutToggle.uncheck();
@@ -180,6 +203,7 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await expect(cutToggle).toBeChecked();
+  await tab("Preview").click();
   await page.getByRole("button", { name: "Render edited preview", exact: true }).click();
   await expect(page.getByRole("link", { name: "Download edited WAV" })).toBeVisible();
   await page.locator(".editor-preview audio").evaluate(async (audio: HTMLAudioElement) => { await audio.play(); });
@@ -188,6 +212,7 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await expect(page.locator(".editor-status")).toContainText("Plan saved");
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem("autopilot.editor.draft:editor-test:voice"))).toBeNull();
   const savesBeforeRestore = saves;
+  await tab("Versions").click();
   await page.locator("summary").filter({ hasText: /^Saved versions$/ }).click();
   await page.getByRole("button", { name: "Load into draft", exact: true }).click();
   await expect(page.locator(".editor-items .editor-item")).toHaveCount(0);
@@ -202,8 +227,10 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await page.getByLabel("Version collection", { exact: true }).selectOption("saved");
   await page.locator("summary").filter({ hasText: /^Saved versions$/ }).click();
+  await tab("Queue").click();
   await page.screenshot({ path: testInfo.outputPath("editor-desktop.png"), fullPage: true });
   await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await tab("Preview").click();
   await expect(page.getByText("Preview is out of date.", { exact: false })).toBeVisible();
   await expect(page.getByRole("link", { name: "Download edited WAV" })).toHaveCount(0);
   revision = "external-change";
@@ -251,6 +278,95 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   const chunks: Buffer[] = [];
   for await (const chunk of stream!) chunks.push(Buffer.from(chunk));
   expect(Buffer.concat(chunks).toString()).toBe('{"version":99,"items":');
+  expect(browserErrors).toEqual([]);
+});
+
+test("autopilot queue tiers proposals and QC measures the source without saving", async ({ page }, testInfo) => {
+  const browserErrors: string[] = [];
+  page.on("pageerror", error => browserErrors.push(error.message));
+  await page.addInitScript(() => { localStorage.setItem("autopilot.locale", "en"); localStorage.setItem("autopilot.tour.status", "dismissed"); });
+  const revision = "r1";
+  const keep = { id: "keep", kind: "keep", start: 0, end: 60, reason: "identity", enabled: true };
+  const filler = { id: "filler-0001", kind: "filler", start: 12.31, end: 12.62, reason: "filler:um p=0.91", enabled: false };
+  const aiCut = { id: "ai-0001", kind: "cut", start: 40, end: 42, reason: "Repeated sentence", enabled: false };
+  let items: Array<Record<string, unknown>> = [keep, filler];
+  let saves = 0;
+  let runs = 0;
+  const plan = () => ({ schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels: 1 }, profile: { name: "default" }, items });
+  const episode = { id: "queue-test", title: "Tiered decisions", episode: 1, parts: ["voice.wav"], parts_detail: [{ stem: "voice" }], status: "done", reapply_command: null };
+  const record = {
+    schema: "podcast-autopilot.autopilot/v1", created: "2026-09-10T12:00:00+00:00", mode: "assist", source_sha256: "hash",
+    policy: { mode: "assist", filler_min_probability: 0.85, repeat_min_similarity: 0.85, ai_max_cut_s: 20, ai_require_unanimous: true },
+    decisions: [
+      { item_id: "filler-0001", kind: "filler", start: 12.31, end: 12.62, reason: "filler:um p=0.91", confidence: 0.91, tier: "auto", rules: ["confidence 0.91 >= 0.85"], consensus: null, reviews: [] },
+      { item_id: "ai-0001", kind: "cut", start: 40, end: 42, reason: "Repeated sentence", confidence: 0.5, tier: "review", rules: ["mode assist keeps AI cuts for human review"], consensus: "disputed", reviews: [{ provider: "claude", decision: "reject", reason: "Needed for context" }] },
+    ],
+    summary: { auto: 1, review: 1, rejected: 0, seconds_auto: 0.31, seconds_review: 2, removed_fraction: 0.005, limit_fraction: 0.25 },
+  };
+  const qcReport = {
+    integrated_loudness_lufs: -16.4, true_peak_dbtp: -1.05, loudness_range_lu: 6.2, threshold_lufs: -26.5,
+    peak_level_db: -1.2, rms_level_db: -19.8, clipped_samples: 0, dc_offset: 0.0001,
+    silence_spans: [{ start: 41.5, end: 45.25, duration: 3.75 }],
+    target_loudness_lufs: -16, max_true_peak_dbtp: -1, compliant: true, warnings: [], pcm: null,
+    analyzed_audio: { variant: "source", filename: "voice.clean.wav", sha256: "abc123" },
+  };
+  await page.route("**/api/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/health")) return route.fulfill({ json: { ffmpeg_ok: true, whisper_models: {}, free_disk_bytes: 10000000000, lan_ip: "127.0.0.1" } });
+    if (path === "/api/episodes") return route.fulfill({ json: [episode] });
+    if (path === "/api/episodes/queue-test") return route.fulfill({ json: episode });
+    if (path === "/api/ai-suggest/status") return route.fulfill({ json: { profile: "default", profile_config_found: true, configured: true, executable_available: true, reasons: [] } });
+    if (path.endsWith("/editor/autopilot")) {
+      if (route.request().method() !== "POST") return route.fulfill({ status: 404, body: "not found" });
+      runs++;
+      expect(route.request().postDataJSON()).toEqual({ revision, profile: "default", run_ai: false });
+      items = [keep, filler, aiCut];
+      return route.fulfill({ json: { plan: plan(), revision, autopilot: record } });
+    }
+    if (path.endsWith("/qc")) return route.fulfill({ json: qcReport });
+    if (path.endsWith("/peaks")) return route.fulfill({ json: { start: 0, end: 60, peaks: Array.from({ length: 600 }, (_, i) => [-6000 - (i % 13) * 900, 5000 + (i % 19) * 850]), buckets: 600 } });
+    if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [{ id: 1, start: 0, end: 60, text: "One long take.", words: words([["One", 0, 12.4], ["long", 12.4, 20], ["take.", 20, 60]]) }] } });
+    if (path.endsWith("/editor")) {
+      if (route.request().method() === "PUT") saves++;
+      return route.fulfill({ json: { plan: plan(), revision } });
+    }
+    if (path.includes("/media/")) return route.fulfill({ contentType: "audio/wav", body: wav(60) });
+    return route.fulfill({ status: 404, body: "not found" });
+  });
+  await page.goto("/episodes/queue-test/editor");
+  await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
+  const tab = (name: string) => page.getByRole("tab", { name: new RegExp(`^${name}$`, "i") });
+  await expect(tab("Queue")).toHaveAttribute("aria-selected", "true");
+  // A proposal with no autopilot record is queued for review with parsed confidence.
+  await expect(page.locator('[data-tier="review"] .queue-row')).toHaveCount(1);
+  await expect(page.locator('[data-item="filler-0001"]')).toContainText("0.91");
+  await page.getByRole("button", { name: "Run autopilot", exact: true }).click();
+  await expect(page.locator('[data-tier="auto"] .queue-row')).toHaveCount(1);
+  await expect(page.locator('[data-tier="review"] .queue-row')).toHaveCount(1);
+  await expect(page.getByText("Review disputed — listen before accepting", { exact: true })).toBeVisible();
+  expect(runs).toBe(1);
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(2);
+  await page.getByRole("button", { name: "Accept all auto", exact: true }).click();
+  await expect(page.locator('[data-item="filler-0001"]')).toContainText("Accepted");
+  await page.locator('[data-item="ai-0001"]').getByRole("button", { name: "Accept", exact: true }).click();
+  await expect(page.locator('[data-item="ai-0001"]')).toContainText("Accepted");
+  await expect(page.locator(".editor-status")).toContainText("Unsaved");
+  expect(saves).toBe(0); // Accepting a tiered decision only changes the draft.
+  await expect(page.locator('.editor-items input[type="checkbox"]:checked')).toHaveCount(2);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(page.locator('.editor-items input[type="checkbox"]:checked')).toHaveCount(1);
+  await page.screenshot({ path: testInfo.outputPath("queue-desktop.png"), fullPage: true });
+  await tab("QC").click();
+  await expect(page.getByRole("button", { name: "Check export", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "Check source", exact: true }).click();
+  await expect(page.getByText("Meets the loudness and true peak targets", { exact: true })).toBeVisible();
+  await expect(page.locator('[data-metric="loudness"]')).toContainText("-16.4");
+  await expect(page.locator('[data-metric="truePeak"]')).toContainText("Within target");
+  await page.locator(".qc-span").first().click();
+  expect(Number(await page.getByLabel("Start (seconds)").inputValue())).toBeCloseTo(41.5, 2);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath("queue-mobile.png"), fullPage: true });
   expect(browserErrors).toEqual([]);
 });
 

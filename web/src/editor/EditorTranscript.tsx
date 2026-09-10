@@ -1,0 +1,155 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { PlanItem, TranscriptSegment } from "../api/types";
+import { formatTimeShort } from "../lib/format";
+import { useLocale } from "../i18n";
+import type { Selection } from "./draft";
+
+/** One clickable unit: a transcribed word, or a whole segment when the
+ * transcript carries no word timings. */
+export interface TranscriptUnit {
+  index: number;
+  segmentId: number;
+  text: string;
+  start: number;
+  end: number;
+}
+
+export interface UnitMark {
+  className: string;
+  itemId: string | null;
+}
+
+const PROPOSAL_KINDS = ["cut", "filler", "repeat"];
+
+/** Units of one segment: word spans when timings exist, else the whole line. */
+export function segmentUnits(segment: TranscriptSegment): Array<Omit<TranscriptUnit, "index">> {
+  const words = (segment.words ?? []).filter(word => Number.isFinite(word.start) && Number.isFinite(word.end) && word.end > word.start);
+  if (!words.length) return [{ segmentId: segment.id, text: segment.text, start: segment.start, end: segment.end }];
+  return words.map(word => ({ segmentId: segment.id, text: word.word, start: word.start, end: word.end }));
+}
+
+/** Flatten segments into one indexed unit list so a drag can cross segments. */
+export function flattenUnits(segments: TranscriptSegment[]): TranscriptUnit[] {
+  const units: TranscriptUnit[] = [];
+  for (const segment of segments) for (const unit of segmentUnits(segment)) units.push({ ...unit, index: units.length });
+  return units;
+}
+
+/** Edit decoration for a time range: enabled cuts win over protection, and a
+ * disabled proposal is only a suggestion. */
+export function markFor(start: number, end: number, items: PlanItem[]): UnitMark {
+  const overlaps = (item: PlanItem) => item.start < end && item.end > start;
+  const cut = items.find(item => item.enabled && PROPOSAL_KINDS.includes(item.kind) && overlaps(item));
+  if (cut) return { className: "tx-cut", itemId: cut.id };
+  const protect = items.find(item => item.enabled && item.kind === "protect" && overlaps(item));
+  if (protect) return { className: "tx-protect", itemId: protect.id };
+  const proposal = items.find(item => !item.enabled && PROPOSAL_KINDS.includes(item.kind) && overlaps(item));
+  if (proposal) return { className: "tx-proposal", itemId: proposal.id };
+  return { className: "", itemId: null };
+}
+
+/** Selection spanning two units in either drag direction. */
+export function rangeBetween(units: TranscriptUnit[], from: number, to: number): Selection | null {
+  const a = units[Math.min(from, to)], b = units[Math.max(from, to)];
+  if (!a || !b) return null;
+  return { start: a.start, end: b.end };
+}
+
+interface Props {
+  segments: TranscriptSegment[];
+  items: PlanItem[];
+  currentTime: number;
+  disabled: boolean;
+  onSeek: (time: number) => void;
+  onSelect: (range: Selection) => void;
+  onSelectItem: (itemId: string) => void;
+}
+
+/** Transcript-driven editing: read the words, select them, cut what you read. */
+export function EditorTranscript({ segments, items, currentTime, disabled, onSeek, onSelect, onSelectItem }: Props) {
+  const { t, locale } = useLocale();
+  const [query, setQuery] = useState("");
+  const body = useRef<HTMLDivElement>(null);
+  const activeRef = useRef<HTMLSpanElement>(null);
+  const anchor = useRef<number | null>(null);
+  const dragging = useRef(false);
+  const scrolledAt = useRef(0);
+  const programmatic = useRef(false);
+
+  const units = useMemo(() => flattenUnits(segments), [segments]);
+  const filtered = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return segments;
+    return segments.filter(segment => segment.text.toLowerCase().includes(needle));
+  }, [segments, query]);
+  const marks = useMemo(() => units.map(unit => markFor(unit.start, unit.end, items)), [units, items]);
+  const activeIndex = useMemo(() => units.findIndex(unit => currentTime >= unit.start && currentTime < unit.end), [units, currentTime]);
+  const offsets = useMemo(() => {
+    const map = new Map<number, number>();
+    let running = 0;
+    for (const segment of segments) { map.set(segment.id, running); running += segmentUnits(segment).length; }
+    return map;
+  }, [segments]);
+
+  useEffect(() => {
+    const element = activeRef.current;
+    if (!element || Date.now() - scrolledAt.current < 3000) return;
+    programmatic.current = true;
+    element.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex]);
+
+  useEffect(() => {
+    const stop = () => { dragging.current = false; };
+    window.addEventListener("pointerup", stop);
+    return () => window.removeEventListener("pointerup", stop);
+  }, []);
+
+  function pick(index: number, extend: boolean) {
+    const from = extend && anchor.current !== null ? anchor.current : index;
+    const range = rangeBetween(units, from, index);
+    if (!range) return;
+    if (!extend) anchor.current = index;
+    onSelect(range);
+    if (!extend) onSeek(units[index].start);
+    const mark = marks[index];
+    if (!extend && mark?.itemId) onSelectItem(mark.itemId);
+  }
+
+  return <div className="editor-transcript-pane">
+    <div className="tx-head">
+      <span className="label-caps">{t("transcript.heading")}</span>
+      <input type="text" className="dense-input" aria-label={t("transcript.search")} placeholder={t("transcript.search")}
+        value={query} onChange={event => setQuery(event.target.value)} />
+    </div>
+    <div className="tx-body" ref={body} onScroll={() => {
+      if (programmatic.current) { programmatic.current = false; return; }
+      scrolledAt.current = Date.now();
+    }} onPointerMove={event => {
+      if (!dragging.current || disabled) return;
+      const target = (event.target as HTMLElement | null)?.closest?.("[data-unit]");
+      const index = target ? Number(target.getAttribute("data-unit")) : NaN;
+      if (Number.isInteger(index)) pick(index, true);
+    }}>
+      {filtered.map(segment => {
+        const base = offsets.get(segment.id) ?? 0;
+        return <p className="tx-seg" key={segment.id}>
+          <button type="button" className="tx-time mono" onClick={() => onSeek(segment.start)}>{formatTimeShort(segment.start, locale)}</button>
+          {segmentUnits(segment).map((unit, position) => {
+            const index = base + position;
+            const mark = marks[index] ?? { className: "", itemId: null };
+            const active = index === activeIndex;
+            return <span key={index} data-unit={index} ref={active ? activeRef : undefined}
+              className={`tx-word${mark.className ? ` ${mark.className}` : ""}${active ? " tx-active" : ""}`}
+              onPointerDown={event => {
+                if (disabled) return;
+                event.preventDefault();
+                dragging.current = true;
+                pick(index, event.shiftKey);
+              }}>{unit.text}{unit.text.endsWith(" ") ? "" : " "}</span>;
+          })}
+        </p>;
+      })}
+      {filtered.length === 0 && <p className="tx-empty">{t("transcript.noResults")}</p>}
+    </div>
+  </div>;
+}

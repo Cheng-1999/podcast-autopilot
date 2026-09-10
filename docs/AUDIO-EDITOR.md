@@ -103,31 +103,118 @@ transients; the lighter RMS layer shows average energy. Stereo channels are
 not summed, so opposite-phase material does not disappear. Amplitude stays fixed-scale:
 dense/loud passages can genuinely look filled; the editor does not invent gaps.
 
-1. Drag across the waveform to select a range. Drag either green edge to refine it,
-   or enter exact start/end seconds. Number inputs support 0.01-second steps.
-2. **Listen to selection** auditions the cleaned source. **Cut selection** changes
-   only the draft. Undo/redo includes manual cuts and filler/repeat decisions.
-3. **Splice-only A/B auditioning**: Audition a localized window around any cut or selection
-   without rendering the full recording. **Audition Cut [A]** previews the splice with cut
-   removed and crossfade applied. **Audition Original [B]** previews the uncut original audio
-   over the exact same window. Configurable pre-roll and post-roll durations (0.1s to 5.0s,
-   default 1.5s) allow precise verification of splice transparency.
-4. **Clip gain and crossfade curves**: Select any cut or segment to adjust individual
-   **Clip Gain** (-12 dB to +12 dB), **Fade In** (0.00s to 5.00s), and **Fade Out**
-   (0.00s to 5.00s) in the contextual item inspector. The global **Crossfade curve** dropdown
-   supports `tri` (linear/triangular), `qsin` (quarter-sine), `esin` (exponential), `log`
-   (logarithmic), and `hsin` (half-sine) with immediate rendering into FFmpeg acrossfade filter graphs.
-5. **Render edited preview** renders the entire part with the production renderer,
-   including its crossfades and profile settings. The separate preview player uses
-   edited time; the waveform and transcript always use source time. Changing the
-   draft makes the old preview unavailable until rendered again.
-6. **Save** validates and atomically replaces the plan. **Save & apply** also queues
-   the existing pipeline to update the episode export. **Download edited WAV**
-   downloads the current part preview; it is not the assembled episode MP3.
+## Workspace layout (2026-09-10)
+
+The editor is one compact workspace instead of a vertical stack of panels:
+
+1. **Header**: Back, Audio Editor, episode title, part selector.
+2. **Actions bar**: Undo, Redo, save state, project-backup state, Save,
+   Save & apply, Reload saved plan.
+3. **Transport**: the cleaned-source player, playhead time over total length in
+   tabular figures, Listen to selection, Time window, Previous/Next window,
+   Zoom to selection, Timeline position, and the stereo Source monitor when the
+   part has two channels. There is one transport for the whole workspace.
+4. **Overview**: a 44px minimap of the entire recording drawn from the existing
+   2,000-bucket peaks. Enabled cuts are red ticks along the top, enabled
+   protections amber, the white line is the playhead and the blue rectangle is
+   the detail viewport. Click or drag anywhere on it to move the time window.
+5. **Timeline**: the detail waveform, unchanged in behaviour and labels.
+6. **Selection row**: Start, End, Cut selection, Protect selection from cuts,
+   Audition Cut [A], Audition Original [B], pre-roll, post-roll, Crossfade curve.
+7. **Item inspector row**: shown only while the selection matches an item. It
+   carries the kind and reason, Clip gain (-12 to +12 dB), Fade in, Fade out
+   (0.00 to 5.00 s) and its own A/B audition buttons.
+8. **Main grid**: transcript on the left, tabbed inspector on the right.
+
+The inspector tabs are **Queue** (autopilot decisions), **Edits** (the cut and
+proposal list), **AI** (AI suggestions and AI review history), **Versions**
+(saved versions and project draft backups), **QC** (audio measurement) and
+**Preview** (render, play and download the edited WAV). They are real ARIA tabs
+with `aria-selected`; the active tab is remembered per browser tab in
+`sessionStorage` under `autopilot.editor.tab` and defaults to Queue. Below
+760px the grid stacks into one column and the tab strip wraps; there is no
+horizontal scrolling at 390px.
+
+## Transcript-driven editing
+
+The transcript pane is an editing surface, not a read-only list. When the
+transcript carries word timings each word is its own span; otherwise the whole
+segment is one span and everything below still works at segment resolution.
+
+- Click a word to move the playhead there and select that word.
+- Drag across words, or shift-click a second word, to select from the first
+  word's start to the last word's end. The waveform selection follows, so
+  **Cut selection** and Delete remove exactly what you read.
+- Words inside an enabled cut, filler or repeat are red and struck through
+  (`.tx-cut`); words inside a disabled proposal are amber with a dotted
+  underline (`.tx-proposal`); words inside enabled protection have an amber
+  background (`.tx-protect`).
+- Clicking a marked span selects that item, which opens the item inspector row.
+- The word under the playhead is highlighted and scrolled into view, except for
+  three seconds after you scroll the pane yourself.
+- The search box filters segments; it does not change the plan.
+
+## Editing walkthrough
+
+1. Select audio on the waveform, in the transcript, or by typing exact start and
+   end seconds (0.01-second steps). Drag either green waveform edge to refine.
+2. **Listen to selection** auditions the cleaned source. **Cut selection**
+   changes only the draft. Undo/redo covers manual cuts, filler and repeat
+   decisions, protections, clip gain and fades.
+3. **Splice-only A/B auditioning** renders a localized window around any cut or
+   selection instead of the whole recording. **Audition Cut [A]** plays the
+   splice with the cut applied and the crossfade in place; **Audition Original
+   [B]** plays the untouched audio over the same window. Pre-roll and post-roll
+   are configurable from 0.1 s to 5.0 s (default 1.5 s).
+4. The **Crossfade curve** applies to the whole part: `tri` (linear), `qsin`
+   (equal power), `esin` (exponential), `log` (logarithmic), `hsin` (half sine).
+   It is written into the FFmpeg acrossfade filter graph on render and export.
+5. **Preview tab, Render edited preview** renders the entire part with the
+   production renderer, including its crossfades and profile settings. The
+   preview player uses edited time; the waveform and transcript always use source
+   time. Changing the draft marks the preview out of date until you render again.
+   **Download edited WAV** downloads that part preview, not the assembled episode.
+6. **Save** validates and atomically replaces the plan. **Save & apply** also
+   queues the existing pipeline to update the episode export.
 
 Shortcuts: Space plays/pauses the source; Ctrl/Cmd+Z undoes; Ctrl/Cmd+Shift+Z
-redoes; Delete cuts the selection; 'A' auditions cut splice; 'B' auditions original uncut audio.
-Text/number fields keep their normal keyboard behavior.
+redoes; Delete cuts the selection; `[` and `]` set the selection start and end
+to the playhead; Shift+A and Shift+B audition the cut and the original splice.
+Text, number and select fields keep their normal keyboard behaviour.
+
+## Autopilot queue (Queue tab)
+
+**Run autopilot** tiers the current proposals into auto, needs review and
+rejected, writes `autopilot.json` for the part, and replaces the draft with the
+returned plan; the undo stack starts again from that plan, exactly as Reload
+does. **Run with fresh AI review** is offered only when an AI suggest command is
+configured and available. Running with unsaved edits asks for confirmation
+first, because the returned plan replaces them.
+
+Each row shows the time range, kind, reason, confidence as a flat bar and a
+number, the review consensus when there is one, A/B audition buttons, and
+**Accept** or **Skip**. Accept enables that item in the draft as one undoable
+step; **Accept all auto** enables every still-disabled auto-tier item in a
+single step. Skipping hides a row for this browser tab only (`sessionStorage`
+key `autopilot.queue.skipped:<episode>:<part>`) and never changes the plan.
+Reviewer votes sit in a collapsed block. Nothing in this tab writes to the
+project until you Save: accepting a decision leaves the editor Unsaved, and Undo
+restores the previous decision.
+
+Proposals with no autopilot decision yet are still listed under needs review,
+with confidence read from the proposal reason using the same rule as the
+backend, so the queue is useful before the first run.
+
+## Audio QC (QC tab)
+
+**Check source** measures the cleaned source; **Check export** measures the
+saved export and stays disabled until one exists. Neither button changes audio,
+and nothing is measured until you ask. The table lists integrated loudness, true
+peak, loudness range, sample peak, RMS, clipped samples and DC offset with the
+profile target and a pass/fail dot; loudness range, sample peak and RMS are
+advisory. Long silence spans are listed and clickable: choosing one moves the
+selection and the playhead to that span. Export freshness reports `current`,
+`stale` with the mismatching inputs, or `unverified` when there is no receipt.
 
 ## Data and concurrency
 
@@ -160,7 +247,10 @@ Text/number fields keep their normal keyboard behavior.
 `POST .../editor/splice-preview` accepts `{draft, cut_id, cut_start_s, cut_end_s, pre_roll_s, post_roll_s, mode: "cut"|"original", render}` and returns localized audition WAV audio.
 `GET .../plan/ai-suggest/runs` lists historical multi-CLI proposal and review runs with provenance.
 `GET .../plan/ai-suggest/runs/{run_id}` retrieves detailed candidate decisions and reviewer votes.
-`GET .../parts/{part}/qc` evaluates EBU R128 loudness, true peak, clipping, DC offset, and silence spans.
+`GET .../parts/{part}/qc?variant=source|edited` evaluates EBU R128 loudness, true peak, clipping, DC offset,
+silence spans and export freshness; the QC tab calls it only on demand.
+`POST .../editor/autopilot` accepts `{revision, profile, run_ai}` and returns `{plan, revision, autopilot}`;
+`GET` at the same URL returns the latest autopilot record or 404. The Queue tab uses both.
 The server retains canonical source/profile settings; clients submit items and optional render overrides.
 
 ## Verification

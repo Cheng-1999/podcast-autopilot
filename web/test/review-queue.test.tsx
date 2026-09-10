@@ -1,0 +1,268 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { ReviewQueue } from "../src/editor/ReviewQueue";
+import type { AutopilotRecord, AutopilotRunResult } from "../src/editor/autopilotApi";
+import * as autopilotApi from "../src/editor/autopilotApi";
+import type { PlanItem } from "../src/api/types";
+
+vi.mock("../src/i18n", () => ({
+  useLocale: () => ({
+    locale: "en",
+    t: (key: string, params?: Record<string, unknown>) =>
+      params ? `${key}[${Object.entries(params).map(([k, v]) => `${k}=${v}`).join(",")}]` : key,
+  }),
+}));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+let root: ReturnType<typeof createRoot>;
+let container: HTMLDivElement;
+
+const items: PlanItem[] = [
+  { id: "filler-1", kind: "filler", start: 12.31, end: 12.62, reason: "filler:um p=0.91", enabled: false },
+  { id: "repeat-1", kind: "repeat", start: 20, end: 22.5, reason: "repeat:0.83 duplicate opening", enabled: false },
+  { id: "ai-0001", kind: "cut", start: 30, end: 40, reason: "AI: long tangent", enabled: false },
+  { id: "cut-pause", kind: "cut", start: 50, end: 51.2, reason: "pause 1.20s", enabled: false },
+  { id: "keep-1", kind: "keep", start: 0, end: 60, reason: "keep", enabled: true },
+];
+
+const record: AutopilotRecord = {
+  schema: "podcast-autopilot.autopilot/v1",
+  created: "2026-09-10T12:00:00+00:00",
+  mode: "assist",
+  source_sha256: "abc",
+  policy: {},
+  decisions: [
+    { item_id: "filler-1", kind: "filler", start: 12.31, end: 12.62, reason: "filler:um p=0.91", confidence: 0.91, tier: "auto", rules: ["confidence 0.91 >= 0.85"], consensus: null, reviews: [] },
+    {
+      item_id: "ai-0001", kind: "cut", start: 30, end: 40, reason: "AI: long tangent", confidence: 0.5, tier: "review",
+      rules: ["mode assist keeps AI cuts for human review"], consensus: "disputed",
+      reviews: [
+        { provider: "claude", decision: "approve", reason: "Off topic" },
+        { provider: "codex", decision: "reject", reason: "Relevant banter" },
+      ],
+    },
+    { item_id: "repeat-1", kind: "repeat", start: 20, end: 22.5, reason: "repeat:0.83 duplicate opening", confidence: 0.83, tier: "rejected", rules: ["protected"], consensus: null, reviews: [] },
+  ],
+  summary: { auto: 1, review: 1, rejected: 1, seconds_auto: 0.31, seconds_review: 10, removed_fraction: 0.042, limit_fraction: 0.25 },
+};
+
+const runResult: AutopilotRunResult = {
+  plan: { schema: "podcast-autopilot.plan/v1", created: "", source: { path: "a.wav", sha256: "abc", duration: 60, sr: 48000, channels: 1 }, items, profile: { name: "default" } } as unknown as AutopilotRunResult["plan"],
+  revision: "rev2",
+  autopilot: record,
+};
+
+function buttons(text: string): HTMLButtonElement[] {
+  return Array.from(container.querySelectorAll("button")).filter(b => b.textContent === text);
+}
+
+function row(itemId: string): HTMLElement | null {
+  return container.querySelector(`[data-item="${itemId}"]`);
+}
+
+async function renderQueue(props: Partial<Parameters<typeof ReviewQueue>[0]> = {}) {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const handlers = {
+    onRun: props.onRun ?? vi.fn(),
+    onSelect: props.onSelect ?? vi.fn(),
+    onToggle: props.onToggle ?? vi.fn(),
+    onAcceptMany: props.onAcceptMany ?? vi.fn(),
+    onAudition: props.onAudition ?? vi.fn(),
+  };
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <ReviewQueue
+          id="ep1" part="part1" profile="default" revision="rev1"
+          items={items} disabled={false} dirty={false} aiReady={false}
+          {...handlers}
+          {...props}
+        />
+      </QueryClientProvider>
+    );
+  });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  return handlers;
+}
+
+beforeEach(() => {
+  sessionStorage.clear();
+  vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue(record);
+});
+
+afterEach(() => {
+  if (root) act(() => root.unmount());
+  container?.remove();
+  vi.restoreAllMocks();
+});
+
+describe("ReviewQueue", () => {
+  it("groups decisions by tier with counts and never queues pause cuts", async () => {
+    await renderQueue();
+    const auto = container.querySelector('[data-tier="auto"]')!;
+    const review = container.querySelector('[data-tier="review"]')!;
+    const rejected = container.querySelector('[data-tier="rejected"]')!;
+    expect(auto.textContent).toContain("editor.queue.tier.auto");
+    expect(auto.textContent).toContain("editor.queue.groupCount[count=1]");
+    expect(review.textContent).toContain("editor.queue.groupCount[count=1]");
+    expect(rejected.textContent).toContain("editor.queue.groupCount[count=1]");
+    expect(row("filler-1")).not.toBeNull();
+    expect(row("cut-pause")).toBeNull();
+    expect(row("keep-1")).toBeNull();
+  });
+
+  it("shows the summary line with seconds and removal fraction against the limit", async () => {
+    await renderQueue();
+    expect(container.textContent).toContain("editor.queue.mode.assist");
+    expect(container.textContent).toContain("editor.queue.summary[auto=0.3,review=10.0,removed=4.2,limit=25.0]");
+  });
+
+  it("shows confidence with two decimals for decisions", async () => {
+    await renderQueue();
+    expect(row("filler-1")!.textContent).toContain("0.91");
+    expect(row("ai-0001")!.textContent).toContain("0.50");
+  });
+
+  it("lists undecided proposals under review with confidence parsed from the reason", async () => {
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue(null);
+    await renderQueue();
+    const review = container.querySelector('[data-tier="review"]')!;
+    expect(review.textContent).toContain("editor.queue.groupCount[count=3]");
+    expect(row("filler-1")!.textContent).toContain("0.91");
+    expect(row("repeat-1")!.textContent).toContain("0.83");
+    expect(row("ai-0001")!.textContent).toContain("0.00");
+    expect(row("filler-1")!.textContent).toContain("editor.queue.noDecision");
+  });
+
+  it("renders an empty state and keeps the run button when no record exists", async () => {
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue(null);
+    await renderQueue({ items: [] });
+    expect(container.textContent).toContain("editor.queue.empty");
+    expect(buttons("editor.queue.run").length).toBe(1);
+    expect(buttons("editor.queue.run")[0].disabled).toBe(false);
+  });
+
+  it("runs autopilot and forwards the result to onRun", async () => {
+    const run = vi.spyOn(autopilotApi, "runAutopilot").mockResolvedValue(runResult);
+    const { onRun } = await renderQueue({ aiReady: true });
+    const checkbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    await act(async () => { checkbox.click(); });
+    await act(async () => { buttons("editor.queue.run")[0].click(); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(run).toHaveBeenCalledWith("ep1", "part1", "rev1", "default", true);
+    expect(onRun).toHaveBeenCalledWith(runResult);
+  });
+
+  it("asks for confirmation before replacing an unsaved draft", async () => {
+    const run = vi.spyOn(autopilotApi, "runAutopilot").mockResolvedValue(runResult);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await renderQueue({ dirty: true });
+    await act(async () => { buttons("editor.queue.run")[0].click(); });
+    expect(confirm).toHaveBeenCalledWith("editor.queue.dirtyConfirm");
+    expect(run).not.toHaveBeenCalled();
+
+    confirm.mockReturnValue(true);
+    await act(async () => { buttons("editor.queue.run")[0].click(); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a failed run in an alert", async () => {
+    vi.spyOn(autopilotApi, "runAutopilot").mockRejectedValue(new Error("409 stale revision"));
+    await renderQueue();
+    await act(async () => { buttons("editor.queue.run")[0].click(); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("409 stale revision");
+  });
+
+  it("reports a failed record fetch in an alert", async () => {
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockRejectedValue(new Error("qc backend down"));
+    await renderQueue();
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("qc backend down");
+  });
+
+  it("accepts one row through onToggle", async () => {
+    const { onToggle } = await renderQueue();
+    const accept = Array.from(row("filler-1")!.querySelectorAll("button")).find(b => b.textContent === "editor.queue.accept")!;
+    await act(async () => { accept.click(); });
+    expect(onToggle).toHaveBeenCalledWith("filler-1");
+  });
+
+  it("shows accepted state for enabled items instead of an accept button", async () => {
+    await renderQueue({ items: items.map(item => item.id === "filler-1" ? { ...item, enabled: true } : item) });
+    expect(row("filler-1")!.textContent).toContain("editor.queue.accepted");
+    expect(Array.from(row("filler-1")!.querySelectorAll("button")).some(b => b.textContent === "editor.queue.accept")).toBe(false);
+  });
+
+  it("accepts every disabled auto-tier item in one step", async () => {
+    const { onAcceptMany } = await renderQueue();
+    await act(async () => { buttons("editor.queue.acceptAll")[0].click(); });
+    expect(onAcceptMany).toHaveBeenCalledWith(["filler-1"]);
+  });
+
+  it("disables accept all when no auto item is pending", async () => {
+    await renderQueue({ items: items.map(item => item.id === "filler-1" ? { ...item, enabled: true } : item) });
+    expect(buttons("editor.queue.acceptAll")[0].disabled).toBe(true);
+  });
+
+  it("hides a skipped row and persists the skip in sessionStorage", async () => {
+    await renderQueue();
+    const skip = Array.from(row("ai-0001")!.querySelectorAll("button")).find(b => b.textContent === "editor.queue.skip")!;
+    await act(async () => { skip.click(); });
+    expect(row("ai-0001")).toBeNull();
+    expect(sessionStorage.getItem("autopilot.queue.skipped:ep1:part1")).toBe('["ai-0001"]');
+    expect(container.textContent).toContain("editor.queue.skipped[count=1]");
+  });
+
+  it("restores skipped rows from sessionStorage on mount and can show them again", async () => {
+    sessionStorage.setItem("autopilot.queue.skipped:ep1:part1", '["filler-1"]');
+    await renderQueue();
+    expect(row("filler-1")).toBeNull();
+    await act(async () => { buttons("editor.queue.showSkipped")[0].click(); });
+    expect(row("filler-1")).not.toBeNull();
+  });
+
+  it("auditions the cut and the original for a row", async () => {
+    const { onAudition } = await renderQueue();
+    const rowButtons = Array.from(row("ai-0001")!.querySelectorAll("button"));
+    await act(async () => { rowButtons.find(b => b.textContent === "editor.queue.auditionCut")!.click(); });
+    await act(async () => { rowButtons.find(b => b.textContent === "editor.queue.auditionOriginal")!.click(); });
+    expect(onAudition).toHaveBeenNthCalledWith(1, "cut", "ai-0001");
+    expect(onAudition).toHaveBeenNthCalledWith(2, "original", "ai-0001");
+  });
+
+  it("selects the range when the row time is clicked", async () => {
+    const { onSelect } = await renderQueue();
+    const range = row("ai-0001")!.querySelector(".editor-range") as HTMLButtonElement;
+    await act(async () => { range.click(); });
+    expect(onSelect).toHaveBeenCalledWith({ start: 30, end: 40 }, "ai-0001");
+  });
+
+  it("keeps reviewer votes and the tier rule visible on the row", async () => {
+    await renderQueue();
+    const details = row("ai-0001")!.querySelector("details")!;
+    expect(details.querySelector("summary")?.textContent).toBe("editor.queue.votes");
+    expect(details.textContent).toContain("Off topic");
+    expect(details.textContent).toContain("Relevant banter");
+    expect(details.textContent).toContain("editor.vote.approve");
+    expect(row("ai-0001")!.textContent).toContain("editor.consensus.disputed");
+    expect(row("ai-0001")!.textContent).toContain("mode assist keeps AI cuts for human review");
+  });
+
+  it("hides the AI checkbox when no AI reviewer is configured", async () => {
+    await renderQueue({ aiReady: false });
+    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+  });
+
+  it("disables the action buttons when the editor is busy", async () => {
+    await renderQueue({ disabled: true });
+    expect(buttons("editor.queue.run")[0].disabled).toBe(true);
+    expect(buttons("editor.queue.acceptAll")[0].disabled).toBe(true);
+    expect(buttons("editor.queue.accept")[0].disabled).toBe(true);
+  });
+});

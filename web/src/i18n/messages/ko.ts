@@ -6,6 +6,7 @@ const ko: Record<MessageKey, string> = {
   "profiles.empty": "profiles/에 .yaml 파일을 추가한 후 다시 시도하세요.",
   "profiles.retry": "프로필 다시 불러오기",
   ...editorKo,
+  ...inspectorKo,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "대시보드",
   "nav.episodes": "에피소드",
@@ -43,3 +44,4 @@ const ko: Record<MessageKey, string> = {
 
 export default ko;
 import { editorKo } from "../../editor/messages";
+import { inspectorKo } from "../../editor/inspectorMessages";

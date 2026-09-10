@@ -6,6 +6,7 @@ const ja: Record<MessageKey, string> = {
   "profiles.empty": "profiles/ に .yaml ファイルを追加して再試行してください。",
   "profiles.retry": "プロファイルを再取得",
   ...editorJa,
+  ...inspectorJa,
   "app.brand": "AUTOPILOT",
   "app.brand.sub": "ダッシュボード",
   "nav.episodes": "エピソード",
@@ -42,3 +43,4 @@ const ja: Record<MessageKey, string> = {
 
 export default ja;
 import { editorJa } from "../../editor/messages";
+import { inspectorJa } from "../../editor/inspectorMessages";

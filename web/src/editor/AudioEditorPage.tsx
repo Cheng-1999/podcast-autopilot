@@ -1,18 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { fetchEpisode, fetchPeaks, fetchTranscript, mediaUrl, parseReapplyOptions, runEpisode } from "../api/client";
+import { fetchAiSuggestStatus, fetchEpisode, fetchPeaks, fetchTranscript, mediaUrl, parseReapplyOptions, runEpisode } from "../api/client";
 import { useLocale } from "../i18n";
 import { registerNavigationGuard } from "../lib/navigationGuard";
 import { formatTimeTenths } from "../lib/format";
-import { TranscriptPane } from "../components/TranscriptPane";
 import { loadEditor, saveEditor, renderPreview, loadSavedVersion, backupProjectDraft, auditionSplice, type EditorSnapshot } from "./api";
 import { SavedVersions } from "./SavedVersions";
 import { AIReviewHistory } from "./AIReviewHistory";
 import { ChannelMonitor, type MonitorMode } from "./channelMonitor";
-import { change, undo, redo, cutSelection, protectSelection, toggleEdit, updateItem, type History, type Selection } from "./draft";
+import { change, undo, redo, cutSelection, enableMany, protectSelection, toggleEdit, updateItem, type History, type Selection } from "./draft";
 import { Timeline } from "./Timeline";
+import { Overview } from "./Overview";
+import { EditorTranscript } from "./EditorTranscript";
 import { AISuggestions } from "./AISuggestions";
+import { ReviewQueue } from "./ReviewQueue";
+import { QCPanel } from "./QCPanel";
 import { draftKey, parseDraft, canRestore, type StoredDraft } from "./recovery";
 import "./editor.css";
 
@@ -25,6 +28,7 @@ export function AudioEditorPage() {
   const guard = useRef<() => boolean>(() => true);
   const parts = episode?.parts_detail?.map(p => p.stem) ?? episode?.parts.map(p => p.replace(/\.[^.]+$/, "")) ?? [];
   const active = parts.includes(part) ? part : parts[0] ?? "";
+  const exported = Boolean(episode?.parts_detail?.find(detail => detail.stem === active)?.loudness_after);
   return <section className="audio-editor">
     <header className="editor-header">
       <div><button className="dense-btn" onClick={() => { if (guard.current()) navigate(`/episodes/${id}`); }}>{t("nav.back")}</button>
@@ -35,11 +39,22 @@ export function AudioEditorPage() {
     </header>
     {error && <p role="alert">{error.message}</p>}
     {!episode ? <p>{t("editor.loading")}</p> : !active ? <p>{t("editor.prepare")}</p> :
-      <EditorSession key={`${id}/${active}`} id={id} part={active} reapply={episode.reapply_command} setGuard={fn => { guard.current = fn; }} />}
+      <EditorSession key={`${id}/${active}`} id={id} part={active} reapply={episode.reapply_command} exported={exported} setGuard={fn => { guard.current = fn; }} />}
   </section>;
 }
 
-function EditorSession({ id, part, reapply, setGuard }: { id: string; part: string; reapply: string | null; setGuard: (fn: () => boolean) => void }) {
+const TABS = ["queue", "edits", "ai", "versions", "qc", "preview"] as const;
+type Tab = typeof TABS[number];
+const TAB_STORAGE = "autopilot.editor.tab";
+
+function storedTab(): Tab {
+  try {
+    const stored = sessionStorage.getItem(TAB_STORAGE);
+    return TABS.includes(stored as Tab) ? stored as Tab : "queue";
+  } catch { return "queue"; }
+}
+
+function EditorSession({ id, part, reapply, exported, setGuard }: { id: string; part: string; reapply: string | null; exported: boolean; setGuard: (fn: () => boolean) => void }) {
   const { t, locale } = useLocale();
   const navigate = useNavigate();
   const [snapshot, setSnapshot] = useState<EditorSnapshot | null>(null);
@@ -52,6 +67,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   const [rendering, setRendering] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
+  const [tab, setTab] = useState<Tab>(storedTab);
   const [recovery, setRecovery] = useState<StoredDraft | null>(null);
   const [unreadableBackup, setUnreadableBackup] = useState<string | null>(null);
   const [storageFailed, setStorageFailed] = useState(false);
@@ -80,6 +96,10 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   const initializedView = useRef(false);
   const { data: peaks, error: peaksError } = useQuery({ queryKey: ["peaks", id, part], queryFn: () => fetchPeaks(id, part) });
   const { data: transcript } = useQuery({ queryKey: ["transcript", id, part], queryFn: () => fetchTranscript(id, part) });
+  const profileName = snapshot?.plan.profile.name ?? "";
+  // Same query key as AISuggestions: the status is fetched once and shared.
+  const aiStatus = useQuery({ queryKey: ["ai-suggest-status", profileName], queryFn: () => fetchAiSuggestStatus(profileName), enabled: profileName !== "" });
+  const aiReady = Boolean(aiStatus.data?.configured && aiStatus.data.executable_available);
   const itemsKey = JSON.stringify(history.present);
   const backupIdentity = JSON.stringify([snapshot?.revision, itemsKey]);
   const backupStatus = projectBackupItems === backupIdentity ? projectBackup : "pending";
@@ -87,6 +107,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
   const backupPending = recovery !== null || unreadableBackup !== null;
   const stale = preview !== null && preview.items !== itemsKey;
   const duration = snapshot?.plan.source.duration ?? 0;
+  const span = duration / (zoom || 1) || duration;
   useEffect(() => {
     if (!snapshot || !dirty || backupPending || busy) return;
     let cancelled = false;
@@ -149,11 +170,22 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
     return () => { registerNavigationGuard(null); setGuard(() => true); window.removeEventListener("beforeunload", unload); };
   }, [dirty, busy, t, setGuard]);
   useEffect(() => { if (stale) editedAudio.current?.pause(); }, [stale]);
+  function selectTab(next: Tab) {
+    setTab(next);
+    // Per-viewer convenience only: a browser that refuses storage still switches.
+    try { sessionStorage.setItem(TAB_STORAGE, next); } catch { /* ignore */ }
+  }
   function seek(value: number) {
 
     stopAt.current = null;
     if (audio.current) audio.current.currentTime = value;
     setTime(value);
+  }
+  function focusRange(range: Selection, itemId?: string) {
+    setSelection(range);
+    setSelectedItemId(itemId ?? null);
+    setOffset(Math.max(0, range.start - 1));
+    seek(range.start);
   }
   const cut = useCallback(() => {
     if (busy || backupPending) return;
@@ -169,20 +201,6 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
     editedAudio.current?.pause();
     try { await audio.current.play(); } catch (err) { setError((err as Error).message); }
   }
-  useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      if (busy || backupPending || !snapshot || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || event.target instanceof HTMLMediaElement || (event.target instanceof HTMLElement && event.target.isContentEditable)) return;
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
-        event.preventDefault(); setHistory(current => event.shiftKey ? redo(current) : undo(current));
-      } else if (event.key === "Delete") { event.preventDefault(); cut(); }
-      else if (event.key === " " && !(event.target instanceof HTMLButtonElement)) {
-        event.preventDefault(); stopAt.current = null;
-        if (audio.current?.paused) { editedAudio.current?.pause(); void audio.current.play().catch(err => setError(err.message)); }
-        else audio.current?.pause();
-      }
-    };
-    window.addEventListener("keydown", handler); return () => window.removeEventListener("keydown", handler);
-  }, [busy, backupPending, snapshot, cut]);
   async function handleAudition(mode: "cut" | "original", cutId?: string) {
     if (!snapshot || busy || auditioning !== null) return;
     setAuditioning(mode); setError("");
@@ -215,6 +233,31 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       if (mounted.current) setAuditioning(null);
     }
   }
+  // Keyboard shortcuts read the newest playhead and selection without
+  // re-registering the listener on every frame of playback.
+  const latest = useRef({ time, validRange, audition: handleAudition });
+  latest.current = { time, validRange, audition: handleAudition };
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (busy || backupPending || !snapshot || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || event.target instanceof HTMLMediaElement || (event.target instanceof HTMLElement && event.target.isContentEditable)) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+        event.preventDefault(); setHistory(current => event.shiftKey ? redo(current) : undo(current));
+      } else if (event.key === "Delete") { event.preventDefault(); cut(); }
+      else if (event.key === "[" || event.key === "]") {
+        event.preventDefault();
+        const at = latest.current.time;
+        setSelection(current => event.key === "[" ? { start: at, end: Math.max(at, current.end) } : { start: Math.min(current.start, at), end: at });
+      } else if (event.shiftKey && (event.key === "A" || event.key === "B")) {
+        event.preventDefault();
+        if (latest.current.validRange) void latest.current.audition(event.key === "A" ? "cut" : "original");
+      } else if (event.key === " " && !(event.target instanceof HTMLButtonElement)) {
+        event.preventDefault(); stopAt.current = null;
+        if (audio.current?.paused) { editedAudio.current?.pause(); void audio.current.play().catch(err => setError(err.message)); }
+        else audio.current?.pause();
+      }
+    };
+    window.addEventListener("keydown", handler); return () => window.removeEventListener("keydown", handler);
+  }, [busy, backupPending, snapshot, cut]);
   async function save(apply = false) {
     if (!snapshot || busy || backupPending) return;
     setBusy(true); setError("");
@@ -237,8 +280,18 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
     } catch (err) { if (mounted.current) setError((err as Error).message); }
     finally { if (mounted.current) { setBusy(false); setRendering(false); } }
   }
+  function acceptSuggestion(suggestion: { start: number; end: number; reason: string }): boolean {
+    try {
+      const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
+      setHistory(current => change(current, cutSelection(current.present, suggestion, duration, `ai-${token}`, suggestion.reason)));
+      setSaved(false); setError(""); return true;
+    } catch (err) { setError(t((err as Error).message === "protected" ? "editor.protectedError" : (err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); return false; }
+  }
   const selectedItem = selectedItemId ? history.present.find(it => it.id === selectedItemId) : undefined;
   const matchedItem = selectedItem ?? (validRange ? (history.present.find(it => Math.abs(it.start - selection.start) < 0.01 && Math.abs(it.end - selection.end) < 0.01) ?? history.present.find(it => it.kind === "keep" && it.start <= selection.start && it.end >= selection.end)) : undefined);
+  const editable = ["cut", "filler", "repeat", "protect"];
+  const panel = (name: Tab, children: ReactNode) =>
+    <div className="editor-panel" role="tabpanel" id={`editor-panel-${name}`} aria-labelledby={`editor-tab-${name}`} hidden={tab !== name} key={name}>{children}</div>;
   return <>
     {error && <p className="editor-error" role="alert">{error}</p>}
     {storageFailed && <div><p role="alert">{t("editor.storageFailed")}</p><button className="dense-btn" onClick={() => setStorageAttempt(value => value + 1)}>{t("editor.retryBackup")}</button></div>}
@@ -258,7 +311,7 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
         }}>{t("editor.discardDraft")}</button>
       </div>
     </section>}
-    <div className="editor-toolbar">
+    <div className="editor-toolbar editor-actions">
       <button className="dense-btn" disabled={busy || !history.past.length} onClick={() => setHistory(undo)}>{t("editor.undo")}</button>
       <button className="dense-btn" disabled={busy || !history.future.length} onClick={() => setHistory(redo)}>{t("editor.redo")}</button>
       <span className="editor-status" role="status">{dirty ? t("review.unsaved") : saved ? t("editor.saved") : ""}</span>
@@ -269,55 +322,54 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
       <button className="dense-btn" disabled={busy} onClick={() => { if ((!dirty && !backupPending) || window.confirm(t("review.leaveConfirm"))) void reload(false); }}>{t("editor.reload")}</button>
     </div>
     {!snapshot ? <p>{busy ? t("editor.loading") : t("editor.prepare")}</p> : <>
-      <section className="editor-surface">
-        <h2>{t("editor.source")}</h2>
-        <audio ref={audio} controls preload="metadata" src={mediaUrl(id, `parts/${part}/${part}.clean.wav`)}
-          onPlay={() => { editedAudio.current?.pause(); void monitor.current?.resume().catch(err => { audio.current?.pause(); setError(err.message); }); }} onError={() => setError(t("editor.audioError"))}
-          onTimeUpdate={() => {
-            const source = audio.current!; setTime(source.currentTime);
-            if (stopAt.current !== null && source.currentTime >= stopAt.current) { source.pause(); stopAt.current = null; }
-          }} />
-        {snapshot.plan.source.channels === 2 && <label>{t("editor.sourceMonitor")}
-          <select aria-label={t("editor.sourceMonitor")} value={monitorMode} disabled={monitorBusy} onChange={async event => {
-            const mode = event.target.value as MonitorMode;
-            if (!audio.current) return;
-            setMonitorBusy(true);
-            try {
-              monitor.current ??= new ChannelMonitor(audio.current);
-              await monitor.current.setMode(mode);
-              if (mounted.current) setMonitorMode(mode);
-            } catch (err) { if (mounted.current) setError((err as Error).message); }
-            finally { if (mounted.current) setMonitorBusy(false); }
-          }}>
-            <option value="stereo">{t("editor.monitorStereo")}</option>
-            <option value="left">{t("editor.monitorLeft")}</option>
-            <option value="right">{t("editor.monitorRight")}</option>
-          </select>
-        </label>}
-        <p>{t("editor.hint")}</p>
-        {peaksError && <p role="alert">{peaksError.message}</p>}
-        <Timeline id={id} part={part} peaks={peaks?.peaks ?? []} duration={duration} items={history.present} selection={selection} time={time} zoom={zoom} offset={offset} disabled={busy || backupPending} label={t("editor.hint")} onSelect={setSelection} onSeek={seek} />
-        <div className="editor-toolbar">
-          <label>{t("editor.zoom")}<input type="range" min="1" max={Math.max(100, Math.ceil(duration / 2))} value={zoom} onChange={e => { setZoom(Number(e.target.value)); setOffset(Math.max(0, time - duration / Number(e.target.value) / 2)); }} /></label>
+      <section className="editor-surface editor-stage">
+        <div className="editor-toolbar editor-transport">
+          <span className="label-caps">{t("editor.source")}</span>
+          <audio ref={audio} controls preload="metadata" src={mediaUrl(id, `parts/${part}/${part}.clean.wav`)}
+            onPlay={() => { editedAudio.current?.pause(); void monitor.current?.resume().catch(err => { audio.current?.pause(); setError(err.message); }); }} onError={() => setError(t("editor.audioError"))}
+            onTimeUpdate={() => {
+              const source = audio.current!; setTime(source.currentTime);
+              if (stopAt.current !== null && source.currentTime >= stopAt.current) { source.pause(); stopAt.current = null; }
+            }} />
+          <output className="mono">{formatTimeTenths(time, locale)} / {formatTimeTenths(duration, locale)}</output>
+          <button className="dense-btn" disabled={!validRange || busy} onClick={() => { seek(selection.start); stopAt.current = selection.end; void playSource(); }}>{t("editor.listen")}</button>
           <label>{t("editor.window")}<select aria-label={t("editor.window")} value={zoom === 1 ? "all" : [2, 5, 10, 15, 30, 60].find(seconds => Math.abs(duration / zoom - seconds) < 0.001) ?? "custom"} onChange={event => {
-            const span = event.target.value === "all" ? duration : Math.min(duration, Number(event.target.value));
+            const width = event.target.value === "all" ? duration : Math.min(duration, Number(event.target.value));
             const currentStart = Math.min(offset, Math.max(0, duration - duration / zoom));
             const anchor = time >= currentStart && time <= currentStart + duration / zoom ? time : currentStart;
-            setZoom(duration / span); setOffset(Math.max(0, Math.min(duration - span, anchor - span / 2)));
+            setZoom(duration / width); setOffset(Math.max(0, Math.min(duration - width, anchor - width / 2)));
           }}>
             {[2, 5, 10, 15, 30, 60].map(seconds => <option key={seconds} value={seconds} disabled={seconds >= duration}>{t("editor.secondsWindow", { seconds })}</option>)}
             <option value="all">{t("editor.fitAll")}</option><option value="custom" disabled>{t("editor.customWindow")}</option>
           </select></label>
-          <button className="dense-btn" disabled={!validRange} onClick={() => { const span = Math.min(duration, Math.max(2, (selection.end - selection.start) * 1.4)); setZoom(duration / span); setOffset(Math.max(0, selection.start - span * 0.15)); }}>{t("editor.fitSelection")}</button>
           <button className="dense-btn" disabled={offset <= 0 || zoom === 1} onClick={() => setOffset(Math.max(0, Math.min(offset, duration - duration / zoom) - duration / zoom))}>{t("editor.previousWindow")}</button>
           <button className="dense-btn" disabled={offset >= duration - duration / zoom || zoom === 1} onClick={() => setOffset(Math.min(duration - duration / zoom, offset + duration / zoom))}>{t("editor.nextWindow")}</button>
+          <button className="dense-btn" disabled={!validRange} onClick={() => { const width = Math.min(duration, Math.max(2, (selection.end - selection.start) * 1.4)); setZoom(duration / width); setOffset(Math.max(0, selection.start - width * 0.15)); }}>{t("editor.fitSelection")}</button>
           <label className="editor-scroll">{t("editor.position")}<input type="range" min="0" max={Math.max(0, duration - duration / zoom)} step="0.01" value={Math.min(offset, duration - duration / zoom)} onChange={e => setOffset(Number(e.target.value))} /></label>
-          <output className="mono">{formatTimeTenths(time, locale)} / {formatTimeTenths(duration, locale)}</output>
+          {snapshot.plan.source.channels === 2 && <label>{t("editor.sourceMonitor")}
+            <select aria-label={t("editor.sourceMonitor")} value={monitorMode} disabled={monitorBusy} onChange={async event => {
+              const mode = event.target.value as MonitorMode;
+              if (!audio.current) return;
+              setMonitorBusy(true);
+              try {
+                monitor.current ??= new ChannelMonitor(audio.current);
+                await monitor.current.setMode(mode);
+                if (mounted.current) setMonitorMode(mode);
+              } catch (err) { if (mounted.current) setError((err as Error).message); }
+              finally { if (mounted.current) setMonitorBusy(false); }
+            }}>
+              <option value="stereo">{t("editor.monitorStereo")}</option>
+              <option value="left">{t("editor.monitorLeft")}</option>
+              <option value="right">{t("editor.monitorRight")}</option>
+            </select>
+          </label>}
         </div>
+        {peaksError && <p role="alert">{peaksError.message}</p>}
+        <Overview peaks={peaks?.peaks ?? []} duration={duration} items={history.present} offset={offset} span={span} time={time} disabled={busy || backupPending} onOffset={setOffset} />
+        <Timeline id={id} part={part} peaks={peaks?.peaks ?? []} duration={duration} items={history.present} selection={selection} time={time} zoom={zoom} offset={offset} disabled={busy || backupPending} label={t("editor.hint")} onSelect={setSelection} onSeek={seek} />
         <div className="editor-toolbar editor-selection">
           <label>{t("editor.start")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.start) ? selection.start : ""} disabled={busy} onChange={e => setSelection({ ...selection, start: e.target.valueAsNumber })} /></label>
           <label>{t("editor.end")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.end) ? selection.end : ""} disabled={busy} onChange={e => setSelection({ ...selection, end: e.target.valueAsNumber })} /></label>
-          <button className="dense-btn" disabled={!validRange || busy} onClick={() => { seek(selection.start); stopAt.current = selection.end; void playSource(); }}>{t("editor.listen")}</button>
           <button className="dense-btn primary" disabled={!validRange || busy || backupPending} onClick={cut}>{t("editor.cut")}</button>
           <button className="dense-btn" disabled={!validRange || busy || backupPending} onClick={() => {
             try {
@@ -326,17 +378,12 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
               setSaved(false); setError("");
             } catch { setError(t("editor.protectedError")); }
           }}>{t("editor.protectSelection")}</button>
-        </div>
-        <div className="editor-toolbar editor-audition-bar">
-          <label>{t("editor.auditionPreroll")}<input type="number" min="0.1" max="10" step="0.5" value={preRoll} disabled={busy || auditioning !== null} onChange={e => setPreRoll(e.target.valueAsNumber || 1.5)} /></label>
-          <label>{t("editor.auditionPostroll")}<input type="number" min="0.1" max="10" step="0.5" value={postRoll} disabled={busy || auditioning !== null} onChange={e => setPostRoll(e.target.valueAsNumber || 1.5)} /></label>
           <button className="dense-btn" disabled={!validRange || busy || auditioning !== null} onClick={() => void handleAudition("cut")}>{auditioning === "cut" ? t("editor.auditioning") : t("editor.auditionCut")}</button>
           <button className="dense-btn" disabled={!validRange || busy || auditioning !== null} onClick={() => void handleAudition("original")}>{auditioning === "original" ? t("editor.auditioning") : t("editor.auditionOriginal")}</button>
+          <label>{t("editor.auditionPreroll")}<input type="number" min="0.1" max="10" step="0.5" value={preRoll} disabled={busy || auditioning !== null} onChange={e => setPreRoll(e.target.valueAsNumber || 1.5)} /></label>
+          <label>{t("editor.auditionPostroll")}<input type="number" min="0.1" max="10" step="0.5" value={postRoll} disabled={busy || auditioning !== null} onChange={e => setPostRoll(e.target.valueAsNumber || 1.5)} /></label>
           <label>{t("editor.crossfadeCurve")}
-            <select aria-label={t("editor.crossfadeCurve")} value={crossfadeCurve} disabled={busy} onChange={e => {
-              setCrossfadeCurve(e.target.value);
-              setSaved(false);
-            }}>
+            <select aria-label={t("editor.crossfadeCurve")} value={crossfadeCurve} disabled={busy} onChange={e => { setCrossfadeCurve(e.target.value); setSaved(false); }}>
               <option value="tri">{t("editor.crossfadeCurveTri")}</option>
               <option value="qsin">{t("editor.crossfadeCurveQsin")}</option>
               <option value="esin">{t("editor.crossfadeCurveEsin")}</option>
@@ -370,69 +417,87 @@ function EditorSession({ id, part, reapply, setGuard }: { id: string; part: stri
                 setSaved(false);
               }} />
             </label>
+            <button className="dense-btn" title={t("editor.auditionCut")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("cut", matchedItem.kind === "cut" ? matchedItem.id : undefined)}>A</button>
+            <button className="dense-btn" title={t("editor.auditionOriginal")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("original", matchedItem.kind === "cut" ? matchedItem.id : undefined)}>B</button>
           </div>
         )}
         <audio ref={auditionAudio} style={{ display: "none" }} />
         <p className="editor-shortcuts">{t("editor.shortcuts")}</p>
       </section>
-      <AISuggestions key={`${id}/${part}/${snapshot.plan.profile.name}/${snapshot.plan.source.sha256}`} id={id} part={part} profile={snapshot.plan.profile.name} sourceHash={snapshot.plan.source.sha256} items={history.present} disabled={busy || backupPending}
-        onSelect={suggestion => { setSelection(suggestion); setOffset(Math.max(0, suggestion.start - 1)); seek(suggestion.start); }}
-        onAccept={suggestion => {
-          try {
-            const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
-            setHistory(change(history, cutSelection(history.present, suggestion, duration, `ai-${token}`, suggestion.reason)));
-            setSaved(false); setError(""); return true;
-          } catch (err) { setError(t((err as Error).message === "protected" ? "editor.protectedError" : (err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); return false; }
-        }} />
-      <AIReviewHistory key={`history/${id}/${part}/${snapshot.plan.profile.name}`} id={id} part={part} profile={snapshot.plan.profile.name} disabled={busy || backupPending}
-        onSelect={suggestion => { setSelection(suggestion); setOffset(Math.max(0, suggestion.start - 1)); seek(suggestion.start); }}
-        onAccept={suggestion => {
-          try {
-            const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
-            setHistory(change(history, cutSelection(history.present, suggestion, duration, `ai-${token}`, suggestion.reason)));
-            setSaved(false); setError(""); return true;
-          } catch (err) { setError(t((err as Error).message === "protected" ? "editor.protectedError" : (err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); return false; }
-        }} />
-      <SavedVersions id={id} part={part} revision={snapshot.revision} disabled={busy || backupPending} onRestore={async (version, drafts) => {
-        if (busy || backupPending) return;
-        if (dirty && !window.confirm(t("review.leaveConfirm"))) return;
-        setBusy(true); setError("");
-        try {
-          const result = await loadSavedVersion(id, part, version, snapshot.revision, drafts);
-          if (!mounted.current) return;
-          setHistory(current => change(current, result.items)); setSaved(false);
-        } catch (err) { if (mounted.current) setError((err as Error).message); }
-        finally { if (mounted.current) setBusy(false); }
-      }} />
-      <section className="editor-preview">
-        <div><h2>{t("editor.preview")}</h2><p>{t("editor.previewHint")}</p></div>
-        <button className="dense-btn primary" disabled={busy} onClick={() => void render()}>{rendering ? t("editor.rendering") : t("editor.render")}</button>
-        {stale && <p role="status">{t("editor.stale")}</p>}
-        {preview && !stale && <><audio ref={editedAudio} controls src={preview.url} onPlay={() => audio.current?.pause()} />
-          <a className="dense-btn" href={preview.url} download={`${part}-edited.wav`}>{t("editor.download")}</a></>}
-      </section>
       <div className="editor-columns">
-        <div className="editor-transcript"><TranscriptPane segments={transcript?.segments ?? []} currentTime={time} onSeek={seek} /></div>
-        <section data-tour="item-list" className="editor-items"><h2>{t("editor.edits")}</h2>
-          {!history.present.some(item => ["cut", "filler", "repeat", "protect"].includes(item.kind)) && <p>{t("editor.empty")}</p>}
-          {history.present.filter(item => ["cut", "filler", "repeat", "protect"].includes(item.kind)).map(item => <div className="editor-item" key={item.id}>
-            <button className="editor-range" onClick={() => { setSelection({ start: item.start, end: item.end }); setSelectedItemId(item.id); setOffset(Math.max(0, item.start - 1)); seek(item.start); }}>
-              <span className="mono">{formatTimeTenths(item.start, locale)} – {formatTimeTenths(item.end, locale)}</span>
-              <span>{item.reason || item.kind}</span>
-              {item.gain_db !== undefined && item.gain_db !== null && <span className="mono" style={{ fontSize: "11px", color: "var(--text-muted)" }}>{item.gain_db > 0 ? `+${item.gain_db}` : item.gain_db} dB</span>}
-            </button>
-            {item.kind === "cut" && (
-              <div style={{ display: "flex", gap: "4px" }}>
-                <button className="dense-btn" title={t("editor.auditionCut")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("cut", item.id)}>A</button>
-                <button className="dense-btn" title={t("editor.auditionOriginal")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("original", item.id)}>B</button>
-              </div>
-            )}
-            <label><input type="checkbox" aria-label={`${t(item.kind === "protect" ? "editor.protectEnabled" : item.kind === "cut" ? "editor.cutEnabled" : "editor.proposal")} ${formatTimeTenths(item.start, locale)}`} checked={item.enabled} disabled={busy || backupPending} onChange={() => {
-              try { setHistory(change(history, toggleEdit(history.present, item.id))); setSaved(false); setError(""); }
+        <div className="editor-transcript">
+          <EditorTranscript segments={transcript?.segments ?? []} items={history.present} currentTime={time} disabled={busy || backupPending}
+            onSeek={seek} onSelect={setSelection} onSelectItem={setSelectedItemId} />
+        </div>
+        <div className="editor-inspector">
+          <div className="editor-tabs" role="tablist" aria-label={t("editor.inspector")}>
+            {TABS.map(name => <button key={name} type="button" role="tab" id={`editor-tab-${name}`} aria-controls={`editor-panel-${name}`}
+              aria-selected={tab === name} className={`dense-btn${tab === name ? " primary" : ""}`} onClick={() => selectTab(name)}>{t(`editor.tab.${name}`)}</button>)}
+          </div>
+          {panel("queue", <ReviewQueue id={id} part={part} profile={snapshot.plan.profile.name} revision={snapshot.revision} items={history.present}
+            disabled={busy || backupPending} dirty={dirty} aiReady={aiReady}
+            onRun={result => {
+              setSnapshot({ plan: result.plan, revision: result.revision });
+              setHistory({ past: [], present: result.plan.items, future: [] });
+              setPreview(null); setSaved(false); setError("");
+            }}
+            onSelect={(range, itemId) => focusRange(range, itemId)}
+            onToggle={itemId => {
+              try { setHistory(current => change(current, toggleEdit(current.present, itemId))); setSaved(false); setError(""); }
               catch { setError(t("editor.protectedError")); }
-            }} />{t(item.kind === "protect" ? "editor.protectEnabled" : item.kind === "cut" ? "editor.cutEnabled" : "editor.proposal")}</label>
-          </div>)}
-        </section>
+            }}
+            onAcceptMany={itemIds => {
+              try { setHistory(current => change(current, enableMany(current.present, itemIds))); setSaved(false); setError(""); }
+              catch { setError(t("editor.protectedError")); }
+            }}
+            onAudition={(mode, itemId) => void handleAudition(mode, itemId)} />)}
+          {panel("edits", <section data-tour="item-list" className="editor-items"><h2>{t("editor.edits")}</h2>
+            {!history.present.some(item => editable.includes(item.kind)) && <p>{t("editor.empty")}</p>}
+            {history.present.filter(item => editable.includes(item.kind)).map(item => <div className="editor-item" key={item.id}>
+              <button className="editor-range" onClick={() => focusRange({ start: item.start, end: item.end }, item.id)}>
+                <span className="mono">{formatTimeTenths(item.start, locale)} – {formatTimeTenths(item.end, locale)}</span>
+                <span>{item.reason || item.kind}</span>
+                {item.gain_db !== undefined && item.gain_db !== null && <span className="mono editor-gain">{item.gain_db > 0 ? `+${item.gain_db}` : item.gain_db} dB</span>}
+              </button>
+              {item.kind === "cut" && (
+                <div className="editor-ab">
+                  <button className="dense-btn" title={t("editor.auditionCut")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("cut", item.id)}>A</button>
+                  <button className="dense-btn" title={t("editor.auditionOriginal")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("original", item.id)}>B</button>
+                </div>
+              )}
+              <label><input type="checkbox" aria-label={`${t(item.kind === "protect" ? "editor.protectEnabled" : item.kind === "cut" ? "editor.cutEnabled" : "editor.proposal")} ${formatTimeTenths(item.start, locale)}`} checked={item.enabled} disabled={busy || backupPending} onChange={() => {
+                try { setHistory(change(history, toggleEdit(history.present, item.id))); setSaved(false); setError(""); }
+                catch { setError(t("editor.protectedError")); }
+              }} />{t(item.kind === "protect" ? "editor.protectEnabled" : item.kind === "cut" ? "editor.cutEnabled" : "editor.proposal")}</label>
+            </div>)}
+          </section>)}
+          {panel("ai", <>
+            <AISuggestions key={`${id}/${part}/${snapshot.plan.profile.name}/${snapshot.plan.source.sha256}`} id={id} part={part} profile={snapshot.plan.profile.name} sourceHash={snapshot.plan.source.sha256} items={history.present} disabled={busy || backupPending}
+              onSelect={suggestion => focusRange(suggestion)} onAccept={acceptSuggestion} />
+            <AIReviewHistory key={`history/${id}/${part}/${snapshot.plan.profile.name}`} id={id} part={part} profile={snapshot.plan.profile.name} disabled={busy || backupPending}
+              onSelect={suggestion => focusRange(suggestion)} onAccept={acceptSuggestion} />
+          </>)}
+          {panel("versions", <SavedVersions id={id} part={part} revision={snapshot.revision} disabled={busy || backupPending} onRestore={async (version, drafts) => {
+            if (busy || backupPending) return;
+            if (dirty && !window.confirm(t("review.leaveConfirm"))) return;
+            setBusy(true); setError("");
+            try {
+              const result = await loadSavedVersion(id, part, version, snapshot.revision, drafts);
+              if (!mounted.current) return;
+              setHistory(current => change(current, result.items)); setSaved(false);
+            } catch (err) { if (mounted.current) setError((err as Error).message); }
+            finally { if (mounted.current) setBusy(false); }
+          }} />)}
+          {panel("qc", <QCPanel id={id} part={part} disabled={busy || backupPending} editedAvailable={exported || (preview !== null && !stale)}
+            onSelect={range => focusRange(range)} />)}
+          {panel("preview", <section className="editor-preview">
+            <div><h2>{t("editor.preview")}</h2><p>{t("editor.previewHint")}</p></div>
+            <button className="dense-btn primary" disabled={busy} onClick={() => void render()}>{rendering ? t("editor.rendering") : t("editor.render")}</button>
+            {stale && <p role="status">{t("editor.stale")}</p>}
+            {preview && !stale && <><audio ref={editedAudio} controls src={preview.url} onPlay={() => audio.current?.pause()} />
+              <a className="dense-btn" href={preview.url} download={`${part}-edited.wav`}>{t("editor.download")}</a></>}
+          </section>)}
+        </div>
       </div>
     </>}
   </>;
