@@ -787,3 +787,60 @@ def test_new_ai_archive_invalidates_autopilot_cache(tmp_path, monkeypatch):
     assert {stage.name: stage.status for stage in rerun.stages}["autopilot"] == "ran"
     record = json.loads((part_dir / "autopilot.json").read_text(encoding="utf-8"))
     assert any(decision["reason"] == "new review" for decision in record["decisions"])
+
+def test_autopilot_stage_keeps_a_declined_proposal_disabled(tmp_path: Path, monkeypatch):
+    """The editor queue's Skip has to survive a pipeline rerun: without the
+    declined list a plan-fillers rerun re-enables what the human refused."""
+    from podcast_autopilot import autopilot as autopilot_mod
+
+    source, parts_dir, part_dir = _autopilot_part(tmp_path, monkeypatch)
+    plan = json.loads((part_dir / "plan.json").read_text(encoding="utf-8"))
+    autopilot_mod.write_record(part_dir, autopilot_mod.empty_record(
+        plan["source"]["sha256"], declined=["filler-0001"]))
+
+    report = _run_autopilot_stage(source, parts_dir, "assist")
+    assert {s.name: s.status for s in report.stages}["autopilot"] == "ran"
+    record = json.loads((part_dir / "autopilot.json").read_text(encoding="utf-8"))
+    assert [(d["item_id"], d["tier"], d["rules"]) for d in record["decisions"]] == [
+        ("filler-0001", "review", ["declined by human"])]
+    assert record["declined"] == ["filler-0001"]
+    items = json.loads((part_dir / "plan.json").read_text(encoding="utf-8"))["items"]
+    assert next(item for item in items if item["id"] == "filler-0001")["enabled"] is False
+
+
+def test_dry_run_does_not_report_autopilot_cached_when_a_proposal_stage_would_rerun(tmp_path: Path, monkeypatch):
+    source, parts_dir, part_dir = _autopilot_part(tmp_path, monkeypatch)
+    assert {s.name: s.status for s in _run_autopilot_stage(source, parts_dir, "assist").stages}["autopilot"] == "ran"
+
+    from podcast_autopilot.config import AutopilotConfig
+
+    def preview(skip: set[str]) -> dict[str, str]:
+        report = run_mod.run_part(
+            source=source, parts_dir=parts_dir,
+            config=AppConfig(autopilot=AutopilotConfig(mode="assist")),
+            profile_sha="profile-sha", model_size="small", skip=skip, force=False, dry_run=True,
+        )
+        return {stage.name: stage.status for stage in report.stages}
+
+    assert preview(set(AUTOPILOT_SKIP))["autopilot"] == "cached"
+    # plan-repeats has no cache entry, so a real run would rewrite the
+    # proposals and autopilot would rerun; the preview must say so.
+    cascaded = preview(set(AUTOPILOT_SKIP) - {"plan-repeats"})
+    assert cascaded["plan-repeats"] == "planned"
+    assert cascaded["autopilot"] == "planned"
+
+
+def test_dry_run_reports_instead_of_raising_on_an_unreadable_plan(tmp_path: Path, monkeypatch):
+    """--dry-run is a preview; a damaged plan.json must not turn it into a
+    traceback before it has reported a single stage."""
+    from podcast_autopilot.config import AutopilotConfig
+
+    source, parts_dir, part_dir = _autopilot_part(tmp_path, monkeypatch)
+    (part_dir / "plan.json").write_text("{}", encoding="utf-8")
+    report = run_mod.run_part(
+        source=source, parts_dir=parts_dir,
+        config=AppConfig(autopilot=AutopilotConfig(mode="assist")),
+        profile_sha="profile-sha", model_size="small", skip=set(AUTOPILOT_SKIP) | {"audit"},
+        force=False, dry_run=True,
+    )
+    assert {stage.name: stage.status for stage in report.stages}["autopilot"] == "planned"

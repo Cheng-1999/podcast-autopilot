@@ -59,13 +59,24 @@ positive finite. A missing block means defaults (mode `review`). Document the bl
 ### Rules (evaluate in this order per candidate; first rejecting rule wins)
 
 1. `protected`: overlaps an enabled `protect` item → `rejected`.
+   **1b.** `protected: filler padding`: a `filler` candidate whose span **plus** the profile's
+   `filler_carve_padding_start_s`/`_end_s` (clamped to `[0, duration]`) reaches an enabled `protect`
+   item → `rejected`. The padding is what `apply._carve_filler_cuts` actually removes, so the
+   unpadded span clearing the region is not enough. A filler that is *already* `enabled: true` in
+   this state cannot be demoted (rule 3), and rendering it would raise later, so `AutopilotError`
+   is raised instead: the run fails visibly rather than saving a plan that cannot render.
+   `repeat` candidates are not padded and are not subject to this rule.
 2. `invalid`: enabling this item alone (with current enabled set) fails `audit_plan` → `rejected`
    (rule text carries the first audit error).
+   **2b.** `declined by human`: the candidate's key is in the run's `declined` set → `review`, in every
+   mode. Never `auto`, whatever the confidence: a pipeline rerun must not undo a refusal. The item
+   is not disabled either, so a decline the human later contradicted by enabling the item stands.
 3. `human-decided`: item already `enabled: true` in the incoming plan → decision recorded as
    `auto` with rule `already enabled by human or earlier run`; never disabled by autopilot.
 4. Confidence:
-   - filler: `item.confidence` if present else parse `p=(\d+\.\d+)` from `reason`; missing → 0.0.
-   - repeat: `item.confidence` if present else parse `repeat:(\d+\.\d+)`; missing → 0.0.
+   - filler: `item.confidence` if present else parse `p=(\d+(?:\.\d+)?)` from `reason`; missing → 0.0.
+   - repeat: `item.confidence` if present else parse `repeat:(\d+(?:\.\d+)?)`; missing → 0.0.
+     Whole numbers (`p=1`, `repeat:1`) are accepted; the `confidence` field always wins over the reason.
    - AI cut: `1.0` if `consensus == "approved"`, `0.5` if `disputed`/`incomplete`/missing.
    - pause cuts (`kind == "cut"` and reason starts with `pause `) are NOT candidates: they are
      already deterministic enabled cuts from `plan-pauses`. Do not list them in decisions.
@@ -89,6 +100,10 @@ Add `confidence: float | None = None` to `plan.PlanItem` (strip when None in `sa
 `server/editor._dump_items/_dump_plan`, exactly like `gain_db`). Set it in
 `transcribe.filler_plan_items`/`merge_filler_items` (probability) and
 `redundancy` repeat item creation (similarity). Cached plans without it still work via parsing.
+Both writers share one shaper, `plan.plan_document`, which also omits `render.crossfade_curve`
+while it equals the default `"tri"`: a plan written before that field existed must round-trip
+byte-identically, or every project on disk silently changes its editor revision, its `apply`
+cache key and its export-freshness verdict on the next save.
 
 ### AI candidates → plan items
 
@@ -100,6 +115,14 @@ New items: `id = f"ai-{index:04d}"` numbered after the highest existing `ai-` in
 same carving used by `routes._carve_manual_cut`. Decisions for these carry
 `consensus` and `reviews` verbatim.
 
+A suggestion that is dropped rather than added -- it overlaps an existing cut or fade, or an
+enabled `protect` region -- still gets a decision row, with `item_id: null`, `tier: "rejected"`,
+`confidence: 0.5` and the rule `overlaps an existing cut or fade` / `protected`. The plan is not
+touched for these (adding the item would carve real proposals out of protected audio); the row
+exists so the queue can show the human what the reviewers proposed and why it was refused. Such a
+row is identified by its `start`/`end` range, and its decline key is `ai:<start>-<end>` with three
+decimals.
+
 ### Public API
 
 ```python
@@ -108,7 +131,8 @@ class AutopilotResult:
     plan: EditPlan            # new plan object (input plan is not mutated)
     record: dict              # the autopilot.json document below
 def run_autopilot(plan: EditPlan, audio_path: Path, config: AppConfig,
-                  ai_suggestions: list[dict] | None = None, *, created: str | None = None) -> AutopilotResult
+                  ai_suggestions: list[dict] | None = None, *, created: str | None = None,
+                  declined: set[str] | None = None) -> AutopilotResult
 class AutopilotError(RuntimeError)
 ```
 
@@ -128,12 +152,19 @@ identical decisions (ids/tiers), so the run stage can be cached and rerun safely
     {"item_id": "filler-0003", "kind": "filler", "start": 12.31, "end": 12.62, "reason": "filler:嗯 p=0.91",
      "confidence": 0.91, "tier": "auto", "rules": ["confidence 0.91 >= 0.85"], "consensus": null, "reviews": []}
   ],
+  "declined": ["filler-0007", "ai:12.310-12.620"],
   "summary": {"auto": 0, "review": 0, "rejected": 0, "seconds_auto": 0.0, "seconds_review": 0.0,
               "removed_fraction": 0.0, "limit_fraction": 0.25}
 }
 ```
 
 `decisions` sorted by tier (auto, review, rejected) then confidence desc then start.
+
+`declined` is the durable set of candidates the human skipped in the queue: plan item ids, or
+`ai:<start>-<end>` range keys (three decimals) for decisions with `item_id: null`. Unique and
+sorted; at most 20000 entries; a record written before the field existed reads as `[]`. Every
+caller (endpoint, CLI, run stage) loads it from the previous record and passes it back into
+`run_autopilot`, which carries it into the new record -- a rerun never clears it.
 
 ### HTTP (in `server/editor.py`, same router prefix `/api/episodes/{e}/parts/{p}/editor`)
 
@@ -148,7 +179,14 @@ identical decisions (ids/tiers), so the run stage can be cached and rerun safely
   `save_editor` (factor a helper `_write_plan(path, previous_revision, plan) -> (data, revision)`),
   write `autopilot.json`, return `{"plan": ..., "revision": ..., "autopilot": <record>}`.
   502 for AI failures (same as ai_suggest_cuts), 422 for audit failure.
-- `GET .../editor/autopilot` → latest record or 404.
+- `GET .../editor/autopilot` → latest record or 404. **Not** `@exclusive_edit`: it is a read-only
+  record fetch that the Queue tab makes on mount, and taking the episode edit lock would 409 for
+  the whole duration of any running job.
+- `PATCH .../editor/autopilot/declined` body `{"revision": "<sha>", "declined": ["filler-0007", ...]}`,
+  decorated `@exclusive_edit`. 409 on stale revision; 422 on an entry that is neither a plan item id
+  nor an `ai:<float>-<float>` range, or on more than 20000 entries. Writes only `autopilot.json`
+  (atomically); `plan.json` is never touched, so a skip is safe with an unsaved draft open. Creates a
+  minimal zeroed record when none exists yet. Returns the full record.
 
 ### CLI and pipeline
 
@@ -157,10 +195,16 @@ identical decisions (ids/tiers), so the run stage can be cached and rerun safely
   exit 1 if any part fails. `--ai` requests fresh suggestions when configured.
 - `run.py`: new stage `"autopilot"` in `STAGE_ORDER` after `plan-repeats`, before `audit`,
   `STAGE_VERSIONS["autopilot"] = 1`. Skipped (status `skipped`) when mode `off`. Reruns
-  whenever `plan-fillers`/`plan-repeats` reran or cache misses; cache key follows the
-  plan-fillers pattern (`_hash_files(clean_wav, transcript_path)`). Uses archived AI
-  suggestions only; never invokes AI CLIs inside the pipeline. Carries protections forward
-  by construction (rule 1). Existing tests that enumerate `STAGE_ORDER`/`ALL_STAGES` must
+  whenever `plan-fillers`/`plan-repeats` reran or cache misses; the cache key is
+  `sha256(f"{_hash_files(clean_wav, transcript_path)}:{profile_name}:{archive_digest}")`, where
+  `archive_digest` is the digest of the AI suggestion archive for the current fingerprint
+  (`missing` when there is none, `unreadable` when `plan.json` cannot be parsed). The archive is in
+  the key on purpose: the first run after an `ai-suggest` re-run must re-tier rather than report
+  `cached`. The profile name is in the key because it selects which archive is read. Changing this
+  formula invalidates every existing `stage_cache.json` entry for the stage once, which is safe --
+  the engine never disables anything. Uses archived AI suggestions only; never invokes AI CLIs
+  inside the pipeline. Loads the previous `autopilot.json`'s `declined` list and passes it in.
+  Carries protections forward by construction (rule 1). Existing tests that enumerate `STAGE_ORDER`/`ALL_STAGES` must
   be updated, not weakened.
 
 ### Tests (`tests/test_autopilot.py`, plus additions to `tests/test_editor.py`, `tests/test_run.py`, `tests/test_cli.py`)

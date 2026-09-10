@@ -10,8 +10,12 @@ import yaml
 from podcast_autopilot.audit import audit_plan, sha256_of_file
 from podcast_autopilot.autopilot import (
     AutopilotError,
+    is_declined_key,
     load_archived_suggestions,
+    normalize_declined,
+    range_key,
     read_record,
+    record_declined,
     run_autopilot,
     suggestion_archive_path,
     write_record,
@@ -457,3 +461,130 @@ def test_non_mapping_block_is_rejected(tmp_path):
     path.write_text("name: default\nautopilot: full\n", encoding="utf-8")
     with pytest.raises(AutopilotConfigError):
         load_config(path)
+
+
+# --- declined candidates ----------------------------------------------------
+
+
+def test_declined_proposal_is_capped_at_review_however_confident(part):
+    audio, build = part
+    plan = build([_filler("filler-0001", 10.0, 10.4, confidence=0.99),
+                  _filler("filler-0002", 20.0, 20.4, confidence=0.99)])
+    result = run_autopilot(plan, audio, _config(mode="full"), [], declined={"filler-0001"})
+    assert _tiers(result.record) == {"filler-0002": "auto", "filler-0001": "review"}
+    assert _rules(result.record, "filler-0001") == ["declined by human"]
+    assert next(item for item in result.plan.items if item.id == "filler-0001").enabled is False
+    assert result.record["declined"] == ["filler-0001"]
+
+
+def test_declined_ai_cut_never_auto_enables_in_full_mode(part):
+    audio, build = part
+    result = run_autopilot(build(), audio, _config(mode="full"), [_suggestion(60.0, 65.0)],
+                           declined={"ai-0001"})
+    assert _tiers(result.record)["ai-0001"] == "review"
+    assert not any(item.enabled and item.kind == "cut" for item in result.plan.items)
+
+
+def test_declines_survive_a_rerun_and_still_block_the_proposal(part):
+    audio, build = part
+    plan = build([_filler("filler-0001", 10.0, 10.4, confidence=0.99)])
+    first = run_autopilot(plan, audio, _config(mode="assist"), [], declined={"filler-0001"})
+    # The next run reads the set back out of the record it just wrote.
+    second = run_autopilot(first.plan, audio, _config(mode="assist"), [],
+                           declined=set(record_declined(first.record)))
+    assert second.record["declined"] == ["filler-0001"]
+    assert _tiers(second.record)["filler-0001"] == "review"
+    assert not any(item.enabled for item in second.plan.items if item.kind == "filler")
+
+
+def test_mode_off_still_carries_the_declined_set(part):
+    audio, build = part
+    result = run_autopilot(build(), audio, _config(mode="off"), [], declined={"filler-0001"})
+    assert result.record["declined"] == ["filler-0001"]
+
+
+def test_record_written_before_declines_reads_as_nothing_declined(part, tmp_path):
+    audio, build = part
+    result = run_autopilot(build(), audio, _config(mode="review"), [])
+    legacy = {key: value for key, value in result.record.items() if key != "declined"}
+    write_record(tmp_path, legacy)
+    assert "declined" not in json.loads((tmp_path / "autopilot.json").read_text(encoding="utf-8"))
+    assert read_record(tmp_path)["declined"] == []
+    assert record_declined(legacy) == []
+
+
+@pytest.mark.parametrize("key, valid", [
+    ("filler-0001", True),
+    ("ai:12.310-12.620", True),
+    ("ai:0-5", True),
+    ("ai:not-a-range", False),
+    ("", False),
+    ("../escape", False),
+    ("has space", False),
+    ("a" * 200, False),
+    (17, False),
+    (None, False),
+])
+def test_only_item_ids_and_range_keys_are_accepted_as_declines(key, valid):
+    assert is_declined_key(key) is valid
+    assert normalize_declined([key]) == ([key] if valid else [])
+
+
+def test_declined_list_is_deduplicated_and_sorted():
+    assert normalize_declined(["b", "a", "b", "bad key"]) == ["a", "b"]
+    assert normalize_declined("filler-0001") == []
+
+
+def test_range_key_matches_the_queues_millisecond_rounding():
+    assert range_key(12.3105, 12.62) == "ai:12.310-12.620"
+
+
+# --- boundaries -------------------------------------------------------------
+
+
+def test_budget_demotes_the_candidate_that_exactly_reaches_the_limit(part):
+    audio, build = part
+    # 12.5 s + 12.5 s over 100 s is exactly 25%, and the audit's rule is
+    # strict (`>= max_removed_fraction`), so the second one must not fit.
+    plan = build([_filler("filler-0001", 10.0, 22.5, confidence=0.90),
+                  _filler("filler-0002", 40.0, 52.5, confidence=0.95)])
+    result = run_autopilot(plan, audio, _config(mode="assist"), [])
+    assert _tiers(result.record) == {"filler-0002": "auto", "filler-0001": "review"}
+    assert _rules(result.record, "filler-0001")[-1] == "removal budget"
+    assert result.record["summary"]["removed_fraction"] == 0.125
+    assert audit_plan(result.plan, audio).ok
+
+
+@pytest.mark.parametrize("unanimous", [True, False])
+@pytest.mark.parametrize("consensus", [None, "missing"])
+def test_three_valid_approvals_cannot_replace_a_missing_consensus(part, unanimous, consensus):
+    """The label is the reviewers' summary; without it there is no approved
+    result to act on, however many individual votes came back."""
+    audio, build = part
+    suggestion = _suggestion(60.0, 65.0, consensus=consensus)
+    if consensus == "missing":
+        suggestion.pop("consensus")
+    result = run_autopilot(build(), audio, _config(mode="full", ai_require_unanimous=unanimous), [suggestion])
+    assert _tiers(result.record)["ai-0001"] == "review"
+    assert _rules(result.record, "ai-0001") == ["consensus missing is not unanimous approval"]
+    assert not any(item.enabled and item.kind == "cut" for item in result.plan.items)
+
+
+@pytest.mark.parametrize("reason, confidence", [
+    ("filler:um p=1", 1.0),
+    ("filler:um p=0.9", 0.9),
+    ("filler:um p=0,91", 0.0),
+])
+def test_whole_number_filler_probability_is_parsed(part, reason, confidence):
+    audio, build = part
+    plan = build([PlanItem(id="filler-0001", kind="filler", start=10.0, end=10.4, reason=reason)])
+    result = run_autopilot(plan, audio, _config(mode="assist"), [])
+    assert result.record["decisions"][0]["confidence"] == confidence
+
+
+@pytest.mark.parametrize("reason, confidence", [("repeat:1", 1.0), ("repeat:0.40", 0.4), ("repeat", 0.0)])
+def test_whole_number_repeat_similarity_is_parsed(part, reason, confidence):
+    audio, build = part
+    plan = build([PlanItem(id="repeat-0001", kind="repeat", start=30.0, end=32.0, reason=reason)])
+    result = run_autopilot(plan, audio, _config(mode="assist"), [])
+    assert result.record["decisions"][0]["confidence"] == confidence

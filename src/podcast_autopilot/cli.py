@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from datetime import datetime, timezone
@@ -569,13 +570,19 @@ def autopilot(
         try:
             if not plan_path.is_file() or not clean_wav.is_file():
                 raise RuntimeError(f"run the pipeline first; {plan_path} or {clean_wav} is missing")
+            previous_revision = hashlib.sha256(plan_path.read_bytes()).hexdigest()
             edit_plan = plan_mod.load_plan(plan_path)
             if ai:
                 suggestions = _fresh_ai_suggestions(part_dir, profile, config, plan_path, clean_wav)
             else:
                 suggestions = autopilot_mod.load_archived_suggestions(part_dir, profile, edit_plan.source.sha256)
-            result = autopilot_mod.run_autopilot(edit_plan, clean_wav, config, suggestions)
-            plan_mod.save_plan(result.plan, plan_path)
+            # The editor queue's skipped proposals are part of the policy input
+            # here too, so the CLI cannot undo a refusal the human made.
+            declined = set(autopilot_mod.record_declined(autopilot_mod.read_record(part_dir)))
+            result = autopilot_mod.run_autopilot(edit_plan, clean_wav, config, suggestions, declined=declined)
+            # Same write path as the editor endpoint: the replaced revision is
+            # archived under editor-history/, so this run has an undo point.
+            plan_mod.save_plan_with_history(plan_path, previous_revision, result.plan)
             record_path = autopilot_mod.write_record(part_dir, result.record)
         except Exception as exc:  # noqa: BLE001 - one bad part must not hide the others
             failed = True

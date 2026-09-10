@@ -265,3 +265,21 @@ def test_accepts_fades_that_exactly_fill_the_item(audio_file: Path):
     items = [PlanItem(id="a", kind="keep", start=0.0, end=10.0, fade_in_s=5.0, fade_out_s=5.0)]
     result = audit_plan(_make_plan(source, items), audio_file)
     assert result.ok, result.errors
+
+
+@pytest.mark.parametrize("digest", ["not-hex", "", "0" * 63, "0" * 65, "A" * 64, "0" * 63 + "g"])
+def test_rejects_a_source_sha256_that_is_not_a_lowercase_hex_digest(audio_file: Path, digest: str):
+    """The only integrity check in the system: a caller passing a digest the
+    file cannot have must raise, not silently turn the check into a no-op."""
+    source = SourceInfo(path=str(audio_file), sha256=sha256_of_file(audio_file), duration=10.0, sr=44100, channels=1)
+    plan = _make_plan(source, [PlanItem(id="a", kind="keep", start=0.0, end=10.0)])
+    with pytest.raises(ValueError, match="64-character lowercase hex digest"):
+        audit_plan(plan, audio_file, source_sha256=digest)
+
+
+def test_source_sha256_cannot_be_passed_positionally(audio_file: Path):
+    source = SourceInfo(path=str(audio_file), sha256=sha256_of_file(audio_file), duration=10.0, sr=44100, channels=1)
+    plan = _make_plan(source, [PlanItem(id="a", kind="keep", start=0.0, end=10.0)])
+    with pytest.raises(TypeError):
+        audit_plan(plan, audio_file, sha256_of_file(audio_file))  # type: ignore[misc]
+    assert audit_plan(plan, audio_file, source_sha256=sha256_of_file(audio_file)).ok

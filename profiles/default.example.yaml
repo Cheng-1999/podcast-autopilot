@@ -122,4 +122,10 @@ clips:
 #   filler_min_probability: 0.85  # filler proposal auto-enables at/above this word probability
 #   repeat_min_similarity: 0.85   # repeat proposal auto-enables at/above this similarity
 #   ai_max_cut_s: 20.0            # an AI cut longer than this always goes to the human queue
-#   ai_require_unanimous: true    # only "approved" consensus auto-enables; false also accepts "incomplete"
+#   ai_require_unanimous: true    # true: auto-enable needs an "approved" consensus AND three distinct
+#                                 #   reviewers (claude, codex, antigravity) that each approved with a reason.
+#                                 # false: still needs an "approved" or "incomplete" consensus and at least
+#                                 #   one such approval; any reject, error, unconfigured, duplicate, unknown
+#                                 #   or malformed reviewer entry sends the cut to the human queue. A cached
+#                                 #   "approved" label can never stand in for missing votes, and a provider
+#                                 #   name is a configuration claim, not a verified vendor identity.

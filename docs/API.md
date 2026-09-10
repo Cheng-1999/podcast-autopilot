@@ -30,6 +30,9 @@ When `web/dist` exists, all other non-API routes serve static assets with an SPA
   - [`POST /api/episodes/{id}/parts/{part}/plan/cuts`](#post-apiepisodesidpartspartplancuts)
   - [`POST /api/episodes/{id}/parts/{part}/plan/ai-suggest`](#post-apiepisodesidpartspartplanai-suggest)
   - [`GET /api/ai-suggest/status`](#get-apiai-suggeststatus)
+  - [`POST /api/episodes/{id}/parts/{part}/editor/autopilot`](#post-apiepisodesidpartsparteditorautopilot)
+  - [`GET /api/episodes/{id}/parts/{part}/editor/autopilot`](#get-apiepisodesidpartsparteditorautopilot)
+  - [`PATCH /api/episodes/{id}/parts/{part}/editor/autopilot/declined`](#patch-apiepisodesidpartsparteditorautopilotdeclined)
   - [`GET /api/episodes/{id}/parts/{part}/transcript`](#get-apiepisodesidpartsparttranscript)
   - [`GET /api/episodes/{id}/parts/{part}/peaks`](#get-apiepisodesidpartspartpeaks)
 - [Clips](#clips)
@@ -746,6 +749,108 @@ string) or anything about authentication -- a passing `executable_available` is 
 
 #### Error Responses
 - `400 Bad Request`: `profile` is not a valid profile name (contains a path separator, is `.`/`..`, or is empty).
+
+---
+
+### `POST /api/episodes/{id}/parts/{part}/editor/autopilot`
+
+Tiers every proposal in the part's plan into `auto` / `review` / `rejected` under the profile's `autopilot:`
+policy (see `docs/AUTOPILOT-SPEC.md`), saves the resulting plan through the editor's archive-then-replace path
+and writes `out/{id}/parts/{part}/autopilot.json`. Takes the episode edit lock. Nothing is written unless the
+resulting plan passes `audit_plan`, and the engine never turns an `enabled: true` item off.
+
+`run_ai: false` (the default) reuses the AI suggestions already archived for the current
+source/transcript/profile fingerprint, so the button never spends an AI call. `run_ai: true` runs the proposer
+and the reviewer CLIs through the same helper the Review page uses.
+
+#### Request Body
+
+```json
+{ "revision": "<sha256 of the current plan.json>", "profile": "default", "run_ai": false }
+```
+
+#### Response (200 OK)
+
+```json
+{
+  "plan": { "schema": "podcast-autopilot.edit-plan/v1", "items": [] },
+  "revision": "<sha256 of the new plan.json>",
+  "autopilot": {
+    "schema": "podcast-autopilot.autopilot/v1",
+    "created": "2026-09-11T12:00:00+00:00",
+    "mode": "assist",
+    "source_sha256": "...",
+    "policy": {"mode": "assist", "filler_min_probability": 0.85, "repeat_min_similarity": 0.85,
+               "ai_max_cut_s": 20.0, "ai_require_unanimous": true},
+    "decisions": [
+      {"item_id": "filler-0003", "kind": "filler", "start": 12.31, "end": 12.62,
+       "reason": "filler:嗯 p=0.91", "confidence": 0.91, "tier": "auto",
+       "rules": ["confidence 0.91 >= 0.85"], "consensus": null, "reviews": []}
+    ],
+    "declined": ["filler-0007"],
+    "summary": {"auto": 1, "review": 0, "rejected": 0, "seconds_auto": 0.31,
+                "seconds_review": 0.0, "removed_fraction": 0.003, "limit_fraction": 0.25}
+  }
+}
+```
+
+`item_id` is `null` for a candidate the engine refused before it reached the plan (it overlapped protected
+audio or an existing cut); such a decision is identified by its `start`/`end` range.
+
+#### Error Responses
+- `400 Bad Request`: `autopilot.mode` is `off` for the profile, the profile's `autopilot`/`ai_suggest` block is
+  invalid, or `run_ai: true` without `ai_suggest.command` configured.
+- `404 Not Found`: the part, its `plan.json`/clean audio, or (with `run_ai: true`) `transcript.json` is missing.
+- `409 Conflict`: `revision` is not the current plan revision; nothing was saved.
+- `422 Unprocessable Entity`: the tiered plan would fail `audit_plan`; `plan.json` is left byte-identical.
+- `500 Internal Server Error`: the plan was saved but `autopilot.json` could not be written.
+- `502 Bad Gateway`: with `run_ai: true`, the configured AI CLI failed (same conditions as `plan/ai-suggest`).
+
+---
+
+### `GET /api/episodes/{id}/parts/{part}/editor/autopilot`
+
+Returns the latest autopilot record for the part, exactly as stored. Read-only and lock-free, so the Queue tab
+can fetch it while a pipeline job is running. Records written before declines were persisted are returned with
+`"declined": []`.
+
+#### Response (200 OK)
+
+The `autopilot` object shown above.
+
+#### Error Responses
+- `404 Not Found`: no autopilot run has been recorded for this part yet (or the record is unreadable, of a
+  foreign schema, or a symbolic link).
+
+---
+
+### `PATCH /api/episodes/{id}/parts/{part}/editor/autopilot/declined`
+
+Replaces the part's declined set -- the candidates the human skipped in the Queue. Durable on purpose: a later
+`autopilot` run (from this endpoint, the CLI or the `run` stage) tiers a declined candidate no higher than
+`review`, with the rule `declined by human`, so a `plan-fillers` rerun cannot re-enable a refusal. Takes the
+episode edit lock, but writes only `autopilot.json` -- `plan.json` is never touched, so skipping is safe with
+an unsaved draft open. When no record exists yet a minimal, zeroed one is created to hold the list.
+
+Each entry is either a plan item id or the range key `ai:<start>-<end>` (seconds, three decimals) of a
+candidate that never became an item. At most 20000 entries; the stored list is de-duplicated and sorted.
+
+#### Request Body
+
+```json
+{ "revision": "<sha256 of the current plan.json>", "declined": ["filler-0007", "ai:12.310-12.620"] }
+```
+
+#### Response (200 OK)
+
+The full updated `autopilot` record (same shape as `GET`).
+
+#### Error Responses
+- `404 Not Found`: the part or its `plan.json`/clean audio is missing.
+- `409 Conflict`: `revision` is not the current plan revision; nothing was written.
+- `422 Unprocessable Entity`: an entry is neither a plan item id nor an `ai:<start>-<end>` range, or the list
+  exceeds 20000 entries.
+- `500 Internal Server Error`: the record could not be written.
 
 ---
 

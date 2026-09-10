@@ -646,3 +646,175 @@ def test_autopilot_with_fresh_ai_uses_the_review_pages_helper(editor, monkeypatc
     items = {item["id"]: item for item in ran.json()["plan"]["items"]}
     # A summary label without actual votes must remain a human-review proposal.
     assert items["ai-0001"]["kind"] == "cut" and items["ai-0001"]["enabled"] is False
+
+
+# --- declined queue entries -------------------------------------------------
+
+
+def test_declined_list_is_created_persisted_and_returned(editor):
+    client, url, directory, _ = editor
+    snapshot = client.get(url).json()
+    original = (directory / "plan.json").read_bytes()
+    patched = client.patch(url + "/autopilot/declined",
+                           json={"revision": snapshot["revision"], "declined": ["filler-0007", "ai:12.310-12.620"]})
+    assert patched.status_code == 200, patched.text
+    record = patched.json()
+    assert record["declined"] == ["ai:12.310-12.620", "filler-0007"]
+    assert record["schema"] == "podcast-autopilot.autopilot/v1"
+    assert record["decisions"] == [] and record["summary"]["auto"] == 0
+    assert record["source_sha256"] == snapshot["plan"]["source"]["sha256"]
+    # Only the record is written: a skip must be safe with an unsaved draft.
+    assert (directory / "plan.json").read_bytes() == original
+    assert json.loads((directory / "autopilot.json").read_text(encoding="utf-8")) == record
+    assert client.get(url + "/autopilot").json()["declined"] == record["declined"]
+
+
+def test_declined_patch_rejects_a_stale_revision(editor):
+    client, url, directory, _ = editor
+    stale = client.patch(url + "/autopilot/declined", json={"revision": "0" * 64, "declined": ["filler-0007"]})
+    assert stale.status_code == 409, stale.text
+    assert not (directory / "autopilot.json").exists()
+
+
+@pytest.mark.parametrize("declined", [["has space"], [".."], ["ai:not-a-range"], [""], ["a" * 200], [17]])
+def test_declined_patch_rejects_keys_that_are_not_ids_or_ranges(editor, declined):
+    client, url, directory, _ = editor
+    snapshot = client.get(url).json()
+    refused = client.patch(url + "/autopilot/declined", json={"revision": snapshot["revision"], "declined": declined})
+    assert refused.status_code == 422, refused.text
+    assert not (directory / "autopilot.json").exists()
+
+
+def test_declined_proposal_is_not_enabled_by_a_later_autopilot_run(editor):
+    client, url, directory, _ = editor
+    _profile(Path.cwd(), {"autopilot": {"mode": "full"}})
+    snapshot = client.get(url).json()
+    saved = client.put(url, json={"revision": snapshot["revision"], "items": _proposal([
+        {"id": "filler-0001", "kind": "filler", "start": 1.0, "end": 1.4, "reason": "filler p=0.99", "enabled": False},
+        {"id": "filler-0002", "kind": "filler", "start": 5.0, "end": 5.2, "reason": "filler p=0.99", "enabled": False},
+    ])}).json()
+    declined = client.patch(url + "/autopilot/declined",
+                            json={"revision": saved["revision"], "declined": ["filler-0001"]})
+    assert declined.status_code == 200, declined.text
+
+    ran = client.post(url + "/autopilot", json={"revision": saved["revision"]})
+    assert ran.status_code == 200, ran.text
+    body = ran.json()
+    items = {item["id"]: item for item in body["plan"]["items"]}
+    assert items["filler-0001"]["enabled"] is False
+    assert items["filler-0002"]["enabled"] is True
+    decisions = {d["item_id"]: (d["tier"], d["rules"]) for d in body["autopilot"]["decisions"]}
+    assert decisions["filler-0001"] == ("review", ["declined by human"])
+    # The refusal outlives the run that consumed it.
+    assert body["autopilot"]["declined"] == ["filler-0001"]
+    assert client.get(url + "/autopilot").json()["declined"] == ["filler-0001"]
+
+
+def test_a_record_written_before_declines_is_served_with_an_empty_list(editor):
+    client, url, directory, _ = editor
+    _profile(Path.cwd(), {"autopilot": {"mode": "review"}})
+    snapshot = client.get(url).json()
+    ran = client.post(url + "/autopilot", json={"revision": snapshot["revision"]})
+    assert ran.status_code == 200, ran.text
+    legacy = {key: value for key, value in ran.json()["autopilot"].items() if key != "declined"}
+    (directory / "autopilot.json").write_text(json.dumps(legacy), encoding="utf-8")
+    fetched = client.get(url + "/autopilot")
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["declined"] == []
+
+
+def test_autopilot_record_is_readable_while_the_episode_is_busy(editor):
+    """The Queue tab fetches the record on mount; a running job must not turn
+    that read into "Episode is busy"."""
+    client, url, _directory, manager = editor
+    _profile(Path.cwd(), {"autopilot": {"mode": "review"}})
+    snapshot = client.get(url).json()
+    assert client.post(url + "/autopilot", json={"revision": snapshot["revision"]}).status_code == 200
+    with manager.edit_episode("demo"):
+        assert client.get(url).status_code == 409  # the write path still serialises
+        fetched = client.get(url + "/autopilot")
+        assert fetched.status_code == 200, fetched.text
+        assert client.patch(url + "/autopilot/declined",
+                            json={"revision": snapshot["revision"], "declined": []}).status_code == 409
+
+
+def test_qc_does_not_take_the_episode_edit_lock(editor, monkeypatch):
+    """A full QC pass is two ffmpeg passes plus a whole-file PCM scan; holding
+    the lock for that long would 409 every concurrent save."""
+    from podcast_autopilot.server import routes as routes_mod
+
+    class _Report:
+        def to_dict(self):
+            return {"compliant": True, "warnings": []}
+
+    monkeypatch.setattr(routes_mod.qc_mod, "measure_qc", lambda *args, **kwargs: _Report())
+    client, url, _directory, manager = editor
+    with manager.edit_episode("demo"):
+        response = client.get(url.replace("/editor", "/qc"))
+    assert response.status_code == 200, response.text
+    assert response.json()["analyzed_audio"]["filename"] == "voice.clean.wav"
+
+
+def test_splice_preview_hashes_the_source_once_per_file_version(editor, monkeypatch):
+    """Auditioning is the editor's main loop: re-reading a multi-hundred-MB
+    WAV on every A/B press, inside the edit lock, would dominate the request."""
+    from podcast_autopilot.server import editor as editor_mod
+
+    client, url, directory, _ = editor
+    audio = directory / "voice.clean.wav"
+    editor_mod._DIGEST_CACHE.clear()
+    calls: list[Path] = []
+    real = editor_mod.sha256_of_file
+
+    def counted(path):
+        calls.append(Path(path))
+        return real(path)
+
+    monkeypatch.setattr(editor_mod, "sha256_of_file", counted)
+    monkeypatch.setattr(editor_mod, "run_ffmpeg", lambda args, config: Path(args[-1]).write_bytes(b"RIFF"))
+    revision = client.get(url).json()["revision"]
+    body = {"revision": revision, "start": 2.0, "end": 3.0, "mode": "original"}
+    for _ in range(3):
+        assert client.post(url + "/splice-preview", json=body).status_code == 200
+    assert calls == [audio]
+
+    # Rewriting the file invalidates the entry rather than serving a stale digest.
+    audio.write_bytes(audio.read_bytes() + b"\0\0")
+    stale = client.post(url + "/splice-preview", json=body)
+    assert stale.status_code == 409, stale.text
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("status", [502, 409])
+def test_autopilot_propagates_failures_from_the_ai_helper(editor, monkeypatch, status):
+    from fastapi import HTTPException
+    from podcast_autopilot.server import editor as editor_mod
+
+    client, url, directory, _ = editor
+    _profile(Path.cwd(), {"autopilot": {"mode": "full"},
+                          "ai_suggest": {"command": ["fake-cli"], "timeout_s": 5}})
+    (directory / "transcript.json").write_text('{"segments": []}', encoding="utf-8")
+    original = (directory / "plan.json").read_bytes()
+    snapshot = client.get(url).json()
+
+    def failing(*args, **kwargs):
+        raise HTTPException(status, "ai reviewer failed")
+
+    monkeypatch.setattr(editor_mod, "generate_ai_suggestions", failing)
+    failed = client.post(url + "/autopilot", json={"revision": snapshot["revision"], "run_ai": True})
+    assert failed.status_code == status, failed.text
+    assert "ai reviewer failed" in failed.text
+    assert (directory / "plan.json").read_bytes() == original
+    assert not (directory / "autopilot.json").exists()
+
+
+@pytest.mark.parametrize("roll", [0.05, 5.5, 10])
+def test_splice_preview_rejects_rolls_outside_the_documented_range(editor, monkeypatch, roll):
+    from podcast_autopilot.server import editor as editor_mod
+
+    client, url, _directory, _ = editor
+    monkeypatch.setattr(editor_mod, "run_ffmpeg", lambda *args: pytest.fail("Invalid roll must not render"))
+    revision = client.get(url).json()["revision"]
+    refused = client.post(url + "/splice-preview",
+                          json={"revision": revision, "start": 2.0, "end": 3.0, "pre_roll_s": roll})
+    assert refused.status_code == 422, refused.text

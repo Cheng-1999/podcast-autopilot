@@ -159,12 +159,26 @@ segment is one span and everything below still works at segment resolution.
   (`.tx-cut`); words inside a disabled proposal are amber with a dotted
   underline (`.tx-proposal`); words inside enabled protection have an amber
   background (`.tx-protect`).
+- A word is marked only when the edit covers at least half of it, because
+  Whisper starts a word 0.2-0.4 s before the audible onset and an edit that
+  clips that lead-in removes no speech.
+- Pause cuts (`reason` starting `pause `) never mark words at all: `plan-pauses`
+  only shortens silence between words, and its guard and minimum segment length
+  keep speech out of the cut.
+- Word text is rendered exactly as transcribed. Whisper carries the separator
+  inside the token (`" career"`) and Chinese has none, so the pane inserts
+  nothing of its own.
 - Clicking a marked span selects that item, which opens the item inspector row;
   clicking an unmarked word releases it again.
 - Words are keyboard reachable: Tab to a word, Enter or Space selects it, and
   Shift+Enter extends the selection from the anchor word.
 - The word under the playhead is highlighted and scrolled into view, except for
   three seconds after you scroll the pane yourself.
+- Playhead and window stay together: clicking a word outside the zoomed window
+  centres the window on it, playback turns the page when the playhead reaches
+  the window edge, and moving the window yourself (minimap, Previous/Next
+  window, Timeline position, Zoom to selection) scrolls the transcript to the
+  window start and stops playback from stealing the view for three seconds.
 - The search box filters segments; it does not change the plan.
 
 ## Editing walkthrough
@@ -288,12 +302,17 @@ selection and the playhead to that span. Export freshness reports `current`,
 `PUT` at the same URL accepts `{revision, items, render}` and returns the saved snapshot.
 `POST .../editor/preview` accepts the same draft and returns a WAV without saving it.
 `POST .../editor/splice-preview` accepts `{draft, cut_id, cut_start_s, cut_end_s, pre_roll_s, post_roll_s, mode: "cut"|"original", render}` and returns localized audition WAV audio.
+`pre_roll_s`/`post_roll_s` are validated to 0.1–5.0 s (422 outside that range, no silent clamp); `mode` and
+`crossfade_curve` are closed sets and also 422 on an unknown value.
 `GET .../plan/ai-suggest/runs` lists historical multi-CLI proposal and review runs with provenance.
 `GET .../plan/ai-suggest/runs/{run_id}` retrieves detailed candidate decisions and reviewer votes.
 `GET .../parts/{part}/qc?variant=source|edited` evaluates EBU R128 loudness, true peak, clipping, DC offset,
 silence spans and export freshness; the QC tab calls it only on demand.
 `POST .../editor/autopilot` accepts `{revision, profile, run_ai}` and returns `{plan, revision, autopilot}`;
-`GET` at the same URL returns the latest autopilot record or 404. The Queue tab uses both.
+`GET` at the same URL returns the latest autopilot record or 404 (read-only: it does not take the edit lock).
+`PATCH .../editor/autopilot/declined` accepts `{revision, declined}` and returns the updated record; the
+declined keys are plan item ids or `ai:<start>-<end>` ranges, and a later run tiers them no higher than
+`review`. The Queue tab uses all three.
 The server retains canonical source/profile settings; clients submit items and optional render overrides.
 
 ## Verification

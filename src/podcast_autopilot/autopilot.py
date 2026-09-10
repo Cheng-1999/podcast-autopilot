@@ -51,9 +51,50 @@ MATCH_TOLERANCE_S = 0.001
 # already inside the removal budget; they are not autopilot's business.
 PAUSE_REASON_PREFIX = "pause "
 
-_FILLER_PROBABILITY = re.compile(r"p=(\d+\.\d+)")
-_REPEAT_SIMILARITY = re.compile(r"repeat:(\d+\.\d+)")
+# A whole-number probability ("p=1", "repeat:1") is as legal as "p=1.00"; the
+# detectors emit two decimals but hand-edited and foreign plans do not.
+_FILLER_PROBABILITY = re.compile(r"p=(\d+(?:\.\d+)?)")
+_REPEAT_SIMILARITY = re.compile(r"repeat:(\d+(?:\.\d+)?)")
 _AI_ITEM_ID = re.compile(r"ai-(\d+)")
+
+# --- declined candidates ----------------------------------------------------
+
+# A human "Skip" in the queue is durable: the key is the plan item id when the
+# candidate reached the plan, else the range of the candidate that never did
+# (the same `ai:<start>-<end>` the queue builds, rounded to milliseconds).
+DECLINED_RULE = "declined by human"
+MAX_DECLINED = 20000
+_DECLINED_RANGE_KEY = re.compile(r"ai:\d+(?:\.\d+)?-\d+(?:\.\d+)?")
+_DECLINED_ITEM_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+def range_key(start: float, end: float) -> str:
+    """Decline key for a candidate that never became a plan item."""
+    return f"ai:{start:.3f}-{end:.3f}"
+
+
+def is_declined_key(value: object) -> bool:
+    """A plan item id, or a `ai:<start>-<end>` range key. Nothing else."""
+    if not isinstance(value, str):
+        return False
+    return bool(_DECLINED_RANGE_KEY.fullmatch(value) or _DECLINED_ITEM_KEY.fullmatch(value))
+
+
+def normalize_declined(values: object) -> list[str]:
+    """Unique, sorted, valid keys only -- what the record stores on disk.
+
+    Anything unrecognizable is dropped rather than trusted: the list is read
+    back out of a file that a previous version (or a human) may have written.
+    """
+    if not isinstance(values, list):
+        return []
+    return sorted({value for value in values if is_declined_key(value)})
+
+
+def record_declined(record: dict | None) -> list[str]:
+    """The declined set of a record, including records written before the
+    field existed -- a missing field reads as "nothing declined"."""
+    return normalize_declined(record.get("declined")) if isinstance(record, dict) else []
 
 
 class AutopilotError(RuntimeError):
@@ -271,6 +312,7 @@ def run_autopilot(
     ai_suggestions: list[dict] | None = None,
     *,
     created: str | None = None,
+    declined: set[str] | None = None,
 ) -> AutopilotResult:
     """Tier every proposal in `plan` and return a new plan plus its record.
 
@@ -278,8 +320,15 @@ def run_autopilot(
     candidates; nothing is invoked from here. Mode `off` is a no-op that
     returns the plan untouched -- callers (the endpoint, the run stage) refuse
     before getting this far, and the empty record makes that visible in tests.
+
+    `declined` are the keys a human skipped in the queue (see
+    `normalize_declined`). They can never reach tier `auto` again, in any mode,
+    however confident the detector is: a pipeline rerun must not undo a
+    refusal. They are carried into the new record so the next run still has
+    them.
     """
     policy = getattr(config, "autopilot", None) or AutopilotConfig()
+    declined_keys = set(normalize_declined(list(declined or ())))
     created = created or datetime.now(timezone.utc).isoformat()
     audio_path = Path(audio_path)
     working = plan.model_copy(deep=True)
@@ -292,7 +341,10 @@ def run_autopilot(
             for item in working.items
             if item.enabled and item.kind in ("cut", "filler", "repeat")
         )
-        return AutopilotResult(plan=working, record=_record(working, policy, created, [], untouched, limit))
+        return AutopilotResult(
+            plan=working,
+            record=_record(working, policy, created, [], untouched, limit, sorted(declined_keys)),
+        )
 
     # One digest for the whole run: audit_plan is called once per candidate and
     # re-hashing a full episode WAV each time would dominate the stage.
@@ -341,6 +393,11 @@ def run_autopilot(
         errors = audit_with(item.id)
         if errors:
             decisions.append(_decision(candidate, "rejected", [f"invalid: {errors[0]}"]))
+            continue
+        if item.id in declined_keys:
+            # Review, never auto -- and never disabled either, so a decline the
+            # human later contradicted by enabling the item stays enabled.
+            decisions.append(_decision(candidate, "review", [DECLINED_RULE]))
             continue
         if item.enabled:
             decisions.append(_decision(candidate, "auto", ["already enabled by human or earlier run"]))
@@ -404,12 +461,14 @@ def run_autopilot(
         raise AutopilotError("autopilot would produce an invalid plan: " + "; ".join(audited.errors))
 
     decisions.sort(key=lambda d: (TIERS.index(d["tier"]), -d["confidence"], d["start"]))
-    record = _record(result_plan, policy, created, decisions, audited.total_cut_duration, limit)
+    record = _record(result_plan, policy, created, decisions, audited.total_cut_duration, limit,
+                     sorted(declined_keys))
     return AutopilotResult(plan=result_plan, record=record)
 
 
 def _record(
-    plan: EditPlan, policy: AutopilotConfig, created: str, decisions: list[dict], removed: float, limit: float
+    plan: EditPlan, policy: AutopilotConfig, created: str, decisions: list[dict], removed: float, limit: float,
+    declined: list[str] | None = None,
 ) -> dict:
     duration = plan.source.duration
     seconds = {
@@ -422,6 +481,7 @@ def _record(
         "source_sha256": plan.source.sha256,
         "policy": _policy_document(policy),
         "decisions": decisions,
+        "declined": list(declined or []),
         "summary": {
             "auto": sum(d["tier"] == "auto" for d in decisions),
             "review": sum(d["tier"] == "review" for d in decisions),
@@ -439,6 +499,27 @@ def _record(
 
 def record_path(part_dir: Path) -> Path:
     return Path(part_dir) / RECORD_NAME
+
+
+def empty_record(source_sha256: str, *, created: str | None = None, declined: list[str] | None = None,
+                 policy: AutopilotConfig | None = None) -> dict:
+    """The record for a part whose human declined a candidate before any run.
+
+    Zeroed rather than absent: the queue's declined set has to survive even
+    when nobody has pressed "Run autopilot" yet.
+    """
+    policy = policy or AutopilotConfig()
+    return {
+        "schema": SCHEMA_ID,
+        "created": created or datetime.now(timezone.utc).isoformat(),
+        "mode": policy.mode,
+        "source_sha256": source_sha256,
+        "policy": _policy_document(policy),
+        "decisions": [],
+        "declined": list(declined or []),
+        "summary": {"auto": 0, "review": 0, "rejected": 0, "seconds_auto": 0.0,
+                    "seconds_review": 0.0, "removed_fraction": 0.0, "limit_fraction": 0.0},
+    }
 
 
 def write_record(part_dir: Path, record: dict) -> Path:
@@ -465,4 +546,9 @@ def read_record(part_dir: Path) -> dict | None:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return record if isinstance(record, dict) and record.get("schema") == SCHEMA_ID else None
+    if not isinstance(record, dict) or record.get("schema") != SCHEMA_ID:
+        return None
+    # Records written before declines were persisted carry no field at all;
+    # every reader (the endpoint, the run stage) sees the same list either way.
+    record["declined"] = record_declined(record)
+    return record

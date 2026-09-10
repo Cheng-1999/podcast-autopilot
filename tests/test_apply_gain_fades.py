@@ -254,3 +254,16 @@ def test_editor_shape_plan_actually_renders_quieter_audio(tmp_path):
     before = _rms_dbfs(_samples(audio_path, 0.5, 3.5))
     after = _rms_dbfs(_samples(out_file, 0.5, 3.5))
     assert after == pytest.approx(before - 6.0, abs=0.5)
+
+
+def test_unknown_crossfade_curve_is_refused_at_the_render_boundary():
+    """The curve is interpolated straight into -filter_complex. audit_plan
+    rejects an unknown one, but apply_plan is also reachable from paths that
+    never audited, so a hand-edited plan.json must not become a filtergraph."""
+    segments = [apply_mod._RenderSegment(0.0, 1.0), apply_mod._RenderSegment(1.0, 2.0)]
+    with pytest.raises(ValueError, match="unknown crossfade curve"):
+        apply_mod._build_filter_complex(segments, 0.02, curve="tri[x];amovie=/etc/passwd")
+    with pytest.raises(ValueError, match="unknown crossfade curve"):
+        apply_mod._build_filter_complex(segments, 0.02, curve="")
+    graph, _label = apply_mod._build_filter_complex(segments, 0.02, curve="qsin")
+    assert "c1=qsin" in graph

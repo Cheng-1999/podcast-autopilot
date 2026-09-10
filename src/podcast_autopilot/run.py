@@ -318,6 +318,11 @@ def run_part(
         if dry_run:
             status = "cached" if clean_wav.is_file() and _cache_hit(cache, stage, key, profile_sha, [plan_path]) else "planned"
             report.stages.append(StageOutcome(stage, status))
+            # A preview that ignores the rerun cascade reports "cached" for
+            # stages the real run would rerun; carry the same flags the live
+            # branches set so --dry-run predicts the same statuses.
+            pauses_reran = pauses_reran or status == "planned"
+            proposals_reran = proposals_reran or status == "planned"
         elif _cache_hit(cache, stage, key, profile_sha, [plan_path]):
             report.stages.append(StageOutcome(stage, "cached"))
             _emit(progress, stage, report.stem, "cached")
@@ -400,8 +405,10 @@ def run_part(
         # file; instead it must rerun whenever plan-pauses just rewrote it
         # (a fresh pause-only plan holds none of the earlier proposals).
         if dry_run:
-            status = "cached" if clean_wav.is_file() and transcript_path.is_file() and _cache_hit(cache, stage, key, profile_sha, [plan_path]) else "planned"
+            status = ("cached" if not pauses_reran and clean_wav.is_file() and transcript_path.is_file()
+                      and _cache_hit(cache, stage, key, profile_sha, [plan_path]) else "planned")
             report.stages.append(StageOutcome(stage, status))
+            proposals_reran = proposals_reran or status == "planned"
         elif not pauses_reran and _cache_hit(cache, stage, key, profile_sha, [plan_path]):
             report.stages.append(StageOutcome(stage, "cached"))
             _emit(progress, stage, report.stem, "cached")
@@ -449,8 +456,10 @@ def run_part(
         # file; instead it must rerun whenever plan-pauses just rewrote it
         # (a fresh pause-only plan holds none of the earlier proposals).
         if dry_run:
-            status = "cached" if clean_wav.is_file() and transcript_path.is_file() and _cache_hit(cache, stage, key, profile_sha, [plan_path]) else "planned"
+            status = ("cached" if not pauses_reran and clean_wav.is_file() and transcript_path.is_file()
+                      and _cache_hit(cache, stage, key, profile_sha, [plan_path]) else "planned")
             report.stages.append(StageOutcome(stage, status))
+            proposals_reran = proposals_reran or status == "planned"
         elif not pauses_reran and _cache_hit(cache, stage, key, profile_sha, [plan_path]):
             report.stages.append(StageOutcome(stage, "cached"))
             _emit(progress, stage, report.stem, "cached")
@@ -497,16 +506,23 @@ def run_part(
         # a cached run ignores newly requested AI proposals indefinitely.
         archive_digest = "missing"
         if clean_wav.is_file() and transcript_path.is_file() and plan_path.is_file():
-            current_plan = plan_mod.load_plan(plan_path)
-            archive = autopilot_mod.suggestion_archive_path(part_dir, profile_name, current_plan.source.sha256)
-            if archive.is_file():
-                archive_digest = _hash_files(archive)
+            try:
+                current_plan = plan_mod.load_plan(plan_path)
+            except Exception:  # noqa: BLE001 - a plan this stage cannot read is a cache miss, not a crash
+                # --dry-run only reports; an unreadable plan.json must not turn
+                # it into an exception, and a real run rediscovers the problem
+                # when it loads the plan for the work itself.
+                archive_digest = "unreadable"
+            else:
+                archive = autopilot_mod.suggestion_archive_path(part_dir, profile_name, current_plan.source.sha256)
+                if archive.is_file():
+                    archive_digest = _hash_files(archive)
         key = hashlib.sha256(f"{key}:{profile_name}:{archive_digest}".encode()).hexdigest()
         # Like plan-fillers/plan-repeats, autopilot reads their output
         # out of plan.json, so plan.json cannot be part of its own cache key;
         # `proposals_reran` covers the case where they just rewrote it.
         if dry_run:
-            status = ("cached" if clean_wav.is_file() and transcript_path.is_file()
+            status = ("cached" if not proposals_reran and clean_wav.is_file() and transcript_path.is_file()
                       and _cache_hit(cache, stage, key, profile_sha, [plan_path, autopilot_record]) else "planned")
             report.stages.append(StageOutcome(stage, status))
         elif not proposals_reran and _cache_hit(cache, stage, key, profile_sha, [plan_path, autopilot_record]):
@@ -519,8 +535,11 @@ def run_part(
             # The pipeline never invokes an AI CLI: only suggestions a human
             # already requested (and the reviewers already voted on) are reused.
             suggestions = autopilot_mod.load_archived_suggestions(part_dir, profile_name, edit_plan.source.sha256)
+            # Proposals the human skipped in the editor queue stay skipped:
+            # without this a plan-fillers rerun would re-enable them.
+            declined = set(autopilot_mod.record_declined(autopilot_mod.read_record(part_dir)))
             try:
-                result = autopilot_mod.run_autopilot(edit_plan, clean_wav, config, suggestions)
+                result = autopilot_mod.run_autopilot(edit_plan, clean_wav, config, suggestions, declined=declined)
             except autopilot_mod.AutopilotError as exc:
                 raise RunError(f"autopilot produced an invalid plan for {source}: {exc}") from exc
             plan_mod.save_plan(result.plan, plan_path)

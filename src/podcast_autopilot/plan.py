@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
+import tempfile
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 SCHEMA_ID = "podcast-autopilot.edit-plan/v1"
+# Emitted only when it differs: adding a key with its own default value to
+# every plan on disk would change each file's sha256 -- the editor revision,
+# the apply stage's cache key and export freshness all read that digest.
+DEFAULT_CROSSFADE_CURVE = "tri"
+_REVISION = re.compile(r"[0-9a-f]{64}")
 
 
 class SourceInfo(BaseModel):
@@ -80,6 +89,25 @@ def load_plan(path: Path) -> EditPlan:
     return EditPlan.model_validate(data)
 
 
+def plan_document(plan: EditPlan) -> dict:
+    """The canonical on-disk JSON shape of a plan.
+
+    Optional item fields that are None, and a `render.crossfade_curve` still
+    at its default, are omitted: a plan written before those fields existed
+    must survive a load-and-save byte-identically, or every project on disk
+    silently invalidates its editor revision and its render cache.
+    """
+    data = plan.model_dump(by_alias=True, mode="json")
+    for item in data.get("items", []):
+        for key in ("gain_db", "fade_in_s", "fade_out_s", "confidence"):
+            if item.get(key) is None:
+                item.pop(key, None)
+    render = data.get("render")
+    if isinstance(render, dict) and render.get("crossfade_curve") == DEFAULT_CROSSFADE_CURVE:
+        render.pop("crossfade_curve", None)
+    return data
+
+
 def save_plan(plan: EditPlan, path: Path) -> None:
     path = Path(path)
     if path.is_file():
@@ -87,12 +115,42 @@ def save_plan(plan: EditPlan, path: Path) -> None:
         protected_ids = {item.id for item in previous.items if item.kind == "protect" and item.enabled}
         if not protected_ids.issubset({item.id for item in plan.items if item.kind == "protect"}):
             raise ValueError("Refusing to discard protected regions; review or disable them in the editor first")
-    data = plan.model_dump(by_alias=True, mode="json")
-    for item in data.get("items", []):
-        for key in ("gain_db", "fade_in_s", "fade_out_s", "confidence"):
-            if item.get(key) is None:
-                item.pop(key, None)
-    Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
+    Path(path).write_text(json.dumps(plan_document(plan), indent=2), encoding="utf-8")
+
+
+def save_plan_with_history(path: Path, previous_revision: str, plan: EditPlan) -> tuple[dict, str]:
+    """Archive the revision being replaced, then atomically publish `plan`.
+
+    The one write path for a working plan.json that has an undo point: every
+    caller (a human save in the editor, an autopilot run from the endpoint or
+    the CLI) leaves the same recoverable `editor-history/<revision>.json`
+    behind, and a failure leaves the file on disk untouched. Returns the
+    document written and its new revision (the sha256 of the bytes).
+
+    `previous_revision` must be the digest of the file being replaced; it
+    names a file, so anything but a lowercase hex digest is refused.
+    """
+    path = Path(path)
+    if not _REVISION.fullmatch(previous_revision or ""):
+        raise ValueError("previous_revision must be a 64-character lowercase hex digest of the plan being replaced")
+    raw = json.dumps(plan_document(plan), indent=2).encode("utf-8")
+    history = path.parent / "editor-history"
+    if history.is_symlink():
+        raise ValueError("History directory must not be a symbolic link")
+    history.mkdir(exist_ok=True)
+    previous = history / f"{previous_revision}.json"
+    if not previous.exists():
+        previous.write_bytes(path.read_bytes())
+    fd, name = tempfile.mkstemp(prefix=".editor-", suffix=".json", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return json.loads(raw), hashlib.sha256(raw).hexdigest()
 
 
 def carve_for_cut(items: list[PlanItem], start: float, end: float) -> list[PlanItem]:

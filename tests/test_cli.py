@@ -154,3 +154,27 @@ def test_autopilot_command_rejects_an_invalid_policy(tmp_path: Path):
                                  "--config", str(profile_path)])
     assert result.exit_code == 1
     assert "autopilot.mode" in result.output
+
+def test_autopilot_command_archives_the_replaced_revision_and_honours_declines(tmp_path: Path):
+    """The CLI writes through the same history path as the editor endpoint,
+    and reads the same declined list, so neither can undo the other's work."""
+    import hashlib
+
+    from podcast_autopilot import autopilot as autopilot_mod
+
+    episode_yaml, profile_path, part_dir = _autopilot_episode(tmp_path, "assist")
+    plan_path = part_dir / "plan.json"
+    previous = plan_path.read_bytes()
+    revision = hashlib.sha256(previous).hexdigest()
+    autopilot_mod.write_record(part_dir, autopilot_mod.empty_record(
+        json.loads(previous)["source"]["sha256"], declined=["filler-0001"]))
+
+    result = runner.invoke(app, ["autopilot", str(episode_yaml), "--out-dir", str(tmp_path / "out"),
+                                 "--config", str(profile_path)])
+    assert result.exit_code == 0, result.output
+    assert (part_dir / "editor-history" / f"{revision}.json").read_bytes() == previous
+    items = json.loads(plan_path.read_text(encoding="utf-8"))["items"]
+    assert next(item for item in items if item["id"] == "filler-0001")["enabled"] is False
+    record = json.loads((part_dir / "autopilot.json").read_text(encoding="utf-8"))
+    assert record["declined"] == ["filler-0001"]
+    assert [(d["item_id"], d["tier"]) for d in record["decisions"]] == [("filler-0001", "review")]

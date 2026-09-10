@@ -873,7 +873,6 @@ def get_peaks(episode_id: str, part_id: str, request: Request, buckets: int = 20
 
 
 @router.get("/episodes/{episode_id}/parts/{part_id}/qc")
-@exclusive_edit
 def get_part_qc(
     episode_id: str,
     part_id: str,
@@ -883,6 +882,13 @@ def get_part_qc(
     max_true_peak_dbtp: float = -1.0,
     variant: str = "source",
 ) -> dict:
+    """Measure loudness/peak/silence for one part's source or export.
+
+    Read-only, and deliberately not `@exclusive_edit`: a full analysis is two
+    ffmpeg passes plus a whole-file PCM scan, and holding the episode edit
+    lock for that long would 409 every concurrent save or preview. The
+    before/after digest comparison below is the consistency guarantee instead.
+    """
     if variant not in ("source", "edited"):
         raise HTTPException(422, "QC variant must be source or edited")
     if (not all(math.isfinite(value) for value in (min_silence_sec, target_loudness_lufs, max_true_peak_dbtp))

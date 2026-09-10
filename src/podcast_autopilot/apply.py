@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from .audit import ALLOWED_CROSSFADE_CURVES
 from .config import AppConfig
 from .ffmpeg import run_ffmpeg
 from .plan import EditPlan, PlanItem
@@ -137,6 +138,12 @@ def _derive_keeps(spans: list[tuple[float, float]], source_keeps: list[PlanItem]
 
 
 def _build_filter_complex(segments: list[_RenderSegment], crossfade_seconds: float, curve: str = "tri") -> tuple[str, str]:
+    # `curve` is interpolated straight into -filter_complex. audit_plan rejects
+    # an unknown curve, but apply_plan is also reachable from paths that never
+    # audited (a hand-edited plan.json), so the boundary refuses it too rather
+    # than letting "tri[x];amovie=..." become a filtergraph.
+    if curve not in ALLOWED_CROSSFADE_CURVES:
+        raise ValueError(f"unknown crossfade curve {curve!r}, allowed: {sorted(ALLOWED_CROSSFADE_CURVES)}")
     parts: list[str] = []
     labels: list[str] = []
     for idx, seg in enumerate(segments):
