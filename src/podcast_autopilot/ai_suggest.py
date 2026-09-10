@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import math
 import shutil
-import subprocess
 from pathlib import Path
 from dataclasses import dataclass
 
@@ -79,42 +78,30 @@ def _extract_json_array(text: str) -> list:
     return data
 
 
-def _execute(command: list[str], prompt: str, timeout_s: float) -> subprocess.CompletedProcess:
-    # Lazy import avoids the shared AISuggestError dependency cycle. Custom
-    # commands keep their existing working directory and JSON-output contract.
-    from .ai_adapters import run_bounded
-    output = run_bounded(command, prompt, timeout_s, Path.cwd())
-    return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
-
-
 def run_ai_json(
     command: list[str],
     prompt: str,
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> list:
-    executable = command[0] if command else "(empty)"
-    try:
-        proc = _execute(list(command), prompt, timeout_s)
-    except FileNotFoundError as exc:
-        raise AISuggestError(f"AI CLI executable not found: {executable!r}") from exc
-    except PermissionError as exc:
-        raise AISuggestError(f"AI CLI executable is not permitted to run: {executable!r}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise AISuggestError(f"AI CLI timed out after {timeout_s}s") from exc
-    except OSError as exc:
-        # Covers e.g. invalid executable format ("[WinError 193]") -- any other
-        # launch failure the two specific branches above don't already name.
-        # Never include the full argv here: later entries may carry flags or
-        # values (e.g. an API key) that shouldn't reach an HTTP error response.
-        raise AISuggestError(f"AI CLI failed to launch ({executable!r}): {exc.__class__.__name__}") from exc
+    """Run the configured AI CLI under `ai_adapters.run_bounded` and pull a
+    JSON array out of its stdout.
 
-    if proc.returncode != 0:
-        # Never echo stderr: a CLI rejecting a malformed argv entry (e.g. a
-        # bad "--api-key SECRET" flag) can echo that value back, and this
-        # message reaches the ai-suggest endpoint's HTTP error response.
-        raise AISuggestError(f"AI CLI exited {proc.returncode}")
+    Every failure mode -- missing or unrunnable executable, non-zero exit,
+    timeout, oversized input/output, invalid UTF-8 -- is raised by
+    `run_bounded` as `AISuggestError` and passed straight through. Wrapping it
+    here would only re-word messages that are already argv- and stderr-free,
+    which matters because they reach the ai-suggest endpoint's HTTP error
+    response: a later argv entry can hold an API key, and a CLI rejecting a
+    malformed flag can echo that value back on stderr.
 
-    return _extract_json_array(proc.stdout)
+    Custom commands keep the server's working directory (`Path.cwd()`), the
+    same directory a plain `subprocess.run(cwd=None)` would have inherited.
+    """
+    # Lazy import avoids the shared AISuggestError dependency cycle.
+    from .ai_adapters import run_bounded
+
+    output = run_bounded(list(command), prompt, timeout_s, Path.cwd())
+    return _extract_json_array(output)
 
 
 def run_ai_suggest(command: list[str], prompt: str, timeout_s: float = DEFAULT_TIMEOUT_S) -> list[CutSuggestion]:

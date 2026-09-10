@@ -234,3 +234,34 @@ def test_filler_in_cut_only_plan_must_sit_in_the_cut_complement(audio_file: Path
     result = audit_plan(_make_plan(source, items), audio_file)
     assert not result.ok
     assert any("filler item filler-0001" in e for e in result.errors)
+
+
+def test_rejects_fades_longer_than_the_item_they_sit_on(audio_file: Path):
+    """A 5 s fade-in on a 0.4 s clip renders as afade=t=in:d=5 plus
+    afade=t=out:st=0:d=5 -- the clip comes out near-silent rather than merely
+    softened, and nothing downstream notices."""
+    source = SourceInfo(path=str(audio_file), sha256=sha256_of_file(audio_file), duration=10.0, sr=44100, channels=1)
+    items = [
+        PlanItem(id="short-clip", kind="keep", start=0.0, end=0.4, fade_in_s=5.0),
+        PlanItem(id="rest", kind="keep", start=0.4, end=10.0),
+    ]
+    result = audit_plan(_make_plan(source, items), audio_file)
+    assert not result.ok
+    assert any("short-clip" in error and "exceeds the item's duration" in error for error in result.errors)
+
+
+def test_rejects_fade_in_plus_fade_out_exceeding_item_duration(audio_file: Path):
+    source = SourceInfo(path=str(audio_file), sha256=sha256_of_file(audio_file), duration=10.0, sr=44100, channels=1)
+    items = [PlanItem(id="a", kind="keep", start=0.0, end=10.0, fade_in_s=6.0, fade_out_s=6.0)]
+    result = audit_plan(_make_plan(source, items), audio_file)
+    assert not result.ok
+    assert any("fade_in_s + fade_out_s" in error for error in result.errors)
+
+
+def test_accepts_fades_that_exactly_fill_the_item(audio_file: Path):
+    """The bound is inclusive: back-to-back fades covering the whole clip are a
+    legitimate (if extreme) shape, so only a genuine overrun is an error."""
+    source = SourceInfo(path=str(audio_file), sha256=sha256_of_file(audio_file), duration=10.0, sr=44100, channels=1)
+    items = [PlanItem(id="a", kind="keep", start=0.0, end=10.0, fade_in_s=5.0, fade_out_s=5.0)]
+    result = audit_plan(_make_plan(source, items), audio_file)
+    assert result.ok, result.errors

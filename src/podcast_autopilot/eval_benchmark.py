@@ -32,10 +32,29 @@ class BenchmarkCase:
     duration: float
     gold_cuts: list[GoldCut] = field(default_factory=list)
     gold_protected: list[GoldProtected] = field(default_factory=list)
+    # The plan under test. Either inline (`candidate_cuts`) or a plan.json
+    # written by a real run (`candidate_plan`, resolved against `base_dir`).
+    # Both stay None for a case that ships only an answer key; such a case is
+    # reported as skipped rather than scored -- see run_benchmark_suite.
+    candidate_cuts: Optional[list[GoldCut]] = None
+    candidate_plan: Optional[str] = None
+    base_dir: Optional[Path] = None
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> BenchmarkCase:
+    def from_dict(cls, data: dict[str, Any], base_dir: Optional[Path] = None) -> BenchmarkCase:
+        raw_candidates = data.get("candidate_cuts")
         return cls(
+            candidate_cuts=None if raw_candidates is None else [
+                GoldCut(
+                    start=float(cc["start"]),
+                    end=float(cc["end"]),
+                    kind=cc.get("kind", "cut"),
+                    label=cc.get("label", ""),
+                )
+                for cc in raw_candidates
+            ],
+            candidate_plan=data.get("candidate_plan"),
+            base_dir=Path(base_dir) if base_dir is not None else None,
             case_id=data["case_id"],
             title=data.get("title", data.get("sample_id", data["case_id"])),
             description=data.get("description", ""),
@@ -60,7 +79,7 @@ class BenchmarkCase:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "case_id": self.case_id,
             "title": self.title,
             "description": self.description,
@@ -68,6 +87,33 @@ class BenchmarkCase:
             "gold_cuts": [asdict(gc) for gc in self.gold_cuts],
             "gold_protected": [asdict(gp) for gp in self.gold_protected],
         }
+        if self.candidate_cuts is not None:
+            payload["candidate_cuts"] = [asdict(cc) for cc in self.candidate_cuts]
+        if self.candidate_plan:
+            payload["candidate_plan"] = self.candidate_plan
+        return payload
+
+    def candidate_items(self) -> Optional[list[PlanItem]]:
+        """The plan being graded for this case, or None when the case ships none.
+
+        Never derived from `gold_cuts`: scoring the answer key against itself
+        yields precision = recall = 1.0 for any planner, working or broken.
+        """
+        if self.candidate_cuts is not None:
+            return [
+                PlanItem(id=f"candidate-{idx}", kind=cc.kind, start=cc.start, end=cc.end, enabled=True, reason=cc.label)
+                for idx, cc in enumerate(self.candidate_cuts)
+            ]
+        if self.candidate_plan:
+            path = Path(self.candidate_plan)
+            if not path.is_absolute():
+                path = (self.base_dir or Path.cwd()) / path
+            # Deliberately unguarded: a corpus that names a plan the runner
+            # cannot read is a broken corpus, and swallowing that would put us
+            # right back to reporting green for a benchmark that never ran.
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return [PlanItem.model_validate(item) for item in data.get("items", [])]
+        return None
 
 
 @dataclass
@@ -249,7 +295,7 @@ def load_corpus(corpus_dir: Optional[Path] = None) -> list[BenchmarkCase]:
     for json_path in sorted(Path(corpus_dir).glob("*.json")):
         try:
             data = json.loads(json_path.read_text(encoding="utf-8"))
-            cases.append(BenchmarkCase.from_dict(data))
+            cases.append(BenchmarkCase.from_dict(data, base_dir=Path(corpus_dir)))
         except Exception:
             continue
     return cases if cases else DEFAULT_CORPUS
@@ -259,30 +305,47 @@ def run_benchmark_suite(
     corpus_dir: Optional[Path] = None,
     candidate_items_by_case: Optional[dict[str, list[PlanItem]]] = None,
 ) -> dict[str, Any]:
-    """Run evaluation across all benchmark cases and produce summary report."""
+    """Score each benchmark case's candidate plan against its human ground truth.
+
+    A candidate must come from outside the answer key -- `candidate_items_by_case`
+    (a real planner run wired in by the caller), the case's inline
+    `candidate_cuts`, or the plan.json its `candidate_plan` names. A case with
+    none of those is listed in `summary.skipped` and never scored, and any
+    skipped case forces `summary.all_passed` to false.
+
+    Falling back to `case.gold_cuts` as the candidate -- the previous
+    behaviour -- made every metric 1.0 and `all_passed` true on any machine,
+    including one where the planner was broken. The report was structurally
+    incapable of failing, so an honest "skipped" is the only safe default.
+    """
     cases = load_corpus(corpus_dir)
     results = []
+    skipped: list[str] = []
     candidate_map = candidate_items_by_case or {}
 
     for case in cases:
-        items = candidate_map.get(case.case_id, [
-            PlanItem(id=f"gold-{idx}", kind=gc.kind, start=gc.start, end=gc.end, enabled=True, reason=gc.label)
-            for idx, gc in enumerate(case.gold_cuts)
-        ])
-        metrics = evaluate_plan(items, case)
-        results.append(metrics)
+        items = candidate_map.get(case.case_id)
+        if items is None:
+            items = case.candidate_items()
+        if items is None:
+            skipped.append(case.case_id)
+            continue
+        results.append(evaluate_plan(items, case))
 
-    total = len(results)
+    scored = len(results)
     passed = sum(1 for r in results if r.verdict == "PASS")
-    avg_score = sum(r.human_score for r in results) / total if total > 0 else 0.0
-    avg_f1 = sum(r.f1 for r in results) / total if total > 0 else 0.0
+    avg_score = sum(r.human_score for r in results) / scored if scored > 0 else 0.0
+    avg_f1 = sum(r.f1 for r in results) / scored if scored > 0 else 0.0
     total_violations = sum(r.protected_violations for r in results)
 
     return {
         "summary": {
-            "total_cases": total,
+            "total_cases": len(cases),
+            "scored_cases": scored,
             "passed_cases": passed,
-            "all_passed": passed == total,
+            "skipped_cases": len(skipped),
+            "skipped": skipped,
+            "all_passed": scored > 0 and passed == scored and not skipped,
             "average_human_score": round(avg_score, 1),
             "average_f1": round(avg_f1, 4),
             "total_protected_violations": total_violations,

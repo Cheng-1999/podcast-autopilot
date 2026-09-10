@@ -69,16 +69,71 @@ def _carve_filler_cuts(
         cursor = keep.start
         fade_before = False
         inside = [pair for pair in enabled if pair[0].start >= keep.start and pair[0].end <= keep.end]
+        first_index = len(segments)
         for item, pad_start, pad_end in inside:
             cut_start = max(cursor, item.start - pad_start)
             cut_end = min(keep.end, item.end + pad_end)
             if cut_start > cursor:
-                segments.append(_RenderSegment(cursor, cut_start, fade_before=fade_before, gain_db=keep.gain_db, fade_in_s=keep.fade_in_s, fade_out_s=keep.fade_out_s))
+                segments.append(_RenderSegment(cursor, cut_start, fade_before=fade_before, gain_db=keep.gain_db))
                 fade_before = True
             cursor = max(cursor, cut_end)
         if keep.end > cursor:
-            segments.append(_RenderSegment(cursor, keep.end, fade_before=fade_before, gain_db=keep.gain_db, fade_in_s=keep.fade_in_s, fade_out_s=keep.fade_out_s))
+            segments.append(_RenderSegment(cursor, keep.end, fade_before=fade_before, gain_db=keep.gain_db))
+        # A keep's clip fades belong to the clip, not to each fragment carving
+        # leaves behind: copying them onto every sub-segment fades the signal
+        # to silence at every filler splice instead of once at the clip edges.
+        # gain_db is per-sample and does belong on all of them.
+        if len(segments) > first_index:
+            segments[first_index].fade_in_s = keep.fade_in_s
+            segments[-1].fade_out_s = keep.fade_out_s
     return segments
+
+
+def _derive_keeps(spans: list[tuple[float, float]], source_keeps: list[PlanItem]) -> list[PlanItem]:
+    """Rebuild keep items over `spans` (the complement of the enabled cuts),
+    carrying clip gain/fade across from the original keep item covering each span.
+
+    The editor's normal plan shape is one identity keep(0, duration) plus N
+    cut items, so without this the user's gain_db/fade_in_s/fade_out_s -- which
+    only ever live on keep items -- would be dropped on every plan that has a
+    cut. Ownership is decided by longest overlap, so a span straddling two
+    keeps inherits from the one that contributes most of its audio.
+
+    A source keep's fade_in_s lands on the first span it owns and its
+    fade_out_s on the last: splitting a clip with cuts must not multiply one
+    pair of clip fades into a fade at every splice.
+    """
+    owners: list[PlanItem | None] = []
+    items: list[PlanItem] = []
+    for idx, (start, end) in enumerate(spans):
+        owner: PlanItem | None = None
+        best_overlap = 0.0
+        for keep in source_keeps:
+            overlap = min(end, keep.end) - max(start, keep.start)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                owner = keep
+        owners.append(owner)
+        items.append(
+            PlanItem(
+                id=f"derived-{idx}",
+                kind="keep",
+                start=start,
+                end=end,
+                gain_db=owner.gain_db if owner is not None else None,
+            )
+        )
+    for idx, owner in enumerate(owners):
+        if owner is None:
+            continue
+        owned = [pos for pos, other in enumerate(owners) if other is owner]
+        items[idx] = items[idx].model_copy(
+            update={
+                "fade_in_s": owner.fade_in_s if idx == owned[0] else None,
+                "fade_out_s": owner.fade_out_s if idx == owned[-1] else None,
+            }
+        )
+    return items
 
 
 def _build_filter_complex(segments: list[_RenderSegment], crossfade_seconds: float, curve: str = "tri") -> tuple[str, str]:
@@ -120,6 +175,15 @@ def apply_plan(plan: EditPlan, audio_path: Path, out_dir: Path, config: AppConfi
 
     Segments are joined with a short acrossfade (plan.render.crossfade_ms) at
     each join. Assumes audit_plan() has already passed for this plan.
+
+    Clip gain/fade (gain_db, fade_in_s, fade_out_s) is honoured on `keep` items
+    only, including the keeps this function derives from the cut complement
+    (see _derive_keeps). The same fields on a `cut`, `filler` or `repeat` item
+    are deliberately **ignored**: those spans are removed from the output by
+    definition, so there is no audio left to gain or fade. audit_plan() permits
+    them there -- the editor writes gain/fade onto whichever item the inspector
+    has selected, which is usually a cut -- so a plan carrying them is valid,
+    it simply renders as if they were absent.
     """
     audio_path = Path(audio_path)
     stem = audio_path.stem
@@ -129,14 +193,21 @@ def apply_plan(plan: EditPlan, audio_path: Path, out_dir: Path, config: AppConfi
 
     cuts = sorted((item for item in plan.items if item.enabled and item.kind == "cut"), key=lambda it: it.start)
     if cuts:
-        keep_items = []
+        spans: list[tuple[float, float]] = []
         cursor = 0.0
         for cut in cuts:
             if cut.start > cursor:
-                keep_items.append(PlanItem(id=f"derived-{len(keep_items)}", kind="keep", start=cursor, end=cut.start))
+                spans.append((cursor, cut.start))
             cursor = cut.end
         if cursor < plan.source.duration:
-            keep_items.append(PlanItem(id=f"derived-{len(keep_items)}", kind="keep", start=cursor, end=plan.source.duration))
+            spans.append((cursor, plan.source.duration))
+        # Synthesising the keeps from the cut complement discards the user's
+        # own keep items, so their clip gain/fade has to be carried over
+        # explicitly -- see _derive_keeps.
+        keep_items = _derive_keeps(
+            spans,
+            sorted((item for item in plan.items if item.enabled and item.kind == "keep"), key=lambda it: it.start),
+        )
     else:
         keep_items = sorted((item for item in plan.items if item.enabled and item.kind == "keep"), key=lambda it: it.start)
         # With explicit keeps, disabling the final cut must fill its carved gap.

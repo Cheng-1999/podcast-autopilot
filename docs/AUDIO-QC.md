@@ -25,6 +25,13 @@ certification or a check of unsaved browser changes.
 
 - Silent audio can legitimately produce `-inf` loudness and peak values. The
   parser accepts these; JSON reports use `null`, never invalid JSON infinities.
+  This holds for both receipt writers -- the part receipt (`receipts.py`) and
+  the episode receipt (`assemble.py`) -- which serialise with `allow_nan=False`
+  so an escaping non-finite value fails the write instead of emitting a bare
+  `NaN` token that `JSON.parse` rejects. Both are published atomically
+  (tempfile + fsync + `os.replace`), so a failed export leaves the previous
+  receipt intact rather than a truncated one. `ReceiptData.loudness.input_i`
+  and `input_tp` are therefore `number | null` on the client.
 - Missing statistics are unknown, not zero. Non-finite or unavailable required
   measurements prevent `compliant: true` and produce an explanatory warning.
 - Standard `astats` does not report `Number of clipped samples`. Its `Peak count`

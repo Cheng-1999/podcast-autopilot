@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from podcast_autopilot.apply import FILLER_CROSSFADE_SECONDS, _carve_filler_cuts
 from podcast_autopilot.plan import PlanItem
 
@@ -215,7 +217,11 @@ def test_apply_plan_no_enabled_keeps_fallback_renders_full_audio(tmp_path):
     assert out_file.is_file()
 
 
-def test_apply_plan_renders_gain_and_crossfade_curve(tmp_path: Path):
+def test_apply_plan_renders_gain_and_crossfade_curve(tmp_path: Path, monkeypatch):
+    """The filtergraph, not just "a file came out": deleting the gain/fade block
+    in _build_filter_complex or hard-coding the curve still produces a valid
+    non-empty WAV, so file existence proves nothing about this feature."""
+    from podcast_autopilot import apply as apply_mod
     from podcast_autopilot.apply import apply_plan
     from podcast_autopilot.audit import sha256_of_file
     from podcast_autopilot.ffmpeg import generate_synthetic_audio
@@ -236,14 +242,37 @@ def test_apply_plan_renders_gain_and_crossfade_curve(tmp_path: Path):
         ),
         profile=ProfileInfo(name="test"),
         items=[
-            PlanItem(id="keep-1", kind="keep", start=0.0, end=2.0, gain_db=-3.0, fade_in_s=0.1),
+            # Deliberately not adjacent: touching keeps are merged into one
+            # contiguous segment (restoring an edit must not add a splice),
+            # which would leave no acrossfade to assert the curve on.
+            PlanItem(id="keep-1", kind="keep", start=0.0, end=1.8, gain_db=-3.0, fade_in_s=0.1),
             PlanItem(id="keep-2", kind="keep", start=2.0, end=4.0, gain_db=2.0, fade_out_s=0.1),
         ],
         render=RenderSettings(crossfade_ms=25, crossfade_curve="qsin"),
     )
 
-    out_dir = tmp_path / "out"
-    out_file = apply_plan(plan, audio_path, out_dir)
-    assert out_file.is_file()
-    assert out_file.stat().st_size > 0
+    graph = _captured_filtergraph(monkeypatch, apply_mod, apply_plan, plan, audio_path, tmp_path / "out")
+
+    assert graph.count("volume=") == 2
+    assert "volume=-3.00dB" in graph
+    assert "volume=2.00dB" in graph
+    assert graph.count("afade=t=in") == 1
+    assert "afade=t=in:st=0:d=0.1000:curve=qsin" in graph
+    assert graph.count("afade=t=out") == 1
+    # seg1 spans 2.0-4.0, so its 0.1 s fade-out starts 0.1 s before its own end.
+    assert "afade=t=out:st=1.9000:d=0.1000:curve=qsin" in graph
+    assert graph.count("acrossfade") == 1
+    assert "c1=qsin:c2=qsin" in graph
+
+
+def _captured_filtergraph(monkeypatch, apply_mod, apply_plan, plan, audio_path, out_dir) -> str:
+    captured: dict[str, str] = {}
+
+    def fake_run_ffmpeg(args, config=None):
+        captured["graph"] = args[args.index("-filter_complex") + 1]
+        Path(args[-1]).write_bytes(b"stub")
+
+    monkeypatch.setattr(apply_mod, "run_ffmpeg", fake_run_ffmpeg)
+    apply_plan(plan, audio_path, out_dir)
+    return captured["graph"]
 

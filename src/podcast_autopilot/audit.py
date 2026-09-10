@@ -67,12 +67,17 @@ def _effective_keep_spans(plan: EditPlan) -> list[tuple[float, float]]:
     return spans
 
 
-def audit_plan(plan: EditPlan, audio_path: Path) -> AuditResult:
+def audit_plan(plan: EditPlan, audio_path: Path, source_sha256: str | None = None) -> AuditResult:
     """Fail-closed validation of an edit plan against the audio file on disk.
 
     Any single problem (bad hash, unknown kind, out-of-range item, overlap,
     unsorted items) makes the whole plan unusable: ok=False and no partial
     coverage numbers.
+
+    `source_sha256` must be the digest of `audio_path` itself; it only exists
+    so a caller that audits the same file many times in a row (autopilot.py
+    runs one audit per candidate edit) does not re-read a gigabyte of WAV for
+    every one of them. Omit it and the digest is measured here, as always.
     """
     errors: list[str] = []
     audio_path = Path(audio_path)
@@ -80,7 +85,7 @@ def audit_plan(plan: EditPlan, audio_path: Path) -> AuditResult:
     if not audio_path.is_file():
         return AuditResult(ok=False, errors=[f"source audio not found: {audio_path}"])
 
-    actual_sha256 = sha256_of_file(audio_path)
+    actual_sha256 = source_sha256 if source_sha256 is not None else sha256_of_file(audio_path)
     if actual_sha256 != plan.source.sha256:
         errors.append(
             f"source sha256 mismatch: plan has {plan.source.sha256}, file on disk is {actual_sha256}"
@@ -114,6 +119,16 @@ def audit_plan(plan: EditPlan, audio_path: Path) -> AuditResult:
         if item.fade_out_s is not None:
             if not math.isfinite(item.fade_out_s) or item.fade_out_s < 0:
                 errors.append(f"item {item.id}: fade_out_s must be non-negative, got {item.fade_out_s}")
+        # Fades longer than the clip they sit on render as an afade that never
+        # finishes plus an afade=t=out starting at 0: the clip comes out
+        # near-silent instead of merely softened at its edges.
+        fade_in = item.fade_in_s if item.fade_in_s is not None and math.isfinite(item.fade_in_s) and item.fade_in_s > 0 else 0.0
+        fade_out = item.fade_out_s if item.fade_out_s is not None and math.isfinite(item.fade_out_s) and item.fade_out_s > 0 else 0.0
+        if fade_in + fade_out > (item.end - item.start) + 1e-9:
+            errors.append(
+                f"item {item.id}: fade_in_s + fade_out_s ({fade_in + fade_out:g}s) "
+                f"exceeds the item's duration ({item.end - item.start:g}s)"
+            )
 
     curve = getattr(plan.render, "crossfade_curve", "tri")
     if curve not in ALLOWED_CROSSFADE_CURVES:

@@ -569,6 +569,13 @@ def assemble_from_manifest(
 
     output_info = probe_audio_format(output_mp3, config)
 
+    def finite_measurement(key: str) -> float | None:
+        # A silent episode measures -inf/nan; json.dumps would emit a bare
+        # NaN/-Infinity token, which is not JSON and which the web client's
+        # JSON.parse rejects outright. Match receipts.write_receipt: null.
+        value = float(loudness.get(key, "nan"))
+        return value if math.isfinite(value) else None
+
     receipt = {
         "schema": SCHEMA_ID,
         "created": datetime.now(timezone.utc).isoformat(),
@@ -577,14 +584,29 @@ def assemble_from_manifest(
         "output": {"path": str(output_mp3), "sha256": sha256_of_file(output_mp3)},
         "duration": output_info["duration"],
         "loudness": {
-            "input_i": float(loudness.get("input_i", "nan")),
-            "input_tp": float(loudness.get("input_tp", "nan")),
+            "input_i": finite_measurement("input_i"),
+            "input_tp": finite_measurement("input_tp"),
         },
         "ffmpeg_version": ffmpeg_version(config),
         "chapters": str(chapters_json_path) if chapters_json_path else None,
     }
     receipt_path = target_dir / "receipt.json"
-    receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+    # Published atomically, like the part receipt: a crash between open() and
+    # the final byte must leave the previous receipt intact rather than a
+    # truncated one that reads as a successful export.
+    data = json.dumps(receipt, indent=2, ensure_ascii=False, allow_nan=False)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=receipt_path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, receipt_path)
+        temporary = None  # os.replace moved it; there is nothing left to clean up.
+    finally:
+        if temporary is not None:
+            temporary.unlink()
 
     return {
         "output": output_mp3,

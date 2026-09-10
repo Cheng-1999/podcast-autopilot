@@ -75,7 +75,11 @@ def write_receipt(
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, receipt_path)
+        temporary = None  # os.replace moved it; there is nothing left to clean up.
     finally:
+        # Only reached when the write or the replace failed, so the temporary
+        # file really is still there: unlink without missing_ok, which would
+        # otherwise hide a genuine cleanup failure behind a no-op.
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            temporary.unlink()
     return receipt_path

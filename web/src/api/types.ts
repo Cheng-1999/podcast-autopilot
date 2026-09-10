@@ -229,8 +229,10 @@ export interface ReceiptData {
   created: string;
   duration: number;
   loudness: {
-    input_i: number;
-    input_tp: number;
+    // null when the measurement was non-finite (a silent export measures
+    // -inf LUFS); both receipt writers serialise those as null, never NaN.
+    input_i: number | null;
+    input_tp: number | null;
   };
   output: { path: string; sha256: string };
 }
