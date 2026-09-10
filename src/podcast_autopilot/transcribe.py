@@ -504,6 +504,7 @@ def merge_filler_items(
                 end=c["end"],
                 reason=reason,
                 enabled=match.enabled,
+                confidence=float(cand_prob) if cand_word else match.confidence,
             )
             kept.append(updated)
         else:
@@ -544,6 +545,7 @@ def filler_plan_items(
                 end=round(end, 3),
                 reason=f"filler:{c['word']} p={c['probability']:.2f}",
                 enabled=False,
+                confidence=float(c["probability"]),
             )
         )
     return items

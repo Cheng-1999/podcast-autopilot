@@ -39,6 +39,11 @@ class PlanItem(BaseModel):
     gain_db: float | None = None
     fade_in_s: float | None = None
     fade_out_s: float | None = None
+    # Detector confidence (filler word probability, repeat similarity) kept so
+    # autopilot.py does not have to parse it back out of `reason`. Optional and
+    # stripped when None, exactly like gain_db: plans written before this field
+    # existed stay byte-identical and still load.
+    confidence: float | None = None
 
 
 class RenderSettings(BaseModel):
@@ -84,10 +89,40 @@ def save_plan(plan: EditPlan, path: Path) -> None:
             raise ValueError("Refusing to discard protected regions; review or disable them in the editor first")
     data = plan.model_dump(by_alias=True, mode="json")
     for item in data.get("items", []):
-        for key in ("gain_db", "fade_in_s", "fade_out_s"):
+        for key in ("gain_db", "fade_in_s", "fade_out_s", "confidence"):
             if item.get(key) is None:
                 item.pop(key, None)
     Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def carve_for_cut(items: list[PlanItem], start: float, end: float) -> list[PlanItem]:
+    """Trim (or split) any "keep" item the new [start, end) cut overlaps, so
+    the partition of keep/cut/fade items stays non-overlapping -- the same
+    shape `audit_plan` requires of every plan, and how the pause planner
+    already represents a removed span (a gap between two keep items).
+
+    "filler" and "repeat" items are trimmed/split the same way: they are proposal
+    annotations that must sit fully inside a keep span (see
+    audit.ALLOWED_KINDS / PARTITION_KINDS), so a manual or AI-suggested cut
+    that overlaps one would otherwise leave it pointing at audio the new cut
+    just removed, which `audit_plan` rejects as "not inside any keep span".
+    Splitting a filler at the same boundaries used for the keep item it
+    lives in keeps both pieces inside the resulting keep spans.
+
+    A cut or fade item in the way is left untouched and reported as a
+    genuine conflict by `audit_plan` below, rather than silently resolved
+    here."""
+    result: list[PlanItem] = []
+    for item in items:
+        carveable = item.kind in ("keep", "filler", "repeat") or (item.kind == "cut" and not item.enabled)
+        if not carveable or item.end <= start or item.start >= end:
+            result.append(item)
+            continue
+        if item.start < start:
+            result.append(item.model_copy(update={"id": f"{item.id}-a", "end": start}))
+        if item.end > end:
+            result.append(item.model_copy(update={"id": f"{item.id}-b", "start": end}))
+    return result
 
 
 def make_identity_keep_plan(source: SourceInfo, profile: ProfileInfo, created: str) -> EditPlan:

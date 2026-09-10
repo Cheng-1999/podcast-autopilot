@@ -71,3 +71,86 @@ def test_plan_repeats_rejects_invalid_model_size(tmp_path: Path):
     result = runner.invoke(app, ["plan-repeats", str(audio_path), "--model", "large", "--out-dir", str(tmp_path)])
     assert result.exit_code != 0
     assert "small" in result.output and "medium" in result.output
+
+
+def _autopilot_episode(tmp_path: Path, mode: str, with_plan: bool = True) -> tuple[Path, Path, Path]:
+    """An episode manifest plus one already-run part, ready for `autopilot`."""
+    import yaml
+
+    source = tmp_path / "voice.wav"
+    generate_synthetic_audio(source, duration=3.0)
+    episode_yaml = tmp_path / "demo.yaml"
+    episode_yaml.write_text(
+        yaml.safe_dump({"title": "Demo", "episode": 1, "parts": ["voice.wav"]}), encoding="utf-8"
+    )
+    part_dir = tmp_path / "out" / "demo" / "parts" / "voice"
+    part_dir.mkdir(parents=True)
+    clean_wav = part_dir / "voice.clean.wav"
+    generate_synthetic_audio(clean_wav, duration=3.0)
+    if with_plan:
+        plan = {
+            "schema": "podcast-autopilot.edit-plan/v1",
+            "created": "2026-09-10T00:00:00+00:00",
+            "source": {"path": str(clean_wav), "sha256": audit_mod.sha256_of_file(clean_wav),
+                       "duration": 3.0, "sr": 44100, "channels": 1},
+            "profile": {"name": "default", "sha256": None, "max_removed_fraction": 0.25},
+            "items": [
+                {"id": "keep-0001", "kind": "keep", "start": 0.0, "end": 3.0, "reason": "identity", "enabled": True},
+                {"id": "filler-0001", "kind": "filler", "start": 1.0, "end": 1.2,
+                 "reason": "filler:嗯 p=0.95", "enabled": False, "confidence": 0.95},
+            ],
+        }
+        (part_dir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(yaml.safe_dump({"name": "default", "autopilot": {"mode": mode}}), encoding="utf-8")
+    return episode_yaml, profile_path, part_dir
+
+
+def test_autopilot_command_tiers_a_part_and_writes_its_record(tmp_path: Path):
+    episode_yaml, profile_path, part_dir = _autopilot_episode(tmp_path, "assist")
+    result = runner.invoke(app, ["autopilot", str(episode_yaml), "--out-dir", str(tmp_path / "out"),
+                                 "--config", str(profile_path)])
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1])
+    assert summary["part"] == "voice" and summary["ok"] is True and summary["mode"] == "assist"
+    assert summary["summary"]["auto"] == 1
+
+    record = json.loads((part_dir / "autopilot.json").read_text(encoding="utf-8"))
+    assert record["schema"] == "podcast-autopilot.autopilot/v1"
+    items = json.loads((part_dir / "plan.json").read_text(encoding="utf-8"))["items"]
+    assert next(item for item in items if item["id"] == "filler-0001")["enabled"] is True
+
+
+def test_autopilot_command_exits_1_when_the_mode_is_off(tmp_path: Path):
+    episode_yaml, profile_path, part_dir = _autopilot_episode(tmp_path, "off")
+    result = runner.invoke(app, ["autopilot", str(episode_yaml), "--out-dir", str(tmp_path / "out"),
+                                 "--config", str(profile_path)])
+    assert result.exit_code == 1
+    assert not (part_dir / "autopilot.json").exists()
+
+
+def test_autopilot_command_exits_1_when_a_part_was_never_run(tmp_path: Path):
+    episode_yaml, profile_path, _part_dir = _autopilot_episode(tmp_path, "review", with_plan=False)
+    result = runner.invoke(app, ["autopilot", str(episode_yaml), "--out-dir", str(tmp_path / "out"),
+                                 "--config", str(profile_path)])
+    assert result.exit_code == 1
+    assert json.loads(result.output.strip().splitlines()[-1])["ok"] is False
+
+
+def test_autopilot_command_rejects_an_unknown_part(tmp_path: Path):
+    episode_yaml, profile_path, _part_dir = _autopilot_episode(tmp_path, "review")
+    result = runner.invoke(app, ["autopilot", str(episode_yaml), "--part", "nope",
+                                 "--out-dir", str(tmp_path / "out"), "--config", str(profile_path)])
+    assert result.exit_code == 1
+    assert "no part 'nope'" in result.output
+
+
+def test_autopilot_command_rejects_an_invalid_policy(tmp_path: Path):
+    import yaml
+
+    episode_yaml, profile_path, _part_dir = _autopilot_episode(tmp_path, "review")
+    profile_path.write_text(yaml.safe_dump({"name": "default", "autopilot": {"mode": "turbo"}}), encoding="utf-8")
+    result = runner.invoke(app, ["autopilot", str(episode_yaml), "--out-dir", str(tmp_path / "out"),
+                                 "--config", str(profile_path)])
+    assert result.exit_code == 1
+    assert "autopilot.mode" in result.output

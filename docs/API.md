@@ -273,6 +273,7 @@ Returns full episode detail, including per-part stage tables parsed from `RUN_RE
         { "name": "transcribe", "status": "ran", "elapsed": 1.85 },
         { "name": "plan-fillers", "status": "ran", "elapsed": 0.18 },
         { "name": "plan-repeats", "status": "ran", "elapsed": 0.05 },
+        { "name": "autopilot", "status": "ran", "elapsed": 0.02 },
         { "name": "audit", "status": "ran", "elapsed": 0.04 },
         { "name": "apply", "status": "ran", "elapsed": 0.35 }
       ],
@@ -359,7 +360,7 @@ Enqueues a background pipeline execution job for episode `{id}`. Jobs are strict
 - `profile` *(string, optional, default: "default")*: Profile name matching `profiles/<profile>.yaml` or built-in defaults.
 - `model` *(string, optional)*: Whisper model size (`"small"`, `"medium"`, or `"large-v3"`). If omitted, uses profile default.
 - `force` *(boolean, optional, default: false)*: Force re-execution of cached stages.
-- `skip` *(array of strings, optional)*: List of stages to skip (`"probe"`, `"clean"`, `"plan-pauses"`, `"transcribe"`, `"plan-fillers"`, `"plan-repeats"`, `"audit"`, `"apply"`, `"assemble"`).
+- `skip` *(array of strings, optional)*: List of stages to skip (`"probe"`, `"clean"`, `"plan-pauses"`, `"transcribe"`, `"plan-fillers"`, `"plan-repeats"`, `"autopilot"`, `"audit"`, `"apply"`, `"assemble"`).
 
 #### Response (200 OK)
 

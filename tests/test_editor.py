@@ -443,3 +443,182 @@ def test_editor_supports_clip_gain_and_crossfade_curve(editor):
     rejected = client.put(url, json={"revision": saved.json()["revision"], "items": items})
     assert rejected.status_code == 422
     assert "gain_db out of range" in rejected.text
+
+
+def _profile(root: Path, block: dict) -> None:
+    """Write profiles/default.yaml under the app's project root."""
+    directory = root / "profiles"
+    directory.mkdir(exist_ok=True)
+    (directory / "default.yaml").write_text(yaml.safe_dump({"name": "default", **block}), encoding="utf-8")
+
+
+def _archive_suggestions(directory: Path, source_sha256: str, suggestions: list[dict]) -> None:
+    """Stand in for a finished ai-suggest run; no AI CLI is ever involved."""
+    from podcast_autopilot.autopilot import suggestion_archive_path
+
+    (directory / "transcript.json").write_text('{"segments": []}', encoding="utf-8")
+    path = suggestion_archive_path(directory, "default", source_sha256)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"ok": True, "suggestions": suggestions}), encoding="utf-8")
+
+
+def _proposal(items: list[dict]) -> list[dict]:
+    return [
+        {"id": "keep-0001", "kind": "keep", "start": 0, "end": 10, "reason": "identity", "enabled": True},
+        *items,
+    ]
+
+
+def test_autopilot_rejects_a_stale_revision_without_touching_the_plan(editor):
+    client, url, directory, _ = editor
+    original = (directory / "plan.json").read_bytes()
+    stale = client.post(url + "/autopilot", json={"revision": "0" * 64})
+    assert stale.status_code == 409, stale.text
+    assert (directory / "plan.json").read_bytes() == original
+    assert not (directory / "autopilot.json").exists()
+
+
+def test_autopilot_is_refused_when_the_profile_turns_it_off(editor):
+    client, url, directory, _ = editor
+    _profile(Path.cwd(), {"autopilot": {"mode": "off"}})
+    original = (directory / "plan.json").read_bytes()
+    snapshot = client.get(url).json()
+    refused = client.post(url + "/autopilot", json={"revision": snapshot["revision"]})
+    assert refused.status_code == 400, refused.text
+    assert "autopilot is off" in refused.text
+    assert (directory / "plan.json").read_bytes() == original
+
+
+def test_autopilot_is_refused_when_the_profile_block_is_invalid(editor):
+    client, url, directory, _ = editor
+    _profile(Path.cwd(), {"autopilot": {"mode": "review", "filler_min_probability": 4}})
+    original = (directory / "plan.json").read_bytes()
+    snapshot = client.get(url).json()
+    refused = client.post(url + "/autopilot", json={"revision": snapshot["revision"]})
+    assert refused.status_code == 400, refused.text
+    assert "filler_min_probability" in refused.text
+    assert (directory / "plan.json").read_bytes() == original
+
+
+def test_autopilot_returns_422_when_the_result_would_fail_audit(editor):
+    client, url, directory, _ = editor
+    snapshot = client.get(url).json()
+    original = (directory / "plan.json").read_bytes()
+    # Rewriting the audio breaks the plan's source hash: every candidate is
+    # rejected and the final audit fails, so nothing may be saved.
+    audio = directory / "voice.clean.wav"
+    with wave.open(str(audio), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(16000)
+        output.writeframes(b"\1\0" * 160000)
+    failed = client.post(url + "/autopilot", json={"revision": snapshot["revision"]})
+    assert failed.status_code == 422, failed.text
+    assert "source sha256 mismatch" in failed.text
+    assert (directory / "plan.json").read_bytes() == original
+    assert not (directory / "autopilot.json").exists()
+
+
+def test_autopilot_tiers_proposals_and_archived_ai_cuts_without_running_ai(editor):
+    client, url, directory, _ = editor
+    _profile(Path.cwd(), {"autopilot": {"mode": "assist"}})
+    snapshot = client.get(url).json()
+    saved = client.put(url, json={"revision": snapshot["revision"], "items": _proposal([
+        {"id": "filler-0001", "kind": "filler", "start": 1.0, "end": 1.4, "reason": "filler:嗯 p=0.95", "enabled": False},
+        {"id": "repeat-0001", "kind": "repeat", "start": 4.0, "end": 4.5, "reason": "repeat:0.40", "enabled": False},
+    ])})
+    assert saved.status_code == 200, saved.text
+    _archive_suggestions(directory, saved.json()["plan"]["source"]["sha256"], [{
+        "start": 6.0, "end": 7.0, "reason": "off-topic tangent", "valid": True, "errors": [],
+        "consensus": "approved",
+        "reviews": [{"provider": "claude", "decision": "approve", "reason": "clearly redundant"}],
+    }])
+
+    ran = client.post(url + "/autopilot", json={"revision": saved.json()["revision"], "run_ai": False})
+    assert ran.status_code == 200, ran.text
+    body = ran.json()
+    tiers = {d["item_id"]: d["tier"] for d in body["autopilot"]["decisions"]}
+    assert tiers == {"filler-0001": "auto", "repeat-0001": "review", "ai-0001": "review"}
+    ai_decision = next(d for d in body["autopilot"]["decisions"] if d["item_id"] == "ai-0001")
+    assert ai_decision["consensus"] == "approved"
+    assert ai_decision["reviews"][0]["provider"] == "claude"
+    items = {item["id"]: item for item in body["plan"]["items"]}
+    assert items["filler-0001"]["enabled"] is True
+    assert items["ai-0001"]["kind"] == "cut" and items["ai-0001"]["enabled"] is False
+    assert body["revision"] != saved.json()["revision"]
+
+    stored = json.loads((directory / "autopilot.json").read_text(encoding="utf-8"))
+    assert stored == body["autopilot"]
+    assert client.get(url).json()["revision"] == body["revision"]
+
+    fetched = client.get(url + "/autopilot")
+    assert fetched.status_code == 200
+    assert fetched.json() == body["autopilot"]
+
+
+def test_autopilot_never_cuts_a_protected_region(editor):
+    client, url, directory, _ = editor
+    _profile(Path.cwd(), {"autopilot": {"mode": "full"}})
+    snapshot = client.get(url).json()
+    saved = client.put(url, json={"revision": snapshot["revision"], "items": _proposal([
+        {"id": "filler-0001", "kind": "filler", "start": 1.0, "end": 1.4, "reason": "filler:嗯 p=0.99", "enabled": False},
+        {"id": "protect-human", "kind": "protect", "start": 0.5, "end": 2.0, "reason": "keep this"},
+        {"id": "filler-0002", "kind": "filler", "start": 5.0, "end": 5.2, "reason": "filler:嗯 p=0.99", "enabled": False},
+    ])})
+    assert saved.status_code == 200, saved.text
+    _archive_suggestions(directory, saved.json()["plan"]["source"]["sha256"], [{
+        "start": 0.6, "end": 1.8, "reason": "inside the protected span", "valid": True, "errors": [],
+        "consensus": "approved", "reviews": [],
+    }])
+
+    ran = client.post(url + "/autopilot", json={"revision": saved.json()["revision"]})
+    assert ran.status_code == 200, ran.text
+    body = ran.json()
+    items = {item["id"]: item for item in body["plan"]["items"]}
+    assert items["filler-0001"]["enabled"] is False
+    assert items["filler-0002"]["enabled"] is True
+    assert not any(item["kind"] == "cut" for item in body["plan"]["items"])
+    decisions = {d["item_id"]: (d["tier"], d["rules"]) for d in body["autopilot"]["decisions"]}
+    assert decisions["filler-0001"] == ("rejected", ["protected"])
+
+
+def test_autopilot_record_is_absent_until_a_run(editor):
+    client, url, _directory, _ = editor
+    missing = client.get(url + "/autopilot")
+    assert missing.status_code == 404, missing.text
+
+
+def test_autopilot_with_fresh_ai_requires_a_configured_command(editor):
+    client, url, directory, _ = editor
+    original = (directory / "plan.json").read_bytes()
+    snapshot = client.get(url).json()
+    refused = client.post(url + "/autopilot", json={"revision": snapshot["revision"], "run_ai": True})
+    assert refused.status_code == 400, refused.text
+    assert "ai_suggest is not configured" in refused.text
+    assert (directory / "plan.json").read_bytes() == original
+
+
+def test_autopilot_with_fresh_ai_uses_the_review_pages_helper(editor, monkeypatch):
+    """run_ai=true must go through routes.generate_ai_suggestions, never its own copy."""
+    from podcast_autopilot.server import editor as editor_mod
+
+    client, url, directory, _ = editor
+    _profile(Path.cwd(), {"autopilot": {"mode": "full"},
+                          "ai_suggest": {"command": ["fake-cli"], "timeout_s": 5}})
+    (directory / "transcript.json").write_text('{"segments": []}', encoding="utf-8")
+    snapshot = client.get(url).json()
+    calls: list[tuple] = []
+
+    def fake_generate(part_dir, profile, config, plan_path, transcript_path, clean_wav):
+        calls.append((Path(part_dir), profile))
+        return {"ok": True, "suggestions": [{
+            "start": 6.0, "end": 7.0, "reason": "off-topic tangent", "valid": True, "errors": [],
+            "consensus": "approved", "reviews": [],
+        }]}
+
+    monkeypatch.setattr(editor_mod, "generate_ai_suggestions", fake_generate)
+    ran = client.post(url + "/autopilot", json={"revision": snapshot["revision"], "run_ai": True})
+    assert ran.status_code == 200, ran.text
+    assert calls == [(directory, "default")]
+    items = {item["id"]: item for item in ran.json()["plan"]["items"]}
+    assert items["ai-0001"]["kind"] == "cut" and items["ai-0001"]["enabled"] is True

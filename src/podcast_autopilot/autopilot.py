@@ -1,0 +1,426 @@
+"""Tiered autopilot policy: which proposals may be enabled without a human.
+
+Every detector in this repo produces *proposals*, never edits: `plan-fillers`
+and `plan-repeats` write disabled items, `ai_suggest` archives candidates the
+Review page offers one by one. This module is the single place that decides
+which of those a machine may turn on by itself ("auto"), which go into the
+human queue ("review"), and which are refused outright ("rejected").
+
+Three properties are non-negotiable, in this order:
+
+1. It never returns or saves a plan that fails `audit.audit_plan` -- the same
+   fail-closed gate every other writer goes through. If the tiering somehow
+   produced one, `AutopilotError` is raised and nothing is written.
+2. It never enables an edit overlapping an enabled "protect" region, and never
+   disables an edit a human already enabled.
+3. It is idempotent: running it again on its own output with the same inputs
+   yields the same items and the same per-item tiers, so the `run` stage can
+   be cached and rerun safely.
+
+Nothing here shells out; AI suggestions arrive as plain dicts (the archived
+`ai-suggestions/<fingerprint>.json` `suggestions` list), so the pipeline can
+reuse an earlier review without ever invoking a CLI.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .audit import audit_plan, sha256_of_file
+from .config import AppConfig, AutopilotConfig
+from .plan import EditPlan, PlanItem, carve_for_cut
+
+SCHEMA_ID = "podcast-autopilot.autopilot/v1"
+RECORD_NAME = "autopilot.json"
+
+# Sort order of `decisions`, and the tiers the summary counts.
+TIERS = ("auto", "review", "rejected")
+
+# Two spans whose boundaries agree this closely are the same edit (the spec's
+# "matches an existing cut item within 1 ms").
+MATCH_TOLERANCE_S = 0.001
+
+# Pause cuts are deterministic output of `plan-pauses`, already enabled and
+# already inside the removal budget; they are not autopilot's business.
+PAUSE_REASON_PREFIX = "pause "
+
+_FILLER_PROBABILITY = re.compile(r"p=(\d+\.\d+)")
+_REPEAT_SIMILARITY = re.compile(r"repeat:(\d+\.\d+)")
+_AI_ITEM_ID = re.compile(r"ai-(\d+)")
+
+
+class AutopilotError(RuntimeError):
+    """The engine refused its own result because it would not pass `audit_plan`."""
+
+
+@dataclass
+class AutopilotResult:
+    plan: EditPlan  # a new plan object; the input plan is never mutated
+    record: dict  # the autopilot.json document
+
+
+@dataclass
+class _Candidate:
+    """One proposal under consideration, with everything the rules need."""
+
+    item: PlanItem
+    source: str  # "filler" | "repeat" | "ai" | "cut"
+    confidence: float
+    consensus: str | None = None
+    reviews: list = field(default_factory=list)
+
+
+# --- confidence -------------------------------------------------------------
+
+
+def _parsed(pattern: re.Pattern[str], reason: str) -> float:
+    match = pattern.search(reason or "")
+    if not match:
+        return 0.0
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return 0.0
+    return value if math.isfinite(value) else 0.0
+
+
+def _item_confidence(item: PlanItem, pattern: re.Pattern[str]) -> float:
+    """`confidence` when the detector recorded it, else parse it back out of
+    `reason` -- plans cached before PlanItem carried the field still work."""
+    if item.confidence is not None and math.isfinite(item.confidence):
+        return float(item.confidence)
+    return _parsed(pattern, item.reason)
+
+
+# --- AI suggestions ---------------------------------------------------------
+
+
+def suggestion_archive_path(part_dir: Path, profile: str, source_sha256: str) -> Path:
+    """Where `ai_suggest` archives the latest reviewed suggestions for a part.
+
+    Fingerprinted on (source audio, profile, transcript) so a re-transcribe or
+    a profile switch can never resurface suggestions made about other words.
+    """
+    part_dir = Path(part_dir)
+    fingerprint = hashlib.sha256(
+        (source_sha256 + ":" + profile).encode() + (part_dir / "transcript.json").read_bytes()
+    ).hexdigest()
+    return part_dir / "ai-suggestions" / f"{fingerprint}.json"
+
+
+def load_archived_suggestions(part_dir: Path, profile: str, source_sha256: str) -> list[dict]:
+    """The archived suggestions for the current fingerprint, or [].
+
+    Never raises: a missing, unreadable or foreign archive simply means the
+    run has no AI candidates, which is always a safe answer here.
+    """
+    try:
+        path = suggestion_archive_path(part_dir, profile, source_sha256)
+        if not path.is_file():
+            return []
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    suggestions = record.get("suggestions") if isinstance(record, dict) else None
+    return [s for s in suggestions if isinstance(s, dict)] if isinstance(suggestions, list) else []
+
+
+def _ai_index(item_id: str) -> int:
+    match = _AI_ITEM_ID.fullmatch(item_id)
+    return int(match.group(1)) if match else 0
+
+
+def _merge_ai_suggestions(
+    items: list[PlanItem], suggestions: list[dict], duration: float, protected: list[PlanItem]
+) -> tuple[list[PlanItem], dict[str, tuple[str | None, list]]]:
+    """Fold archived suggestions into the item list as disabled `cut` items.
+
+    A suggestion matching an existing cut within MATCH_TOLERANCE_S is not
+    added again -- that item becomes the candidate and inherits the
+    suggestion's review consensus, which is what makes a second run produce
+    the same ids and tiers as the first. A suggestion that overlaps a cut or
+    fade it does not match is dropped: no valid plan can hold two overlapping
+    cuts, so there is nothing to offer the human either.
+
+    A suggestion overlapping an enabled `protect` region is dropped for the
+    same reason. Adding a cut item carves the filler/repeat proposals it
+    covers out of the plan (see `carve_for_cut`), and rule 1 would refuse to
+    enable it anyway -- so recording it would cost the human real proposals
+    inside a region they explicitly marked as untouchable, and buy nothing.
+    """
+    reviewed: dict[str, tuple[str | None, list]] = {}
+    next_index = max((_ai_index(item.id) for item in items), default=0) + 1
+    for suggestion in sorted(suggestions, key=lambda s: (_number(s.get("start")), _number(s.get("end")))):
+        if not suggestion.get("valid", False):
+            continue
+        start, end = _number(suggestion.get("start")), _number(suggestion.get("end"))
+        if not (math.isfinite(start) and math.isfinite(end)) or end <= start or start < 0 or end > duration:
+            continue
+        consensus = suggestion.get("consensus")
+        if consensus not in ("approved", "disputed", "incomplete"):
+            consensus = None
+        reviews = suggestion.get("reviews") if isinstance(suggestion.get("reviews"), list) else []
+        existing = next(
+            (
+                item
+                for item in items
+                if item.kind == "cut"
+                and item.id not in reviewed
+                and abs(item.start - start) <= MATCH_TOLERANCE_S
+                and abs(item.end - end) <= MATCH_TOLERANCE_S
+            ),
+            None,
+        )
+        if existing is not None:
+            reviewed[existing.id] = (consensus, reviews)
+            continue
+        if any(item.kind in ("cut", "fade") and item.start < end and item.end > start for item in items):
+            continue
+        if any(region.start < end and region.end > start for region in protected):
+            continue
+        new_item = PlanItem(
+            id=f"ai-{next_index:04d}",
+            kind="cut",
+            start=start,
+            end=end,
+            reason=str(suggestion.get("reason") or "ai-suggested"),
+            enabled=False,
+        )
+        next_index += 1
+        items = sorted([*carve_for_cut(items, start, end), new_item], key=lambda item: item.start)
+        reviewed[new_item.id] = (consensus, reviews)
+    return items, reviewed
+
+
+def _number(value: object) -> float:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+# --- the engine -------------------------------------------------------------
+
+
+def _decision(candidate: _Candidate, tier: str, rules: list[str]) -> dict:
+    return {
+        "item_id": candidate.item.id,
+        "kind": candidate.item.kind,
+        "start": candidate.item.start,
+        "end": candidate.item.end,
+        "reason": candidate.item.reason,
+        "confidence": round(candidate.confidence, 4),
+        "tier": tier,
+        "rules": list(rules),
+        "consensus": candidate.consensus,
+        "reviews": list(candidate.reviews),
+    }
+
+
+def _policy_document(policy: AutopilotConfig) -> dict:
+    return {
+        "mode": policy.mode,
+        "filler_min_probability": policy.filler_min_probability,
+        "repeat_min_similarity": policy.repeat_min_similarity,
+        "ai_max_cut_s": policy.ai_max_cut_s,
+        "ai_require_unanimous": policy.ai_require_unanimous,
+    }
+
+
+def run_autopilot(
+    plan: EditPlan,
+    audio_path: Path,
+    config: AppConfig,
+    ai_suggestions: list[dict] | None = None,
+    *,
+    created: str | None = None,
+) -> AutopilotResult:
+    """Tier every proposal in `plan` and return a new plan plus its record.
+
+    `ai_suggestions` are archived (or freshly produced) `ai_suggest`
+    candidates; nothing is invoked from here. Mode `off` is a no-op that
+    returns the plan untouched -- callers (the endpoint, the run stage) refuse
+    before getting this far, and the empty record makes that visible in tests.
+    """
+    policy = getattr(config, "autopilot", None) or AutopilotConfig()
+    created = created or datetime.now(timezone.utc).isoformat()
+    audio_path = Path(audio_path)
+    working = plan.model_copy(deep=True)
+    duration = working.source.duration
+    limit = working.profile.max_removed_fraction
+
+    if policy.mode == "off":
+        untouched = sum(
+            item.end - item.start
+            for item in working.items
+            if item.enabled and item.kind in ("cut", "filler", "repeat")
+        )
+        return AutopilotResult(plan=working, record=_record(working, policy, created, [], untouched, limit))
+
+    # One digest for the whole run: audit_plan is called once per candidate and
+    # re-hashing a full episode WAV each time would dominate the stage.
+    digest = sha256_of_file(audio_path) if audio_path.is_file() else None
+    suggestions = [s for s in (ai_suggestions or []) if isinstance(s, dict)]
+    protected = [item for item in working.items if item.kind == "protect" and item.enabled]
+    items, reviewed = _merge_ai_suggestions(list(working.items), suggestions, duration, protected)
+
+    candidates: list[_Candidate] = []
+    for item in items:
+        if item.kind == "filler":
+            candidates.append(_Candidate(item, "filler", _item_confidence(item, _FILLER_PROBABILITY)))
+        elif item.kind == "repeat":
+            candidates.append(_Candidate(item, "repeat", _item_confidence(item, _REPEAT_SIMILARITY)))
+        elif item.kind == "cut" and not item.reason.startswith(PAUSE_REASON_PREFIX):
+            if item.id in reviewed:
+                consensus, reviews = reviewed[item.id]
+                candidates.append(_Candidate(item, "ai", 1.0 if consensus == "approved" else 0.5, consensus, reviews))
+            elif item.enabled:
+                # A manual cut a human drew, or an AI cut accepted in an
+                # earlier session: reported so the queue can show it, never
+                # touched (rule 3 below).
+                confidence = item.confidence if item.confidence is not None else 1.0
+                candidates.append(_Candidate(item, "cut", float(confidence)))
+
+    def audit_with(enabled_id: str) -> list[str]:
+        trial = [it.model_copy(update={"enabled": True}) if it.id == enabled_id else it for it in items]
+        result = audit_plan(working.model_copy(update={"items": trial}), audio_path, source_sha256=digest)
+        return [] if result.ok else result.errors
+
+    decisions: list[dict] = []
+    pending: list[tuple[_Candidate, list[str]]] = []
+    for candidate in candidates:
+        item = candidate.item
+        if any(item.start < region.end and item.end > region.start for region in protected):
+            decisions.append(_decision(candidate, "rejected", ["protected"]))
+            continue
+        errors = audit_with(item.id)
+        if errors:
+            decisions.append(_decision(candidate, "rejected", [f"invalid: {errors[0]}"]))
+            continue
+        if item.enabled:
+            decisions.append(_decision(candidate, "auto", ["already enabled by human or earlier run"]))
+            continue
+
+        rules: list[str] = []
+        if candidate.source == "ai":
+            label = candidate.consensus or "missing"
+            if candidate.consensus != "approved" and (policy.ai_require_unanimous or candidate.consensus == "disputed"):
+                decisions.append(_decision(candidate, "review", [f"consensus {label} is not unanimous approval"]))
+                continue
+            span = item.end - item.start
+            if span > policy.ai_max_cut_s:
+                decisions.append(
+                    _decision(candidate, "review", [f"duration {span:.2f}s > ai_max_cut_s {policy.ai_max_cut_s:.2f}s"])
+                )
+                continue
+            rules = [f"consensus {label}", f"duration {span:.2f}s <= ai_max_cut_s {policy.ai_max_cut_s:.2f}s"]
+        else:
+            threshold = (
+                policy.filler_min_probability if candidate.source == "filler" else policy.repeat_min_similarity
+            )
+            if candidate.confidence < threshold:
+                decisions.append(
+                    _decision(candidate, "review", [f"confidence {candidate.confidence:.2f} < threshold {threshold:.2f}"])
+                )
+                continue
+            rules = [f"confidence {candidate.confidence:.2f} >= {threshold:.2f}"]
+
+        if policy.mode == "review":
+            decisions.append(_decision(candidate, "review", [*rules, "mode review"]))
+            continue
+        if policy.mode == "assist" and candidate.source == "ai":
+            decisions.append(_decision(candidate, "review", [*rules, "mode assist keeps AI cuts for human review"]))
+            continue
+        pending.append((candidate, rules))
+
+    # Removal budget: the audit's own rule, applied greedily so the most
+    # confident (then earliest) edits are the ones that fit.
+    removed = sum(item.end - item.start for item in items if item.enabled and item.kind in ("cut", "filler", "repeat"))
+    enabled_ids: set[str] = set()
+    for candidate, rules in sorted(pending, key=lambda pair: (-pair[0].confidence, pair[0].item.start)):
+        span = candidate.item.end - candidate.item.start
+        if duration <= 0 or (removed + span) / duration >= limit:
+            decisions.append(_decision(candidate, "review", [*rules, "removal budget"]))
+            continue
+        removed += span
+        enabled_ids.add(candidate.item.id)
+        decisions.append(_decision(candidate, "auto", rules))
+
+    final_items = [
+        item.model_copy(update={"enabled": True}) if item.id in enabled_ids else item for item in items
+    ]
+    result_plan = working.model_copy(update={"items": final_items})
+    audited = audit_plan(result_plan, audio_path, source_sha256=digest)
+    if not audited.ok:
+        raise AutopilotError("autopilot would produce an invalid plan: " + "; ".join(audited.errors))
+
+    decisions.sort(key=lambda d: (TIERS.index(d["tier"]), -d["confidence"], d["start"]))
+    record = _record(result_plan, policy, created, decisions, audited.total_cut_duration, limit)
+    return AutopilotResult(plan=result_plan, record=record)
+
+
+def _record(
+    plan: EditPlan, policy: AutopilotConfig, created: str, decisions: list[dict], removed: float, limit: float
+) -> dict:
+    duration = plan.source.duration
+    seconds = {
+        tier: sum(d["end"] - d["start"] for d in decisions if d["tier"] == tier) for tier in ("auto", "review")
+    }
+    return {
+        "schema": SCHEMA_ID,
+        "created": created,
+        "mode": policy.mode,
+        "source_sha256": plan.source.sha256,
+        "policy": _policy_document(policy),
+        "decisions": decisions,
+        "summary": {
+            "auto": sum(d["tier"] == "auto" for d in decisions),
+            "review": sum(d["tier"] == "review" for d in decisions),
+            "rejected": sum(d["tier"] == "rejected" for d in decisions),
+            "seconds_auto": round(seconds["auto"], 3),
+            "seconds_review": round(seconds["review"], 3),
+            "removed_fraction": round(removed / duration, 6) if duration > 0 else 0.0,
+            "limit_fraction": limit,
+        },
+    }
+
+
+# --- record on disk ---------------------------------------------------------
+
+
+def record_path(part_dir: Path) -> Path:
+    return Path(part_dir) / RECORD_NAME
+
+
+def write_record(part_dir: Path, record: dict) -> Path:
+    """Replace the part's autopilot.json atomically (latest run only)."""
+    path = record_path(part_dir)
+    raw = json.dumps(record, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    handle, name = tempfile.mkstemp(prefix=".autopilot-", suffix=".json", dir=path.parent)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return path
+
+
+def read_record(part_dir: Path) -> dict | None:
+    path = record_path(part_dir)
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) and record.get("schema") == SCHEMA_ID else None

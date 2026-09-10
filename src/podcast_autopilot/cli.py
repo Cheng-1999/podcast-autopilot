@@ -11,6 +11,7 @@ import typer
 from . import apply as apply_mod
 from . import assemble as assemble_mod
 from . import audit as audit_mod
+from . import autopilot as autopilot_mod
 from . import clips as clips_mod
 from . import plan as plan_mod
 from . import probe as probe_mod
@@ -19,7 +20,7 @@ from . import redundancy as redundancy_mod
 from . import run as run_mod
 from . import transcribe as transcribe_mod
 from . import voice_chain as voice_chain_mod
-from .config import AppConfig, load_config
+from .config import AISuggestConfigError, AppConfig, AutopilotConfigError, load_config
 from .ffmpeg import generate_synthetic_audio
 from .pauses import write_pause_plan
 
@@ -486,7 +487,7 @@ def run(
     config_path: Optional[Path] = typer.Option(None, "--config"),
 ) -> None:
     """Run the full per-part pipeline (probe->clean->plan-pauses->transcribe->
-    plan-fillers->plan-repeats->audit->apply) for every part in an episode
+    plan-fillers->plan-repeats->autopilot->audit->apply) for every part in an episode
     manifest, then assemble. Stage outputs are cached; --force reruns
     everything. Writes <out-dir>/<episode>/RUN_REPORT.md.
     """
@@ -518,6 +519,90 @@ def run(
     typer.echo(f"RUN {'DRY-RUN ' if dry_run else ''}OK: report={report_path}")
     if report.assemble_result:
         typer.echo(f"output: {report.assemble_result['output']}")
+
+
+@app.command()
+def autopilot(
+    episode_yaml: Path = typer.Argument(..., exists=True, readable=True),
+    profile: str = typer.Option("default", "--profile"),
+    part: Optional[str] = typer.Option(None, "--part", help="Only this part stem; default is every part"),
+    ai: bool = typer.Option(False, "--ai", help="Request fresh AI suggestions instead of reusing the archived ones"),
+    out_dir: Path = typer.Option(Path("out"), "--out-dir"),
+    config_path: Optional[Path] = typer.Option(None, "--config"),
+) -> None:
+    """Tier a run's proposals into auto/review/rejected and save the decisions.
+
+    Reads out/<episode>/parts/<stem>/plan.json, applies the profile's
+    `autopilot:` policy (see autopilot.py) and writes the new plan plus
+    autopilot.json. Prints one JSON summary per part; exits 1 if any part
+    failed. Without --ai nothing is ever sent anywhere: only AI suggestions
+    already archived for the current source, transcript and profile are used.
+    """
+    profile_config_path = config_path if config_path is not None else _resolve_profile_config_path(profile)
+    try:
+        config = _load_app_config(profile_config_path)
+    except (AISuggestConfigError, AutopilotConfigError) as exc:
+        typer.echo(f"AUTOPILOT FAILED: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if config.autopilot.mode == "off":
+        typer.echo(
+            f"AUTOPILOT FAILED: autopilot.mode is 'off' for profile {profile!r}; "
+            "set it to review, assist or full",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    manifest = assemble_mod.load_manifest(episode_yaml)
+    parts_dir = Path(out_dir) / Path(episode_yaml).stem / "parts"
+    stems = [Path(entry).stem for entry in manifest.parts]
+    if part is not None:
+        if part not in stems:
+            typer.echo(f"AUTOPILOT FAILED: no part {part!r} in {episode_yaml} (parts: {stems})", err=True)
+            raise typer.Exit(code=1)
+        stems = [part]
+
+    failed = False
+    for stem in stems:
+        part_dir = parts_dir / stem
+        plan_path = part_dir / "plan.json"
+        clean_wav = part_dir / f"{stem}.clean.wav"
+        try:
+            if not plan_path.is_file() or not clean_wav.is_file():
+                raise RuntimeError(f"run the pipeline first; {plan_path} or {clean_wav} is missing")
+            edit_plan = plan_mod.load_plan(plan_path)
+            if ai:
+                suggestions = _fresh_ai_suggestions(part_dir, profile, config, plan_path, clean_wav)
+            else:
+                suggestions = autopilot_mod.load_archived_suggestions(part_dir, profile, edit_plan.source.sha256)
+            result = autopilot_mod.run_autopilot(edit_plan, clean_wav, config, suggestions)
+            plan_mod.save_plan(result.plan, plan_path)
+            record_path = autopilot_mod.write_record(part_dir, result.record)
+        except Exception as exc:  # noqa: BLE001 - one bad part must not hide the others
+            failed = True
+            detail = getattr(exc, "detail", None) or str(exc)
+            typer.echo(json.dumps({"part": stem, "ok": False, "error": str(detail)}, ensure_ascii=False))
+            continue
+        typer.echo(json.dumps({"part": stem, "ok": True, "mode": result.record["mode"],
+                               "record": str(record_path), "summary": result.record["summary"]},
+                              ensure_ascii=False))
+    if failed:
+        raise typer.Exit(code=1)
+
+
+def _fresh_ai_suggestions(part_dir: Path, profile: str, config: AppConfig, plan_path: Path, clean_wav: Path) -> list[dict]:
+    """Run the proposer + reviewers through the Review page's own helper.
+
+    Imported lazily: server.routes imports this module, and the CLI must stay
+    usable (and importable) without FastAPI in the picture.
+    """
+    if not config.ai_suggest_command:
+        raise RuntimeError("--ai requires ai_suggest.command in the profile")
+    transcript_path = part_dir / "transcript.json"
+    if not transcript_path.is_file():
+        raise RuntimeError(f"--ai requires {transcript_path}; transcribe the part first")
+    from .server.routes import generate_ai_suggestions
+
+    return generate_ai_suggestions(part_dir, profile, config, plan_path, transcript_path, clean_wav)["suggestions"]
 
 
 EXAMPLE_PART_NAMES = ["example-part-1.wav", "example-part-2.wav"]

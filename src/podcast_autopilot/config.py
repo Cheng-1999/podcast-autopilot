@@ -26,6 +26,18 @@ class AISuggestConfigError(ValueError):
     """Raised when profile YAML cannot be parsed or its AI settings are malformed."""
 
 
+class AutopilotConfigError(ValueError):
+    """Raised when a profile's `autopilot:` block is malformed.
+
+    Fail closed like the AI settings above: a typo in a threshold must stop
+    the run, never silently fall back to a default that enables more cuts
+    than the human asked for.
+    """
+
+
+AUTOPILOT_MODES = ("off", "review", "assist", "full")
+
+
 @dataclass
 class AppConfig:
     ffmpeg_path: str | None = None
@@ -54,14 +66,33 @@ class AppConfig:
     ai_suggest_command: list[str] | None = None
     ai_suggest_timeout_s: float = 120.0
     ai_suggest_reviewers: dict[str, list[str] | str] = field(default_factory=dict)
+    autopilot: "AutopilotConfig" = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.pauses is None:
             self.pauses = PauseConfig()
+        if self.autopilot is None:
+            self.autopilot = AutopilotConfig()
         if self.voice_chain is None:
             self.voice_chain = VoiceChainConfig(denoise_engine=self.denoise_engine)
         if self.clips is None:
             self.clips = ClipsConfig()
+
+
+@dataclass
+class AutopilotConfig:
+    """Policy for autopilot.py: which proposals it may enable on its own.
+
+    Defaults are deliberately conservative -- `review` tiers every candidate
+    for a human and enables nothing -- so a profile that says nothing about
+    autopilot never gets automatic cuts.
+    """
+
+    mode: str = "review"  # off | review | assist | full
+    filler_min_probability: float = 0.85
+    repeat_min_similarity: float = 0.85
+    ai_max_cut_s: float = 20.0
+    ai_require_unanimous: bool = True
 
 
 @dataclass
@@ -156,6 +187,46 @@ def _validate_ai_suggest_timeout(value: object) -> float:
     return timeout
 
 
+def _validate_unit_interval(value: object, name: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise AutopilotConfigError(f"autopilot.{name} must be a number in [0, 1]") from exc
+    if not math.isfinite(number) or not (0.0 <= number <= 1.0):
+        raise AutopilotConfigError(f"autopilot.{name} must be a number in [0, 1]; got {number}")
+    return number
+
+
+def _load_autopilot_config(data: object) -> AutopilotConfig:
+    """Parse the profile's `autopilot:` block. A missing block means defaults."""
+    if data is None:
+        return AutopilotConfig()
+    if not isinstance(data, dict):
+        raise AutopilotConfigError(f"autopilot must be a mapping; got a {type(data).__name__}")
+    mode = data.get("mode", "review")
+    if mode not in AUTOPILOT_MODES:
+        raise AutopilotConfigError(f"autopilot.mode must be one of {list(AUTOPILOT_MODES)}; got {mode!r}")
+    try:
+        ai_max_cut_s = float(data.get("ai_max_cut_s", 20.0))
+    except (TypeError, ValueError) as exc:
+        raise AutopilotConfigError("autopilot.ai_max_cut_s must be a positive finite number") from exc
+    if not math.isfinite(ai_max_cut_s) or ai_max_cut_s <= 0:
+        raise AutopilotConfigError(
+            f"autopilot.ai_max_cut_s must be a positive finite number; got {ai_max_cut_s}"
+        )
+    return AutopilotConfig(
+        mode=mode,
+        filler_min_probability=_validate_unit_interval(
+            data.get("filler_min_probability", 0.85), "filler_min_probability"
+        ),
+        repeat_min_similarity=_validate_unit_interval(
+            data.get("repeat_min_similarity", 0.85), "repeat_min_similarity"
+        ),
+        ai_max_cut_s=ai_max_cut_s,
+        ai_require_unanimous=bool(data.get("ai_require_unanimous", True)),
+    )
+
+
 def load_config(config_path: Path | None = None) -> AppConfig:
     if config_path is None or not config_path.is_file():
         return AppConfig()
@@ -174,6 +245,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     repeats = data.get("repeats") or {}
     denoise = data.get("denoise") or {}
     engine = str(denoise.get("engine", voice.get("denoise_engine", "auto")))
+    autopilot = _load_autopilot_config(data.get("autopilot"))
     ai_suggest = data.get("ai_suggest") or {}
     if not isinstance(ai_suggest, dict):
         raise AISuggestConfigError(f"ai_suggest must be a mapping; got a {type(ai_suggest).__name__}")
@@ -212,6 +284,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         ai_suggest_command=ai_suggest_command,
         ai_suggest_timeout_s=ai_suggest_timeout_s,
         ai_suggest_reviewers=validated_reviewers,
+        autopilot=autopilot,
         clips=ClipsConfig(
             keywords=list(clips.get("keywords", [])),
             min_duration=float(clips.get("min_duration", 30.0)),

@@ -15,15 +15,16 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+from .. import autopilot as autopilot_mod
 from ..apply import apply_plan
 from ..audit import audit_plan
 from ..cli import _resolve_profile_config_path
-from ..config import load_config
+from ..config import AISuggestConfigError, AutopilotConfigError, load_config
 from ..ffmpeg import run_ffmpeg
 from ..plan import EditPlan, PlanItem, RenderSettings
 from .edit_guard import exclusive_edit
 from .media import _is_safe_segment
-from .routes import _part_dir_or_404, _ref_or_404
+from .routes import _part_dir_or_404, _ref_or_404, _require_valid_profile_name, generate_ai_suggestions
 
 router = APIRouter(prefix="/api/episodes/{episode_id}/parts/{part_id}/editor")
 
@@ -45,6 +46,12 @@ class SplicePreviewRequest(BaseModel):
     crossfade_ms: int | None = None
     crossfade_curve: str = "tri"
     items: list[PlanItem] | None = None
+
+
+class AutopilotRequest(BaseModel):
+    revision: str
+    profile: str = "default"
+    run_ai: bool = False
 
 
 def _paths(request: Request, episode_id: str, part_id: str):
@@ -83,7 +90,7 @@ def _candidate(path: Path, audio: Path, body: Draft):
 def _dump_items(items: list[PlanItem]) -> list[dict]:
     data = [item.model_dump(mode="json") for item in items]
     for item in data:
-        for key in ("gain_db", "fade_in_s", "fade_out_s"):
+        for key in ("gain_db", "fade_in_s", "fade_out_s", "confidence"):
             if item.get(key) is None:
                 item.pop(key, None)
     return data
@@ -92,7 +99,7 @@ def _dump_items(items: list[PlanItem]) -> list[dict]:
 def _dump_plan(plan: EditPlan) -> dict:
     data = plan.model_dump(by_alias=True, mode="json")
     for item in data.get("items", []):
-        for key in ("gain_db", "fade_in_s", "fade_out_s"):
+        for key in ("gain_db", "fade_in_s", "fade_out_s", "confidence"):
             if item.get(key) is None:
                 item.pop(key, None)
     return data
@@ -203,11 +210,13 @@ def backup_draft(episode_id: str, part_id: str, body: Draft, request: Request):
     return {"revision": digest}
 
 
-@router.put("")
-@exclusive_edit
-def save_editor(episode_id: str, part_id: str, body: Draft, request: Request):
-    path, audio = _paths(request, episode_id, part_id)
-    plan = _candidate(path, audio, body)
+def _write_plan(path: Path, previous_revision: str, plan: EditPlan) -> tuple[dict, str]:
+    """Archive the revision being replaced, then atomically publish `plan`.
+
+    The one write path for the working plan.json: every caller (a human save,
+    an autopilot run) leaves the same recoverable history behind, and a
+    failure leaves the file on disk untouched.
+    """
     data = _dump_plan(plan)
     raw = json.dumps(data, indent=2).encode("utf-8")
     # Save the previous revision before atomically replacing the working plan.
@@ -215,7 +224,7 @@ def save_editor(episode_id: str, part_id: str, body: Draft, request: Request):
     if history.is_symlink():
         raise HTTPException(400, "History directory must not be a symbolic link")
     history.mkdir(exist_ok=True)
-    previous = history / f"{body.revision}.json"
+    previous = history / f"{previous_revision}.json"
     if not previous.exists():
         previous.write_bytes(path.read_bytes())
     fd, name = tempfile.mkstemp(prefix=".editor-", suffix=".json", dir=path.parent)
@@ -227,7 +236,73 @@ def save_editor(episode_id: str, part_id: str, body: Draft, request: Request):
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
-    return {"plan": json.loads(raw), "revision": hashlib.sha256(raw).hexdigest()}
+    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+
+
+@router.put("")
+@exclusive_edit
+def save_editor(episode_id: str, part_id: str, body: Draft, request: Request):
+    path, audio = _paths(request, episode_id, part_id)
+    plan = _candidate(path, audio, body)
+    data, revision = _write_plan(path, body.revision, plan)
+    return {"plan": data, "revision": revision}
+
+
+@router.post("/autopilot")
+@exclusive_edit
+def run_autopilot_endpoint(episode_id: str, part_id: str, body: AutopilotRequest, request: Request):
+    """Tier this part's proposals and save the result in one revision-checked step.
+
+    `run_ai` false (the default) reuses the archived suggestions for the
+    current source/transcript/profile fingerprint, so the button never spends
+    an AI call; true runs the proposer and reviewers through exactly the
+    Review page's path. Nothing is written unless `run_autopilot` produced a
+    plan that passes `audit_plan`."""
+    path, audio = _paths(request, episode_id, part_id)
+    plan, revision = _read(path)
+    if body.revision != revision:
+        raise HTTPException(409, "The plan changed in another session. Reload before running autopilot; nothing was saved.")
+
+    _require_valid_profile_name(body.profile)
+    part_dir = path.parent
+    try:
+        config = load_config(_resolve_profile_config_path(body.profile, base_dir=request.app.state.project_root))
+    except (AISuggestConfigError, AutopilotConfigError) as exc:
+        raise HTTPException(400, f"invalid config for profile {body.profile!r}: {exc}")
+    if config.autopilot.mode == "off":
+        raise HTTPException(400, "autopilot is off for this profile; set autopilot.mode to review, assist or full")
+
+    transcript_path = part_dir / "transcript.json"
+    if body.run_ai:
+        if not config.ai_suggest_command:
+            raise HTTPException(400, "ai_suggest is not configured for this profile; set ai_suggest.command")
+        if not transcript_path.is_file():
+            raise HTTPException(404, "transcript.json not found; run the pipeline first")
+        suggestions = generate_ai_suggestions(part_dir, body.profile, config, path, transcript_path, audio)["suggestions"]
+    else:
+        suggestions = autopilot_mod.load_archived_suggestions(part_dir, body.profile, plan.source.sha256)
+
+    try:
+        result = autopilot_mod.run_autopilot(plan, audio, config, suggestions)
+    except autopilot_mod.AutopilotError as exc:
+        raise HTTPException(422, str(exc))
+
+    data, new_revision = _write_plan(path, revision, result.plan)
+    try:
+        autopilot_mod.write_record(part_dir, result.record)
+    except OSError:
+        raise HTTPException(500, "Plan was saved but the autopilot record could not be written") from None
+    return {"plan": data, "revision": new_revision, "autopilot": result.record}
+
+
+@router.get("/autopilot")
+@exclusive_edit
+def get_autopilot(episode_id: str, part_id: str, request: Request):
+    path, _audio = _paths(request, episode_id, part_id)
+    record = autopilot_mod.read_record(path.parent)
+    if record is None:
+        raise HTTPException(404, "No autopilot run recorded for this part yet")
+    return record
 
 
 @router.post("/preview")

@@ -584,7 +584,7 @@ def test_transcribe_stage_forwards_progress_to_emit(monkeypatch, tmp_path):
         config=None,
         profile_sha="profile-sha",
         model_size="small",
-        skip={"probe", "clean", "plan-pauses", "plan-fillers", "plan-repeats", "audit", "apply"},
+        skip={"probe", "clean", "plan-pauses", "plan-fillers", "plan-repeats", "autopilot", "audit", "apply"},
         force=True,
         dry_run=False,
         progress=events.append,
@@ -642,7 +642,7 @@ def test_assemble_stage_forwards_progress_to_emit(monkeypatch, tmp_path):
         profile_config_path=None,
         model_size="small",
         out_dir=tmp_path / "out",
-        skip=["clean", "plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "audit", "apply"],
+        skip=["clean", "plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "autopilot", "audit", "apply"],
         force=True,
         progress=events.append,
     )
@@ -663,3 +663,80 @@ def test_assemble_stage_forwards_progress_to_emit(monkeypatch, tmp_path):
         "elapsed": 0.0,
         "progress": 1.0,
     }
+
+
+AUTOPILOT_SKIP = {"probe", "clean", "plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "apply"}
+
+
+def _autopilot_part(tmp_path: Path, monkeypatch) -> tuple[Path, Path, Path]:
+    """A part that only needs the autopilot + audit stages to run."""
+    from podcast_autopilot.audit import sha256_of_file
+
+    monkeypatch.setattr(run_mod, "_loudness_after_clean", lambda *a, **k: None)
+    source = tmp_path / "voice.wav"
+    generate_synthetic_audio(source, duration=3.0)
+    parts_dir = tmp_path / "out" / "demo" / "parts"
+    part_dir = parts_dir / "voice"
+    part_dir.mkdir(parents=True)
+    clean_wav = part_dir / "voice.clean.wav"
+    generate_synthetic_audio(clean_wav, duration=3.0)
+    (part_dir / "transcript.json").write_text('{"segments": []}', encoding="utf-8")
+    (part_dir / "voice.edited.wav").write_bytes(b"")  # only so `--skip apply` is satisfied
+    plan = {
+        "schema": "podcast-autopilot.edit-plan/v1",
+        "created": "2026-09-10T00:00:00+00:00",
+        "source": {"path": str(clean_wav), "sha256": sha256_of_file(clean_wav),
+                   "duration": 3.0, "sr": 44100, "channels": 1},
+        "profile": {"name": "default", "sha256": None, "max_removed_fraction": 0.25},
+        "items": [
+            {"id": "keep-0001", "kind": "keep", "start": 0.0, "end": 3.0, "reason": "identity", "enabled": True},
+            {"id": "filler-0001", "kind": "filler", "start": 1.0, "end": 1.2,
+             "reason": "filler:嗯 p=0.95", "enabled": False, "confidence": 0.95},
+        ],
+    }
+    (part_dir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    return source, parts_dir, part_dir
+
+
+def _run_autopilot_stage(source: Path, parts_dir: Path, mode: str, force: bool = False) -> run_mod.PartReport:
+    from podcast_autopilot.config import AutopilotConfig
+
+    return run_mod.run_part(
+        source=source,
+        parts_dir=parts_dir,
+        config=AppConfig(autopilot=AutopilotConfig(mode=mode)),
+        profile_sha="profile-sha",
+        model_size="small",
+        skip=set(AUTOPILOT_SKIP),
+        force=force,
+        dry_run=False,
+    )
+
+
+def test_autopilot_stage_sits_between_plan_repeats_and_audit():
+    assert run_mod.STAGE_ORDER.index("plan-repeats") + 1 == run_mod.STAGE_ORDER.index("autopilot")
+    assert run_mod.STAGE_ORDER.index("autopilot") + 1 == run_mod.STAGE_ORDER.index("audit")
+    assert "autopilot" in run_mod.ALL_STAGES and run_mod.STAGE_VERSIONS["autopilot"] == 1
+
+
+def test_autopilot_stage_is_skipped_when_the_mode_is_off(tmp_path: Path, monkeypatch):
+    source, parts_dir, part_dir = _autopilot_part(tmp_path, monkeypatch)
+    report = _run_autopilot_stage(source, parts_dir, "off")
+    assert {s.name: s.status for s in report.stages}["autopilot"] == "skipped"
+    assert not (part_dir / "autopilot.json").exists()
+    assert json.loads((part_dir / "plan.json").read_text(encoding="utf-8"))["items"][1]["enabled"] is False
+
+
+def test_autopilot_stage_runs_then_caches_on_rerun(tmp_path: Path, monkeypatch):
+    source, parts_dir, part_dir = _autopilot_part(tmp_path, monkeypatch)
+    report = _run_autopilot_stage(source, parts_dir, "assist")
+    assert {s.name: s.status for s in report.stages}["autopilot"] == "ran"
+
+    record = json.loads((part_dir / "autopilot.json").read_text(encoding="utf-8"))
+    assert record["mode"] == "assist"
+    assert [(d["item_id"], d["tier"]) for d in record["decisions"]] == [("filler-0001", "auto")]
+    items = json.loads((part_dir / "plan.json").read_text(encoding="utf-8"))["items"]
+    assert next(item for item in items if item["id"] == "filler-0001")["enabled"] is True
+
+    again = _run_autopilot_stage(source, parts_dir, "assist")
+    assert {s.name: s.status for s in again.stages}["autopilot"] == "cached"

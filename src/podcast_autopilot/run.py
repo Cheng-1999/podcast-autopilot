@@ -1,5 +1,5 @@
 """Episode `run` orchestration: probe -> clean -> plan-pauses -> transcribe ->
-plan-fillers -> plan-repeats -> audit -> apply per part, then assemble.
+plan-fillers -> plan-repeats -> autopilot -> audit -> apply per part, then assemble.
 
 Each stage's outputs are cached under a per-part `stage_cache.json`, keyed on
 (source sha256, profile sha256, stage version) as described in the README.
@@ -20,6 +20,7 @@ from typing import Callable, Optional
 
 from . import apply as apply_mod
 from . import assemble as assemble_mod
+from . import autopilot as autopilot_mod
 from . import audit as audit_mod
 from . import plan as plan_mod
 from . import probe as probe_mod
@@ -27,11 +28,11 @@ from . import receipts as receipts_mod
 from . import redundancy as redundancy_mod
 from . import transcribe as transcribe_mod
 from . import voice_chain as voice_chain_mod
-from .config import AppConfig
+from .config import AppConfig, AutopilotConfig
 from .ffmpeg import measure_loudness
 from .pauses import build_pause_plan
 
-STAGE_ORDER = ["probe", "clean", "plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "audit", "apply"]
+STAGE_ORDER = ["probe", "clean", "plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "autopilot", "audit", "apply"]
 ALL_STAGES = STAGE_ORDER + ["assemble"]
 
 # Bump a stage's version to force every run to treat existing cache entries
@@ -47,6 +48,7 @@ STAGE_VERSIONS: dict[str, int] = {
     # v2: energy-onset snapping + pre/post-roll padding to capture word start.
     "plan-fillers": 2,
     "plan-repeats": 1,
+    "autopilot": 1,
     "audit": 1,
     "apply": 1,
     "assemble": 1,
@@ -222,6 +224,7 @@ def run_part(
     dry_run: bool,
     progress: Optional[ProgressFn] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
+    profile_name: str = "default",
 ) -> PartReport:
     source = Path(source)
     part_dir = Path(parts_dir) / source.stem
@@ -292,7 +295,7 @@ def run_part(
 
     if dry_run and not clean_wav.is_file():
         # Nothing downstream can be previewed without the cleaned audio.
-        for name in ("plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "audit", "apply"):
+        for name in ("plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "autopilot", "audit", "apply"):
             report.stages.append(StageOutcome(name, "planned"))
         return report
 
@@ -302,6 +305,9 @@ def run_part(
     plan_path = part_dir / "plan.json"
     report.plan_path = plan_path
     pauses_reran = False
+    # Set by any stage that rewrites plan.json's proposals; autopilot must
+    # re-tier after them even when its own (audio, transcript) key is unchanged.
+    proposals_reran = False
     if stage in skip:
         if not plan_path.is_file():
             raise RunError(f"--skip plan-pauses requested but {plan_path} does not exist yet")
@@ -330,6 +336,7 @@ def run_part(
             report.stages.append(StageOutcome(stage, "ran", elapsed))
             _emit(progress, stage, report.stem, "finished", elapsed)
             pauses_reran = True
+            proposals_reran = True
 
     # --- transcribe ---
     stage = "transcribe"
@@ -423,6 +430,7 @@ def run_part(
             if not result.ok:
                 raise RunError(f"plan-fillers produced an invalid plan for {source}: {'; '.join(result.errors)}")
             plan_mod.save_plan(edit_plan, plan_path)
+            proposals_reran = True
             _record(cache, stage, key, profile_sha, {"candidates": len(valid_candidates)})
             _save_cache(cache_path, cache)
             elapsed = time.monotonic() - t0
@@ -468,10 +476,50 @@ def run_part(
             if not result.ok:
                 raise RunError(f"plan-repeats produced an invalid plan for {source}: {'; '.join(result.errors)}")
             plan_mod.save_plan(edit_plan, plan_path)
+            proposals_reran = True
             _record(cache, stage, key, profile_sha, {"candidates": len(valid_candidates)})
             _save_cache(cache_path, cache)
             elapsed = time.monotonic() - t0
             report.stages.append(StageOutcome(stage, "ran", elapsed))
+            _emit(progress, stage, report.stem, "finished", elapsed)
+
+    # --- autopilot ---
+    stage = "autopilot"
+    _check_cancel(should_cancel)
+    policy = getattr(config, "autopilot", None) or AutopilotConfig()
+    autopilot_record = part_dir / autopilot_mod.RECORD_NAME
+    if stage in skip or policy.mode == "off":
+        report.stages.append(StageOutcome(stage, "skipped"))
+        _emit(progress, stage, report.stem, "skipped")
+    else:
+        key = _hash_files(clean_wav, transcript_path) if clean_wav.is_file() and transcript_path.is_file() else "missing"
+        # Same key as plan-fillers/plan-repeats -- autopilot reads their output
+        # out of plan.json, so plan.json cannot be part of its own cache key;
+        # `proposals_reran` covers the case where they just rewrote it.
+        if dry_run:
+            status = ("cached" if clean_wav.is_file() and transcript_path.is_file()
+                      and _cache_hit(cache, stage, key, profile_sha, [plan_path, autopilot_record]) else "planned")
+            report.stages.append(StageOutcome(stage, status))
+        elif not proposals_reran and _cache_hit(cache, stage, key, profile_sha, [plan_path, autopilot_record]):
+            report.stages.append(StageOutcome(stage, "cached"))
+            _emit(progress, stage, report.stem, "cached")
+        else:
+            _emit(progress, stage, report.stem, "started")
+            t0 = time.monotonic()
+            edit_plan = plan_mod.load_plan(plan_path)
+            # The pipeline never invokes an AI CLI: only suggestions a human
+            # already requested (and the reviewers already voted on) are reused.
+            suggestions = autopilot_mod.load_archived_suggestions(part_dir, profile_name, edit_plan.source.sha256)
+            try:
+                result = autopilot_mod.run_autopilot(edit_plan, clean_wav, config, suggestions)
+            except autopilot_mod.AutopilotError as exc:
+                raise RunError(f"autopilot produced an invalid plan for {source}: {exc}") from exc
+            plan_mod.save_plan(result.plan, plan_path)
+            autopilot_mod.write_record(part_dir, result.record)
+            _record(cache, stage, key, profile_sha, {"summary": result.record["summary"]})
+            _save_cache(cache_path, cache)
+            elapsed = time.monotonic() - t0
+            report.stages.append(StageOutcome(stage, "ran", elapsed, {"summary": result.record["summary"]}))
             _emit(progress, stage, report.stem, "finished", elapsed)
 
     # --- audit ---

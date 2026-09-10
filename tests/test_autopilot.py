@@ -1,0 +1,386 @@
+from __future__ import annotations
+
+import json
+import wave
+from pathlib import Path
+
+import pytest
+import yaml
+
+from podcast_autopilot.audit import audit_plan, sha256_of_file
+from podcast_autopilot.autopilot import (
+    AutopilotError,
+    load_archived_suggestions,
+    read_record,
+    run_autopilot,
+    suggestion_archive_path,
+    write_record,
+)
+from podcast_autopilot.config import AppConfig, AutopilotConfig, AutopilotConfigError, load_config
+from podcast_autopilot.plan import SCHEMA_ID, EditPlan, PlanItem, ProfileInfo, SourceInfo, carve_for_cut
+
+DURATION = 100.0
+
+
+def _write_wav(path: Path, seconds: float = DURATION, sr: int = 16000) -> None:
+    with wave.open(str(path), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(sr)
+        output.writeframes(b"\0\0" * int(sr * seconds))
+
+
+def _config(**policy) -> AppConfig:
+    return AppConfig(autopilot=AutopilotConfig(**policy))
+
+
+def _suggestion(start, end, *, reason="off-topic tangent", consensus="approved", valid=True, reviews=None):
+    return {
+        "start": start,
+        "end": end,
+        "reason": reason,
+        "valid": valid,
+        "errors": [],
+        "consensus": consensus,
+        "reviews": reviews if reviews is not None else [{"provider": "claude", "decision": "approve", "reason": "ok"}],
+    }
+
+
+@pytest.fixture
+def part(tmp_path):
+    """A synthetic 100 s part plus a builder for plans over it."""
+    audio = tmp_path / "voice.clean.wav"
+    _write_wav(audio)
+    digest = sha256_of_file(audio)
+
+    def build(extra_items=(), *, max_removed_fraction=0.25, cuts=(), sha256=None):
+        items: list[PlanItem] = [PlanItem(id="keep-0001", kind="keep", start=0.0, end=DURATION, reason="identity")]
+        for index, (start, end, enabled, reason) in enumerate(cuts, start=1):
+            items = carve_for_cut(items, start, end)
+            items.append(PlanItem(id=f"manual-{index:04d}", kind="cut", start=start, end=end,
+                                  reason=reason, enabled=enabled))
+        items = sorted([*items, *extra_items], key=lambda item: item.start)
+        return EditPlan(
+            schema=SCHEMA_ID,
+            created="2026-09-10T00:00:00+00:00",
+            source=SourceInfo(path=str(audio), sha256=sha256 or digest, duration=DURATION, sr=16000, channels=1),
+            profile=ProfileInfo(name="default", max_removed_fraction=max_removed_fraction),
+            items=items,
+        )
+
+    return audio, build
+
+
+def _tiers(record: dict) -> dict[str, str]:
+    return {decision["item_id"]: decision["tier"] for decision in record["decisions"]}
+
+
+def _rules(record: dict, item_id: str) -> list[str]:
+    return next(d["rules"] for d in record["decisions"] if d["item_id"] == item_id)
+
+
+def _filler(item_id, start, end, confidence=0.91, enabled=False):
+    return PlanItem(id=item_id, kind="filler", start=start, end=end,
+                    reason=f"filler:嗯 p={confidence:.2f}", enabled=enabled, confidence=confidence)
+
+
+def _repeat(item_id, start, end, similarity=0.9, enabled=False):
+    return PlanItem(id=item_id, kind="repeat", start=start, end=end,
+                    reason=f"repeat:{similarity:.2f}", enabled=enabled, confidence=similarity)
+
+
+# --- modes ------------------------------------------------------------------
+
+
+def test_mode_off_leaves_plan_untouched_and_records_no_decisions(part):
+    audio, build = part
+    plan = build([_filler("filler-0001", 10.0, 10.4)])
+    result = run_autopilot(plan, audio, _config(mode="off"), [_suggestion(60.0, 65.0)])
+    assert result.record["mode"] == "off"
+    assert result.record["decisions"] == []
+    assert [item.model_dump() for item in result.plan.items] == [item.model_dump() for item in plan.items]
+
+
+def test_mode_review_tiers_every_candidate_and_enables_nothing(part):
+    audio, build = part
+    plan = build([_filler("filler-0001", 10.0, 10.4), _repeat("repeat-0001", 30.0, 32.0)])
+    result = run_autopilot(plan, audio, _config(mode="review"), [_suggestion(60.0, 65.0)])
+    assert _tiers(result.record) == {"filler-0001": "review", "repeat-0001": "review", "ai-0001": "review"}
+    assert not any(item.enabled for item in result.plan.items if item.kind in ("cut", "filler", "repeat"))
+    assert "mode review" in _rules(result.record, "filler-0001")
+
+
+def test_mode_assist_enables_proposals_but_keeps_ai_cuts_for_review(part):
+    audio, build = part
+    plan = build([_filler("filler-0001", 10.0, 10.4), _repeat("repeat-0001", 30.0, 32.0)])
+    result = run_autopilot(plan, audio, _config(mode="assist"), [_suggestion(60.0, 65.0)])
+    assert _tiers(result.record) == {"filler-0001": "auto", "repeat-0001": "auto", "ai-0001": "review"}
+    enabled = {item.id for item in result.plan.items if item.enabled and item.kind != "keep"}
+    assert enabled == {"filler-0001", "repeat-0001"}
+    assert "mode assist keeps AI cuts for human review" in _rules(result.record, "ai-0001")
+
+
+def test_mode_full_enables_a_unanimous_ai_cut(part):
+    audio, build = part
+    plan = build([_filler("filler-0001", 10.0, 10.4)])
+    result = run_autopilot(plan, audio, _config(mode="full"), [_suggestion(60.0, 65.0)])
+    assert _tiers(result.record) == {"filler-0001": "auto", "ai-0001": "auto"}
+    ai_item = next(item for item in result.plan.items if item.id == "ai-0001")
+    assert ai_item.kind == "cut" and ai_item.enabled and ai_item.reason == "off-topic tangent"
+    assert audit_plan(result.plan, audio).ok
+
+
+# --- rules ------------------------------------------------------------------
+
+
+def test_protected_region_rejects_an_overlapping_proposal(part):
+    audio, build = part
+    plan = build([
+        _filler("filler-0001", 10.0, 10.4),
+        PlanItem(id="protect-0001", kind="protect", start=9.0, end=12.0, reason="keep this"),
+    ])
+    result = run_autopilot(plan, audio, _config(mode="full"), [])
+    assert _tiers(result.record)["filler-0001"] == "rejected"
+    assert _rules(result.record, "filler-0001") == ["protected"]
+    assert not any(item.enabled for item in result.plan.items if item.kind in ("cut", "filler", "repeat"))
+
+
+def test_ai_suggestion_inside_a_protected_region_is_never_added(part):
+    audio, build = part
+    plan = build([
+        _filler("filler-0001", 10.0, 10.4),
+        PlanItem(id="protect-0001", kind="protect", start=9.0, end=12.0, reason="keep this"),
+    ])
+    result = run_autopilot(plan, audio, _config(mode="full"), [_suggestion(9.5, 11.0), _suggestion(60.0, 65.0)])
+    # The protected suggestion is dropped rather than added-and-rejected: the
+    # item would have carved filler-0001 out of the protected region.
+    assert [item.id for item in result.plan.items if item.kind == "cut"] == ["ai-0001"]
+    assert next(item for item in result.plan.items if item.id == "ai-0001").start == 60.0
+    assert any(item.id == "filler-0001" for item in result.plan.items)
+
+
+def test_candidate_that_alone_breaks_the_budget_is_rejected_as_invalid(part):
+    audio, build = part
+    # 30 s of a 100 s part is already over the 25% limit on its own, so
+    # enabling it fails audit_plan before any tiering happens.
+    plan = build([_filler("filler-0001", 10.0, 40.0)])
+    result = run_autopilot(plan, audio, _config(mode="full"), [])
+    assert _tiers(result.record)["filler-0001"] == "rejected"
+    assert _rules(result.record, "filler-0001")[0].startswith("invalid: enabled cuts remove")
+
+
+def test_human_enabled_item_is_recorded_as_auto_and_never_disabled(part):
+    audio, build = part
+    plan = build([_filler("filler-0001", 10.0, 10.4, confidence=0.10, enabled=True)])
+    result = run_autopilot(plan, audio, _config(mode="review"), [])
+    assert _tiers(result.record)["filler-0001"] == "auto"
+    assert _rules(result.record, "filler-0001") == ["already enabled by human or earlier run"]
+    assert next(item for item in result.plan.items if item.id == "filler-0001").enabled
+
+
+def test_confidence_falls_back_to_parsing_the_reason(part):
+    audio, build = part
+    plan = build([
+        PlanItem(id="filler-0001", kind="filler", start=10.0, end=10.4, reason="filler:嗯 p=0.91", enabled=False),
+        PlanItem(id="repeat-0001", kind="repeat", start=30.0, end=32.0, reason="repeat:0.40", enabled=False),
+        PlanItem(id="filler-0002", kind="filler", start=50.0, end=50.2, reason="filler", enabled=False),
+    ])
+    result = run_autopilot(plan, audio, _config(mode="assist"), [])
+    confidence = {d["item_id"]: d["confidence"] for d in result.record["decisions"]}
+    assert confidence == {"filler-0001": 0.91, "repeat-0001": 0.4, "filler-0002": 0.0}
+    assert _tiers(result.record) == {"filler-0001": "auto", "repeat-0001": "review", "filler-0002": "review"}
+
+
+def test_confidence_below_threshold_goes_to_review(part):
+    audio, build = part
+    plan = build([_filler("filler-0001", 10.0, 10.4, confidence=0.80)])
+    result = run_autopilot(plan, audio, _config(mode="full", filler_min_probability=0.85), [])
+    assert _tiers(result.record)["filler-0001"] == "review"
+    assert _rules(result.record, "filler-0001") == ["confidence 0.80 < threshold 0.85"]
+
+
+def test_removal_budget_demotes_in_confidence_order(part):
+    audio, build = part
+    plan = build([_filler("filler-0001", 10.0, 25.0, confidence=0.86),
+                  _filler("filler-0002", 40.0, 55.0, confidence=0.95)])
+    result = run_autopilot(plan, audio, _config(mode="assist"), [])
+    # 15 s each against a 25 s budget: the more confident one wins the slot.
+    assert _tiers(result.record) == {"filler-0002": "auto", "filler-0001": "review"}
+    assert _rules(result.record, "filler-0001")[-1] == "removal budget"
+    assert audit_plan(result.plan, audio).ok
+
+
+def test_ai_cut_needs_unanimous_approval(part):
+    audio, build = part
+    plan = build()
+    disputed = run_autopilot(plan, audio, _config(mode="full"), [_suggestion(60.0, 65.0, consensus="disputed")])
+    assert _tiers(disputed.record)["ai-0001"] == "review"
+    assert _rules(disputed.record, "ai-0001") == ["consensus disputed is not unanimous approval"]
+    assert disputed.record["decisions"][0]["confidence"] == 0.5
+
+    incomplete = run_autopilot(plan, audio, _config(mode="full"), [_suggestion(60.0, 65.0, consensus="incomplete")])
+    assert _tiers(incomplete.record)["ai-0001"] == "review"
+
+    relaxed = run_autopilot(plan, audio, _config(mode="full", ai_require_unanimous=False),
+                            [_suggestion(60.0, 65.0, consensus="incomplete")])
+    assert _tiers(relaxed.record)["ai-0001"] == "auto"
+
+    still_disputed = run_autopilot(plan, audio, _config(mode="full", ai_require_unanimous=False),
+                                   [_suggestion(60.0, 65.0, consensus="disputed")])
+    assert _tiers(still_disputed.record)["ai-0001"] == "review"
+
+
+def test_ai_cut_longer_than_the_limit_goes_to_review(part):
+    audio, build = part
+    result = run_autopilot(build(), audio, _config(mode="full", ai_max_cut_s=4.0), [_suggestion(60.0, 65.0)])
+    assert _tiers(result.record)["ai-0001"] == "review"
+    assert _rules(result.record, "ai-0001") == ["duration 5.00s > ai_max_cut_s 4.00s"]
+
+
+def test_invalid_suggestions_are_never_added(part):
+    audio, build = part
+    result = run_autopilot(build(), audio, _config(mode="full"), [
+        _suggestion(60.0, 65.0, valid=False),
+        _suggestion(-1.0, 5.0),
+        _suggestion(95.0, 200.0),
+        _suggestion(70.0, 70.0),
+    ])
+    assert result.record["decisions"] == []
+    assert [item.id for item in result.plan.items] == ["keep-0001"]
+
+
+def test_suggestion_matching_an_existing_cut_is_not_duplicated(part):
+    audio, build = part
+    plan = build(cuts=[(30.0, 35.0, False, "earlier ai cut")])
+    result = run_autopilot(plan, audio, _config(mode="full"), [_suggestion(30.0005, 35.0)])
+    assert [item.id for item in result.plan.items if item.kind == "cut"] == ["manual-0001"]
+    assert _tiers(result.record) == {"manual-0001": "auto"}
+    assert next(item for item in result.plan.items if item.id == "manual-0001").enabled
+
+
+def test_new_ai_items_are_numbered_after_the_highest_existing_index(part):
+    audio, build = part
+    items = carve_for_cut([PlanItem(id="keep-0001", kind="keep", start=0.0, end=DURATION, reason="identity")], 10.0, 12.0)
+    items.append(PlanItem(id="ai-0007", kind="cut", start=10.0, end=12.0, reason="stale", enabled=False))
+    plan = EditPlan(
+        schema=SCHEMA_ID,
+        created="2026-09-10T00:00:00+00:00",
+        source=SourceInfo(path=str(audio), sha256=sha256_of_file(audio), duration=DURATION, sr=16000, channels=1),
+        profile=ProfileInfo(name="default", max_removed_fraction=0.25),
+        items=sorted(items, key=lambda item: item.start),
+    )
+    result = run_autopilot(plan, audio, _config(mode="review"), [_suggestion(60.0, 65.0), _suggestion(80.0, 82.0)])
+    assert [item.id for item in result.plan.items if item.kind == "cut"] == ["ai-0007", "ai-0008", "ai-0009"]
+    # The stale disabled cut nobody suggested is left alone, with no decision.
+    assert set(_tiers(result.record)) == {"ai-0008", "ai-0009"}
+
+
+def test_running_twice_is_idempotent(part):
+    audio, build = part
+    plan = build([_filler("filler-0001", 10.0, 10.4), _repeat("repeat-0001", 30.0, 32.0, similarity=0.4)])
+    suggestions = [_suggestion(60.0, 65.0)]
+    first = run_autopilot(plan, audio, _config(mode="full"), suggestions)
+    second = run_autopilot(first.plan, audio, _config(mode="full"), suggestions)
+    assert [item.model_dump() for item in second.plan.items] == [item.model_dump() for item in first.plan.items]
+    assert _tiers(second.record) == _tiers(first.record)
+
+
+def test_audit_gate_raises_instead_of_returning_an_invalid_plan(part):
+    audio, build = part
+    plan = build([_filler("filler-0001", 10.0, 10.4)], sha256="0" * 64)
+    with pytest.raises(AutopilotError) as excinfo:
+        run_autopilot(plan, audio, _config(mode="full"), [])
+    assert "source sha256 mismatch" in str(excinfo.value)
+
+
+# --- record -----------------------------------------------------------------
+
+
+def test_record_shape_and_ordering(part):
+    audio, build = part
+    plan = build([
+        _filler("filler-0001", 10.0, 10.4, confidence=0.91),
+        _filler("filler-0002", 20.0, 20.6, confidence=0.99),
+        _repeat("repeat-0001", 30.0, 32.0, similarity=0.4),
+        PlanItem(id="protect-0001", kind="protect", start=49.0, end=52.0, reason="keep this"),
+        _filler("filler-0003", 50.0, 50.3, confidence=0.99),
+    ])
+    result = run_autopilot(plan, audio, _config(mode="assist"), [], created="2026-09-10T12:00:00+00:00")
+    record = result.record
+    assert record["schema"] == "podcast-autopilot.autopilot/v1"
+    assert record["created"] == "2026-09-10T12:00:00+00:00"
+    assert record["source_sha256"] == plan.source.sha256
+    assert record["policy"] == {"mode": "assist", "filler_min_probability": 0.85, "repeat_min_similarity": 0.85,
+                                "ai_max_cut_s": 20.0, "ai_require_unanimous": True}
+    assert [(d["item_id"], d["tier"]) for d in record["decisions"]] == [
+        ("filler-0002", "auto"), ("filler-0001", "auto"), ("repeat-0001", "review"), ("filler-0003", "rejected"),
+    ]
+    assert record["summary"] == {"auto": 2, "review": 1, "rejected": 1, "seconds_auto": 1.0,
+                                 "seconds_review": 2.0, "removed_fraction": 0.01, "limit_fraction": 0.25}
+    assert record["decisions"][0]["reviews"] == [] and record["decisions"][0]["consensus"] is None
+    json.dumps(record)  # the record is written to disk verbatim
+
+
+def test_record_round_trips_through_disk(part, tmp_path):
+    audio, build = part
+    result = run_autopilot(build(), audio, _config(mode="review"), [])
+    assert read_record(tmp_path) is None
+    write_record(tmp_path, result.record)
+    assert read_record(tmp_path) == result.record
+
+
+def test_archived_suggestions_are_read_for_the_current_fingerprint(part, tmp_path):
+    audio, build = part
+    plan = build()
+    (tmp_path / "transcript.json").write_text('{"segments": []}', encoding="utf-8")
+    path = suggestion_archive_path(tmp_path, "default", plan.source.sha256)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"ok": True, "suggestions": [_suggestion(60.0, 65.0)]}), encoding="utf-8")
+    assert load_archived_suggestions(tmp_path, "default", plan.source.sha256)[0]["consensus"] == "approved"
+    # A different profile fingerprints differently and must not see them.
+    assert load_archived_suggestions(tmp_path, "spotify", plan.source.sha256) == []
+
+
+# --- config -----------------------------------------------------------------
+
+
+def _profile(tmp_path, block) -> Path:
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump({"name": "default", **block}, allow_unicode=True), encoding="utf-8")
+    return path
+
+
+def test_missing_block_means_conservative_defaults(tmp_path):
+    config = load_config(_profile(tmp_path, {}))
+    assert config.autopilot == AutopilotConfig()
+    assert config.autopilot.mode == "review"
+
+
+def test_profile_block_is_loaded(tmp_path):
+    config = load_config(_profile(tmp_path, {"autopilot": {"mode": "full", "filler_min_probability": 0.7,
+                                                           "repeat_min_similarity": 0.6, "ai_max_cut_s": 8.5,
+                                                           "ai_require_unanimous": False}}))
+    assert config.autopilot == AutopilotConfig(mode="full", filler_min_probability=0.7, repeat_min_similarity=0.6,
+                                               ai_max_cut_s=8.5, ai_require_unanimous=False)
+
+
+@pytest.mark.parametrize("block, message", [
+    ({"mode": "aggressive"}, "autopilot.mode"),
+    ({"filler_min_probability": 1.5}, "autopilot.filler_min_probability"),
+    ({"repeat_min_similarity": -0.1}, "autopilot.repeat_min_similarity"),
+    ({"filler_min_probability": "high"}, "autopilot.filler_min_probability"),
+    ({"ai_max_cut_s": 0}, "autopilot.ai_max_cut_s"),
+    ({"ai_max_cut_s": -3.0}, "autopilot.ai_max_cut_s"),
+    ({"ai_max_cut_s": ".inf"}, "autopilot.ai_max_cut_s"),
+])
+def test_invalid_block_is_rejected(tmp_path, block, message):
+    with pytest.raises(AutopilotConfigError) as excinfo:
+        load_config(_profile(tmp_path, {"autopilot": block}))
+    assert message in str(excinfo.value)
+
+
+def test_non_mapping_block_is_rejected(tmp_path):
+    path = tmp_path / "profile.yaml"
+    path.write_text("name: default\nautopilot: full\n", encoding="utf-8")
+    with pytest.raises(AutopilotConfigError):
+        load_config(path)

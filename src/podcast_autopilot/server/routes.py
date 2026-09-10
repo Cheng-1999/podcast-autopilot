@@ -26,6 +26,7 @@ from starlette.concurrency import run_in_threadpool
 from .. import ai_suggest as ai_suggest_mod
 from ..ai_review import review_candidates
 from .. import assemble as assemble_mod
+from .. import autopilot as autopilot_mod
 from .. import audit as audit_mod
 from .. import cli as cli_mod
 from .. import ffmpeg as ffmpeg_mod
@@ -507,34 +508,10 @@ def _next_manual_cut_id(items: list[plan_mod.PlanItem]) -> str:
     return f"manual-{n:04d}"
 
 
-def _carve_manual_cut(items: list[plan_mod.PlanItem], start: float, end: float) -> list[plan_mod.PlanItem]:
-    """Trim (or split) any "keep" item the new [start, end) cut overlaps, so
-    the partition of keep/cut/fade items stays non-overlapping -- the same
-    shape `audit_plan` requires of every plan, and how the pause planner
-    already represents a removed span (a gap between two keep items).
-
-    "filler" and "repeat" items are trimmed/split the same way: they are proposal
-    annotations that must sit fully inside a keep span (see
-    audit.ALLOWED_KINDS / PARTITION_KINDS), so a manual or AI-suggested cut
-    that overlaps one would otherwise leave it pointing at audio the new cut
-    just removed, which `audit_plan` rejects as "not inside any keep span".
-    Splitting a filler at the same boundaries used for the keep item it
-    lives in keeps both pieces inside the resulting keep spans.
-
-    A cut or fade item in the way is left untouched and reported as a
-    genuine conflict by `audit_plan` below, rather than silently resolved
-    here."""
-    result: list[plan_mod.PlanItem] = []
-    for item in items:
-        carveable = item.kind in ("keep", "filler", "repeat") or (item.kind == "cut" and not item.enabled)
-        if not carveable or item.end <= start or item.start >= end:
-            result.append(item)
-            continue
-        if item.start < start:
-            result.append(item.model_copy(update={"id": f"{item.id}-a", "end": start}))
-        if item.end > end:
-            result.append(item.model_copy(update={"id": f"{item.id}-b", "start": end}))
-    return result
+# The carving itself lives in plan.py so autopilot.py can add AI cuts to a
+# plan without importing the server package; this stays as the name the
+# routes (and their tests) already use.
+_carve_manual_cut = plan_mod.carve_for_cut
 
 
 @router.post("/episodes/{episode_id}/parts/{part_id}/plan/cuts")
@@ -584,10 +561,7 @@ def add_manual_cut(episode_id: str, part_id: str, body: ManualCutRequest, reques
 
 def _suggestion_archive(part_dir: Path, profile: str) -> tuple[Path, str]:
     plan = plan_mod.load_plan(part_dir / "plan.json")
-    fingerprint = hashlib.sha256(
-        (plan.source.sha256 + ":" + profile).encode() + (part_dir / "transcript.json").read_bytes()
-    ).hexdigest()
-    return part_dir / "ai-suggestions" / f"{fingerprint}.json", plan.source.sha256
+    return autopilot_mod.suggestion_archive_path(part_dir, profile, plan.source.sha256), plan.source.sha256
 
 
 @router.get("/episodes/{episode_id}/parts/{part_id}/plan/ai-suggest")
@@ -604,6 +578,77 @@ def saved_ai_suggestions(episode_id: str, part_id: str, request: Request, profil
         return {"ok": True, "suggestions": []}
     except (OSError, ValueError):
         raise HTTPException(500, "Could not read saved AI suggestions")
+
+
+def generate_ai_suggestions(part_dir: Path, profile: str, config, plan_path: Path,
+                            transcript_path: Path, clean_wav: Path) -> dict:
+    """Run the configured proposer + reviewers for one part and archive the result.
+
+    Extracted verbatim from `ai_suggest_cuts` so `editor.run_autopilot` and the
+    `autopilot` CLI can request fresh suggestions through exactly the same
+    path (prompt, validation, review consensus, provenance, archive) instead of
+    a second, drifting copy. Callers do the profile/config validation first;
+    everything raised here is already the HTTP status the Review page expects."""
+    started_at = datetime.now(timezone.utc).isoformat()
+    plan_revision = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    plan = plan_mod.load_plan(plan_path)
+    archive_path, source_hash = _suggestion_archive(part_dir, profile)
+    transcript = json.loads(transcript_path.read_text(encoding="utf-8"))
+    prompt = ai_suggest_mod.build_prompt(transcript.get("segments", []), plan.source.duration)
+    try:
+        raw_suggestions = ai_suggest_mod.run_ai_suggest(
+            config.ai_suggest_command, prompt, timeout_s=config.ai_suggest_timeout_s
+        )
+    except ai_suggest_mod.AISuggestError as exc:
+        raise HTTPException(502, str(exc))
+
+    suggestions: list[dict] = []
+    for s in raw_suggestions:
+        if not (s.end > s.start) or s.start < 0 or s.end > plan.source.duration:
+            continue
+        carved = _carve_manual_cut(plan.items, s.start, s.end)
+        candidate_item = plan_mod.PlanItem(
+            id=_next_manual_cut_id(plan.items), kind="cut", start=s.start, end=s.end, reason=s.reason, enabled=True
+        )
+        candidate_plan = plan.model_copy(
+            update={"items": sorted([*carved, candidate_item], key=lambda it: it.start)}
+        )
+        audit = audit_mod.audit_plan(candidate_plan, clean_wav)
+        suggestions.append(
+            {
+                "start": s.start,
+                "end": s.end,
+                "reason": s.reason,
+                "valid": audit.ok,
+                "errors": [] if audit.ok else audit.errors,
+            }
+        )
+    suggestions = review_candidates(transcript.get("segments", []), suggestions, config.ai_suggest_reviewers, config.ai_suggest_timeout_s)
+    if (_suggestion_archive(part_dir, profile)[0] != archive_path
+            or hashlib.sha256(plan_path.read_bytes()).hexdigest() != plan_revision):
+        raise HTTPException(409, "Audio, transcript or edit plan changed; request suggestions again")
+    result = {"ok": True, "suggestions": suggestions, "source_hash": source_hash,
+              "provenance": {
+                  "schema": "podcast-autopilot.ai-run/v1",
+                  "started_at": started_at,
+                  "completed_at": datetime.now(timezone.utc).isoformat(),
+                  "profile": profile,
+                  "input_fingerprint": archive_path.stem,
+                  "plan_revision": plan_revision,
+                  "evidence": "transcript-only",
+                  "proposer": {"mode": "command", "model": None, "identity_verified": False},
+                  "reviewers": [{"provider": provider,
+                                 "mode": "builtin" if command == "builtin" else "command",
+                                 "model": None, "identity_verified": False}
+                                for provider, command in sorted(config.ai_suggest_reviewers.items())],
+              }}
+    try:
+        save_result(archive_path, result)
+    except OSError:
+        raise HTTPException(500, "Could not save AI suggestions; try again")
+    except ValueError as exc:
+        raise HTTPException(500, str(exc))
+    return result
 
 
 class AISuggestRequest(BaseModel):
@@ -641,66 +686,7 @@ def ai_suggest_cuts(episode_id: str, part_id: str, body: AISuggestRequest, reque
     if not config.ai_suggest_command:
         raise HTTPException(400, "ai_suggest is not configured for this profile; set ai_suggest.command")
 
-    started_at = datetime.now(timezone.utc).isoformat()
-    plan_revision = hashlib.sha256(plan_path.read_bytes()).hexdigest()
-    plan = plan_mod.load_plan(plan_path)
-    archive_path, source_hash = _suggestion_archive(part_dir, body.profile)
-    transcript = json.loads(transcript_path.read_text(encoding="utf-8"))
-    prompt = ai_suggest_mod.build_prompt(transcript.get("segments", []), plan.source.duration)
-    try:
-        raw_suggestions = ai_suggest_mod.run_ai_suggest(
-            config.ai_suggest_command, prompt, timeout_s=config.ai_suggest_timeout_s
-        )
-    except ai_suggest_mod.AISuggestError as exc:
-        raise HTTPException(502, str(exc))
-
-    suggestions: list[dict] = []
-    for s in raw_suggestions:
-        if not (s.end > s.start) or s.start < 0 or s.end > plan.source.duration:
-            continue
-        carved = _carve_manual_cut(plan.items, s.start, s.end)
-        candidate_item = plan_mod.PlanItem(
-            id=_next_manual_cut_id(plan.items), kind="cut", start=s.start, end=s.end, reason=s.reason, enabled=True
-        )
-        candidate_plan = plan.model_copy(
-            update={"items": sorted([*carved, candidate_item], key=lambda it: it.start)}
-        )
-        audit = audit_mod.audit_plan(candidate_plan, clean_wav)
-        suggestions.append(
-            {
-                "start": s.start,
-                "end": s.end,
-                "reason": s.reason,
-                "valid": audit.ok,
-                "errors": [] if audit.ok else audit.errors,
-            }
-        )
-    suggestions = review_candidates(transcript.get("segments", []), suggestions, config.ai_suggest_reviewers, config.ai_suggest_timeout_s)
-    if (_suggestion_archive(part_dir, body.profile)[0] != archive_path
-            or hashlib.sha256(plan_path.read_bytes()).hexdigest() != plan_revision):
-        raise HTTPException(409, "Audio, transcript or edit plan changed; request suggestions again")
-    result = {"ok": True, "suggestions": suggestions, "source_hash": source_hash,
-              "provenance": {
-                  "schema": "podcast-autopilot.ai-run/v1",
-                  "started_at": started_at,
-                  "completed_at": datetime.now(timezone.utc).isoformat(),
-                  "profile": body.profile,
-                  "input_fingerprint": archive_path.stem,
-                  "plan_revision": plan_revision,
-                  "evidence": "transcript-only",
-                  "proposer": {"mode": "command", "model": None, "identity_verified": False},
-                  "reviewers": [{"provider": provider,
-                                 "mode": "builtin" if command == "builtin" else "command",
-                                 "model": None, "identity_verified": False}
-                                for provider, command in sorted(config.ai_suggest_reviewers.items())],
-              }}
-    try:
-        save_result(archive_path, result)
-    except OSError:
-        raise HTTPException(500, "Could not save AI suggestions; try again")
-    except ValueError as exc:
-        raise HTTPException(500, str(exc))
-    return result
+    return generate_ai_suggestions(part_dir, body.profile, config, plan_path, transcript_path, clean_wav)
 
 
 @router.get("/episodes/{episode_id}/parts/{part_id}/plan/ai-suggest/runs")

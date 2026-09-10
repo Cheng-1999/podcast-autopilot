@@ -95,7 +95,7 @@ python -m venv .venv
 ## 一鍵執行（`run`）
 
 `run` 對 manifest 裡的每個 part 依序執行
-`probe -> clean -> plan-pauses -> transcribe -> plan-fillers -> plan-repeats -> audit -> apply`，
+`probe -> clean -> plan-pauses -> transcribe -> plan-fillers -> plan-repeats -> autopilot -> audit -> apply`，
 全部 part 都跑完後再 `assemble` 成一集。
 
 ```powershell
@@ -287,7 +287,7 @@ segment 中有 15 個（1.6%，集中在音檔開頭 10 秒內與一段 25–57
 邏輯錯誤；其餘 907 個 segment 文字通順、時間軸正確。
 
 完整 `run`（兩集 part、`probe -> clean -> plan-pauses -> transcribe ->
-plan-fillers -> plan-repeats -> audit -> apply -> assemble`）的實測時間見
+plan-fillers -> plan-repeats -> autopilot -> audit -> apply -> assemble`）的實測時間見
 `docs/RUNS.md`。
 
 ## 已知限制

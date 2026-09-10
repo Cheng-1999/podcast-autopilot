@@ -175,6 +175,7 @@ def merge_repeat_items(
                     end=c["end"],
                     reason=f"repeat:{c['similarity']:.2f}",
                     enabled=match.enabled,
+                    confidence=float(c["similarity"]),
                 )
             )
         else:
@@ -202,6 +203,7 @@ def repeat_plan_items(candidates: list[dict], start_index: int = 1) -> list[Plan
                 end=round(c["end"], 3),
                 reason=f"repeat:{c['similarity']:.2f}",
                 enabled=False,
+                confidence=float(c["similarity"]),
             )
         )
     return items
