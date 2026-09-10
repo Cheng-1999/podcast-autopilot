@@ -397,6 +397,29 @@ def test_preview_splice_cut_and_original(editor):
     assert resp_id.status_code == 200
 
 
+@pytest.mark.parametrize("invalid", [
+    {"mode": "typo"}, {"crossfade_curve": "invalid"}, {"crossfade_ms": -1},
+    {"pre_roll_s": 0}, {"post_roll_s": 11}, {"pre_roll_s": "nan"}, {"post_roll_s": "inf"},
+])
+def test_preview_rejects_invalid_controls_without_rendering(editor, monkeypatch, invalid):
+    client, url, _, _ = editor
+    revision = client.get(url).json()["revision"]
+    monkeypatch.setattr("podcast_autopilot.server.editor.run_ffmpeg", lambda *args: pytest.fail("Invalid request must not render"))
+    response = client.post(url + "/splice-preview", json={"revision": revision, "start": 1, "end": 2, **invalid})
+    assert response.status_code == 422, response.text
+
+
+def test_splice_preview_refuses_changed_source(editor, monkeypatch):
+    client, url, directory, _ = editor
+    revision = client.get(url).json()["revision"]
+    (directory / "voice.clean.wav").write_bytes(b"replaced audio")
+    monkeypatch.setattr("podcast_autopilot.server.editor.run_ffmpeg", lambda *args: pytest.fail("Stale source must not render"))
+    for mode in ("original", "cut"):
+        response = client.post(url + "/splice-preview", json={"revision": revision, "start": 1, "end": 2, "mode": mode})
+        assert response.status_code == 409, response.text
+        assert "Source audio changed" in response.json()["detail"]
+
+
 def test_preview_splice_validations(editor):
     client, url, _, _ = editor
     original = client.get(url).json()
@@ -621,4 +644,5 @@ def test_autopilot_with_fresh_ai_uses_the_review_pages_helper(editor, monkeypatc
     assert ran.status_code == 200, ran.text
     assert calls == [(directory, "default")]
     items = {item["id"]: item for item in ran.json()["plan"]["items"]}
-    assert items["ai-0001"]["kind"] == "cut" and items["ai-0001"]["enabled"] is True
+    # A summary label without actual votes must remain a human-review proposal.
+    assert items["ai-0001"]["kind"] == "cut" and items["ai-0001"]["enabled"] is False

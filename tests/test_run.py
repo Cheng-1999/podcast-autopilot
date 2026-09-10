@@ -719,6 +719,36 @@ def test_autopilot_stage_sits_between_plan_repeats_and_audit():
     assert "autopilot" in run_mod.ALL_STAGES and run_mod.STAGE_VERSIONS["autopilot"] == 1
 
 
+def test_episode_autopilot_uses_selected_profiles_archive(tmp_path, monkeypatch):
+    from podcast_autopilot.autopilot import suggestion_archive_path
+    from podcast_autopilot.config import AutopilotConfig
+
+    _, _, part_dir = _autopilot_part(tmp_path, monkeypatch)
+    episode = tmp_path / "demo.yaml"
+    episode.write_text("title: Demo\nepisode: 1\nparts:\n  - voice.wav\n", encoding="utf-8")
+    plan = json.loads((part_dir / "plan.json").read_text(encoding="utf-8"))
+    for profile, start in [("default", .4), ("broadcast", .1)]:
+        archive = suggestion_archive_path(part_dir, profile, plan["source"]["sha256"])
+        archive.parent.mkdir(exist_ok=True)
+        archive.write_text(json.dumps({"suggestions": [{
+            "start": start, "end": start + .1, "reason": profile,
+            "valid": True, "consensus": "approved", "reviews": [
+                {"provider": provider, "decision": "approve", "reason": "checked"}
+                for provider in ("claude", "codex", "antigravity")
+            ],
+        }]}), encoding="utf-8")
+    run_mod.run_episode(
+        episode, AppConfig(autopilot=AutopilotConfig(mode="full")),
+        profile_name="broadcast", profile_config_path=None, model_size="small",
+        out_dir=tmp_path / "out", skip=sorted(AUTOPILOT_SKIP | {"assemble"}),
+    )
+    saved = json.loads((part_dir / "plan.json").read_text(encoding="utf-8"))
+    cuts = [item for item in saved["items"] if item["kind"] == "cut"]
+    assert len(cuts) == 1
+    assert cuts[0]["reason"] == "broadcast"
+    assert cuts[0]["enabled"] is True
+
+
 def test_autopilot_stage_is_skipped_when_the_mode_is_off(tmp_path: Path, monkeypatch):
     source, parts_dir, part_dir = _autopilot_part(tmp_path, monkeypatch)
     report = _run_autopilot_stage(source, parts_dir, "off")
@@ -740,3 +770,20 @@ def test_autopilot_stage_runs_then_caches_on_rerun(tmp_path: Path, monkeypatch):
 
     again = _run_autopilot_stage(source, parts_dir, "assist")
     assert {s.name: s.status for s in again.stages}["autopilot"] == "cached"
+
+
+def test_new_ai_archive_invalidates_autopilot_cache(tmp_path, monkeypatch):
+    from podcast_autopilot.autopilot import suggestion_archive_path
+
+    source, parts_dir, part_dir = _autopilot_part(tmp_path, monkeypatch)
+    _run_autopilot_stage(source, parts_dir, "review")
+    cached = _run_autopilot_stage(source, parts_dir, "review")
+    assert {stage.name: stage.status for stage in cached.stages}["autopilot"] == "cached"
+    plan = json.loads((part_dir / "plan.json").read_text(encoding="utf-8"))
+    archive = suggestion_archive_path(part_dir, "default", plan["source"]["sha256"])
+    archive.parent.mkdir(exist_ok=True)
+    archive.write_text(json.dumps({"suggestions": [{"start": .1, "end": .2, "reason": "new review", "valid": True}]}), encoding="utf-8")
+    rerun = _run_autopilot_stage(source, parts_dir, "review")
+    assert {stage.name: stage.status for stage in rerun.stages}["autopilot"] == "ran"
+    record = json.loads((part_dir / "autopilot.json").read_text(encoding="utf-8"))
+    assert any(decision["reason"] == "new review" for decision in record["decisions"])

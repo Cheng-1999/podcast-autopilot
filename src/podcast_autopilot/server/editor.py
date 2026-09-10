@@ -9,6 +9,7 @@ import re
 import math
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Query
 from fastapi.responses import FileResponse
@@ -17,7 +18,7 @@ from starlette.background import BackgroundTask
 
 from .. import autopilot as autopilot_mod
 from ..apply import apply_plan
-from ..audit import audit_plan
+from ..audit import audit_plan, sha256_of_file
 from ..cli import _resolve_profile_config_path
 from ..config import AISuggestConfigError, AutopilotConfigError, load_config
 from ..ffmpeg import run_ffmpeg
@@ -40,12 +41,12 @@ class SplicePreviewRequest(BaseModel):
     cut_id: str | None = None
     start: float | None = None
     end: float | None = None
-    pre_roll_s: float = 1.5
-    post_roll_s: float = 1.5
-    mode: str = "cut"
-    crossfade_ms: int | None = None
-    crossfade_curve: str = "tri"
-    items: list[PlanItem] | None = None
+    pre_roll_s: float = Field(default=1.5, ge=0.1, le=10, allow_inf_nan=False)
+    post_roll_s: float = Field(default=1.5, ge=0.1, le=10, allow_inf_nan=False)
+    mode: Literal["cut", "original"] = "cut"
+    crossfade_ms: int | None = Field(default=None, ge=0)
+    crossfade_curve: Literal["tri", "qsin", "esin", "log", "hsin"] = "tri"
+    items: list[PlanItem] | None = Field(default=None, max_length=20000)
 
 
 class AutopilotRequest(BaseModel):
@@ -331,6 +332,8 @@ def preview_splice(episode_id: str, part_id: str, body: SplicePreviewRequest, re
     plan, current_rev = _read(path)
     if body.revision != current_rev:
         raise HTTPException(409, "The plan changed in another session. Reload before auditioning; your draft has not been saved.")
+    if sha256_of_file(audio) != plan.source.sha256:
+        raise HTTPException(409, "Source audio changed since this plan was created; review the source before auditioning")
 
     if body.cut_id:
         items = body.items if body.items is not None else plan.items
@@ -348,8 +351,8 @@ def preview_splice(episode_id: str, part_id: str, body: SplicePreviewRequest, re
     if start < 0 or end > plan.source.duration or end < start:
         raise HTTPException(422, f"Range [{start}, {end}] is out of bounds [0, {plan.source.duration}]")
 
-    pre_roll = max(0.1, min(10.0, float(body.pre_roll_s)))
-    post_roll = max(0.1, min(10.0, float(body.post_roll_s)))
+    pre_roll = body.pre_roll_s
+    post_roll = body.post_roll_s
     window_start = max(0.0, start - pre_roll)
     window_end = min(plan.source.duration, end + post_roll)
 
@@ -400,7 +403,7 @@ def preview_splice(episode_id: str, part_id: str, body: SplicePreviewRequest, re
                 xf_ms = body.crossfade_ms if body.crossfade_ms is not None else plan.render.crossfade_ms
                 xf_s = xf_ms / 1000.0
                 d = max(0.001, min(xf_s, left_dur / 2, right_dur / 2))
-                curve = body.crossfade_curve if body.crossfade_curve in {"tri", "qsin", "esin", "log", "hsin"} else getattr(plan.render, "crossfade_curve", "tri")
+                curve = body.crossfade_curve
                 if xf_ms == 0:
                     filtergraph = (
                         f"[0:a]atrim=start={window_start:.6f}:end={start:.6f},asetpts=PTS-STARTPTS[left];"

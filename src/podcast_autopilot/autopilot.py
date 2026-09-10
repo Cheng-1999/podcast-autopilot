@@ -139,7 +139,7 @@ def _ai_index(item_id: str) -> int:
 
 def _merge_ai_suggestions(
     items: list[PlanItem], suggestions: list[dict], duration: float, protected: list[PlanItem]
-) -> tuple[list[PlanItem], dict[str, tuple[str | None, list]]]:
+) -> tuple[list[PlanItem], dict[str, tuple[str | None, list]], list[dict]]:
     """Fold archived suggestions into the item list as disabled `cut` items.
 
     A suggestion matching an existing cut within MATCH_TOLERANCE_S is not
@@ -156,6 +156,7 @@ def _merge_ai_suggestions(
     inside a region they explicitly marked as untouchable, and buy nothing.
     """
     reviewed: dict[str, tuple[str | None, list]] = {}
+    rejected: list[dict] = []
     next_index = max((_ai_index(item.id) for item in items), default=0) + 1
     for suggestion in sorted(suggestions, key=lambda s: (_number(s.get("start")), _number(s.get("end")))):
         if not suggestion.get("valid", False):
@@ -167,6 +168,13 @@ def _merge_ai_suggestions(
         if consensus not in ("approved", "disputed", "incomplete"):
             consensus = None
         reviews = suggestion.get("reviews") if isinstance(suggestion.get("reviews"), list) else []
+        def reject(rule: str) -> None:
+            rejected.append({
+                "item_id": None, "kind": "cut", "start": start, "end": end,
+                "reason": str(suggestion.get("reason") or "ai-suggested"),
+                "confidence": 0.5, "tier": "rejected", "rules": [rule],
+                "consensus": consensus, "reviews": reviews,
+            })
         existing = next(
             (
                 item
@@ -182,8 +190,10 @@ def _merge_ai_suggestions(
             reviewed[existing.id] = (consensus, reviews)
             continue
         if any(item.kind in ("cut", "fade") and item.start < end and item.end > start for item in items):
+            reject("overlaps an existing cut or fade")
             continue
         if any(region.start < end and region.end > start for region in protected):
+            reject("protected")
             continue
         new_item = PlanItem(
             id=f"ai-{next_index:04d}",
@@ -196,7 +206,27 @@ def _merge_ai_suggestions(
         next_index += 1
         items = sorted([*carve_for_cut(items, start, end), new_item], key=lambda item: item.start)
         reviewed[new_item.id] = (consensus, reviews)
-    return items, reviewed
+    return items, reviewed, rejected
+
+
+def _review_evidence_ok(reviews: list, unanimous: bool) -> bool:
+    """A cached consensus label cannot substitute for actual reviewer votes."""
+    votes = {}
+    for review in reviews:
+        if not isinstance(review, dict):
+            return False
+        provider = review.get("provider")
+        if not isinstance(provider, str) or provider not in ("claude", "codex", "antigravity") or provider in votes:
+            return False
+        decision = review.get("decision")
+        if decision not in ("approve", "abstain"):
+            return False
+        if not isinstance(review.get("reason"), str) or not review["reason"].strip():
+            return False
+        votes[provider] = decision
+    if unanimous:
+        return len(votes) == 3 and all(vote == "approve" for vote in votes.values())
+    return "approve" in votes.values()
 
 
 def _number(value: object) -> float:
@@ -269,7 +299,7 @@ def run_autopilot(
     digest = sha256_of_file(audio_path) if audio_path.is_file() else None
     suggestions = [s for s in (ai_suggestions or []) if isinstance(s, dict)]
     protected = [item for item in working.items if item.kind == "protect" and item.enabled]
-    items, reviewed = _merge_ai_suggestions(list(working.items), suggestions, duration, protected)
+    items, reviewed, rejected = _merge_ai_suggestions(list(working.items), suggestions, duration, protected)
 
     candidates: list[_Candidate] = []
     for item in items:
@@ -293,13 +323,21 @@ def run_autopilot(
         result = audit_plan(working.model_copy(update={"items": trial}), audio_path, source_sha256=digest)
         return [] if result.ok else result.errors
 
-    decisions: list[dict] = []
+    decisions: list[dict] = list(rejected)
     pending: list[tuple[_Candidate, list[str]]] = []
     for candidate in candidates:
         item = candidate.item
         if any(item.start < region.end and item.end > region.start for region in protected):
             decisions.append(_decision(candidate, "rejected", ["protected"]))
             continue
+        if candidate.source == "filler":
+            padded_start = max(0.0, item.start - config.filler_carve_padding_start_s)
+            padded_end = min(duration, item.end + config.filler_carve_padding_end_s)
+            if any(padded_start < region.end and padded_end > region.start for region in protected):
+                if item.enabled:
+                    raise AutopilotError(f"Enabled filler {item.id} has padding overlapping protected audio; review the edit or padding settings")
+                decisions.append(_decision(candidate, "rejected", ["protected: filler padding"]))
+                continue
         errors = audit_with(item.id)
         if errors:
             decisions.append(_decision(candidate, "rejected", [f"invalid: {errors[0]}"]))
@@ -311,8 +349,12 @@ def run_autopilot(
         rules: list[str] = []
         if candidate.source == "ai":
             label = candidate.consensus or "missing"
-            if candidate.consensus != "approved" and (policy.ai_require_unanimous or candidate.consensus == "disputed"):
+            if (candidate.consensus not in ("approved", "incomplete")
+                    or (policy.ai_require_unanimous and candidate.consensus != "approved")):
                 decisions.append(_decision(candidate, "review", [f"consensus {label} is not unanimous approval"]))
+                continue
+            if not _review_evidence_ok(candidate.reviews, policy.ai_require_unanimous):
+                decisions.append(_decision(candidate, "review", ["review evidence is missing, failed or not sufficient for policy"]))
                 continue
             span = item.end - item.start
             if span > policy.ai_max_cut_s:

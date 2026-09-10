@@ -34,6 +34,32 @@ def _config(**policy) -> AppConfig:
     return AppConfig(autopilot=AutopilotConfig(**policy))
 
 
+@pytest.mark.parametrize("unanimous", [True, False])
+@pytest.mark.parametrize("reviews", [
+    [],
+    [{"provider": "claude", "decision": "error", "reason": "timeout"}],
+    [{"provider": "claude", "decision": "abstain", "reason": "uncertain"}],
+    [{"provider": "claude", "decision": "approve", "reason": "ok"}] * 3,
+    [{"provider": "unknown", "decision": "approve", "reason": "ok"}],
+    [{"provider": "claude", "decision": "approve", "reason": "ok"}, {"provider": "codex", "decision": "unconfigured", "reason": "missing"}],
+])
+def test_untrusted_approved_label_never_overrides_bad_votes(part, unanimous, reviews):
+    audio, build = part
+    result = run_autopilot(build(), audio, _config(mode="full", ai_require_unanimous=unanimous),
+                           [_suggestion(60, 65, reviews=reviews)])
+    assert not any(item.enabled and item.kind == "cut" for item in result.plan.items)
+    assert result.record["decisions"][0]["tier"] == "review"
+
+
+def test_single_approval_is_not_unanimous(part):
+    audio, build = part
+    suggestions = [_suggestion(60, 65, reviews=[{"provider": "claude", "decision": "approve", "reason": "ok"}])]
+    strict = run_autopilot(build(), audio, _config(mode="full"), suggestions)
+    assert strict.record["decisions"][0]["tier"] == "review"
+    relaxed = run_autopilot(build(), audio, _config(mode="full", ai_require_unanimous=False), suggestions)
+    assert relaxed.record["decisions"][0]["tier"] == "auto"
+
+
 def _suggestion(start, end, *, reason="off-topic tangent", consensus="approved", valid=True, reviews=None):
     return {
         "start": start,
@@ -42,7 +68,7 @@ def _suggestion(start, end, *, reason="off-topic tangent", consensus="approved",
         "valid": valid,
         "errors": [],
         "consensus": consensus,
-        "reviews": reviews if reviews is not None else [{"provider": "claude", "decision": "approve", "reason": "ok"}],
+        "reviews": reviews if reviews is not None else [{"provider": provider, "decision": "approve", "reason": "ok"} for provider in ("claude", "codex", "antigravity")],
     }
 
 
@@ -87,6 +113,37 @@ def _filler(item_id, start, end, confidence=0.91, enabled=False):
 def _repeat(item_id, start, end, similarity=0.9, enabled=False):
     return PlanItem(id=item_id, kind="repeat", start=start, end=end,
                     reason=f"repeat:{similarity:.2f}", enabled=enabled, confidence=similarity)
+
+
+@pytest.mark.parametrize("start,end,pad_start,pad_end", [(2, 2.2, .15, 0), (.7, 1, 0, .15)])
+def test_filler_padding_cannot_reach_protected_audio(part, start, end, pad_start, pad_end):
+    audio, build = part
+    plan = build([_filler("f", start, end), PlanItem(id="p", kind="protect", start=1, end=2)])
+    config = _config(mode="assist")
+    config.filler_carve_padding_start_s = pad_start
+    config.filler_carve_padding_end_s = pad_end
+    result = run_autopilot(plan, audio, config)
+    assert _tiers(result.record)["f"] == "rejected"
+    assert _rules(result.record, "f") == ["protected: filler padding"]
+    assert next(item for item in result.plan.items if item.id == "f").enabled is False
+
+
+def test_repeat_does_not_inherit_filler_padding(part):
+    audio, build = part
+    plan = build([_repeat("r", 2, 2.2), PlanItem(id="p", kind="protect", start=1, end=2)])
+    config = _config(mode="assist")
+    config.filler_carve_padding_start_s = .15
+    assert _tiers(run_autopilot(plan, audio, config).record)["r"] == "auto"
+
+
+def test_existing_enabled_padding_conflict_is_not_silently_disabled(part):
+    audio, build = part
+    plan = build([_filler("f", 2, 2.2, enabled=True), PlanItem(id="p", kind="protect", start=1, end=2)])
+    config = _config(mode="assist")
+    config.filler_carve_padding_start_s = .15
+    with pytest.raises(AutopilotError, match="padding overlapping protected"):
+        run_autopilot(plan, audio, config)
+    assert next(item for item in plan.items if item.id == "f").enabled is True
 
 
 # --- modes ------------------------------------------------------------------
@@ -157,6 +214,22 @@ def test_ai_suggestion_inside_a_protected_region_is_never_added(part):
     assert [item.id for item in result.plan.items if item.kind == "cut"] == ["ai-0001"]
     assert next(item for item in result.plan.items if item.id == "ai-0001").start == 60.0
     assert any(item.id == "filler-0001" for item in result.plan.items)
+    rejected = [decision for decision in result.record["decisions"] if decision["item_id"] is None]
+    assert len(rejected) == 1
+    assert rejected[0]["start"] == 9.5
+    assert rejected[0]["tier"] == "rejected"
+    assert rejected[0]["rules"] == ["protected"]
+
+
+def test_overlapping_ai_candidate_is_recorded_without_changing_plan(part):
+    audio, build = part
+    plan = build(cuts=[(10, 11, True, "human cut")])
+    result = run_autopilot(plan, audio, _config(mode="full"), [_suggestion(10.5, 11.5)])
+    assert result.plan.items == plan.items
+    rejected = [decision for decision in result.record["decisions"] if decision["item_id"] is None]
+    assert len(rejected) == 1
+    assert rejected[0]["rules"] == ["overlaps an existing cut or fade"]
+    assert result.record["summary"]["rejected"] == 1
 
 
 def test_candidate_that_alone_breaks_the_budget_is_rejected_as_invalid(part):

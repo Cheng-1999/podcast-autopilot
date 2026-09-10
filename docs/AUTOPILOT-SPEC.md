@@ -39,7 +39,7 @@ autopilot:
   filler_min_probability: 0.85 # filler proposal auto-enabled at/above this word probability
   repeat_min_similarity: 0.85  # repeat proposal auto-enabled at/above this similarity
   ai_max_cut_s: 20.0           # AI cut longer than this never auto-enables
-  ai_require_unanimous: true   # AI cut auto-enables only when review consensus == "approved"
+  ai_require_unanimous: true   # requires approved consensus AND three distinct approving reviewer votes
 ```
 
 Validation (raise `config.AISuggestConfigError`-style `AutopilotConfigError(ValueError)`):
@@ -70,7 +70,12 @@ positive finite. A missing block means defaults (mode `review`). Document the bl
    - pause cuts (`kind == "cut"` and reason starts with `pause `) are NOT candidates: they are
      already deterministic enabled cuts from `plan-pauses`. Do not list them in decisions.
 5. Threshold: below the kind's threshold → `review` with rule `confidence X < threshold Y`.
-   AI: consensus not approved (or `ai_require_unanimous` false and consensus disputed) → `review`;
+   AI: strict mode requires approved consensus plus distinct Claude, Codex and
+   Antigravity approvals with nonempty reasons. Relaxed mode still requires an
+   approved/incomplete consensus and at least one approval; failed, unconfigured,
+   rejecting, duplicate, unknown or malformed reviewer entries force `review`.
+   Missing votes cannot be replaced by a cached `approved` label. Provider labels
+   remain configuration claims, not independently verified vendor identities.
    duration > `ai_max_cut_s` → `review`.
 6. Mode gate: mode `review` → everything that survived is `review` (rule `mode review`).
    AI candidates in `assist` → `review` (rule `mode assist keeps AI cuts for human review`).

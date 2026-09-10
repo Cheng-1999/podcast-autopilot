@@ -493,7 +493,16 @@ def run_part(
         _emit(progress, stage, report.stem, "skipped")
     else:
         key = _hash_files(clean_wav, transcript_path) if clean_wav.is_file() and transcript_path.is_file() else "missing"
-        # Same key as plan-fillers/plan-repeats -- autopilot reads their output
+        # Review generations and profile selection are inputs too; otherwise
+        # a cached run ignores newly requested AI proposals indefinitely.
+        archive_digest = "missing"
+        if clean_wav.is_file() and transcript_path.is_file() and plan_path.is_file():
+            current_plan = plan_mod.load_plan(plan_path)
+            archive = autopilot_mod.suggestion_archive_path(part_dir, profile_name, current_plan.source.sha256)
+            if archive.is_file():
+                archive_digest = _hash_files(archive)
+        key = hashlib.sha256(f"{key}:{profile_name}:{archive_digest}".encode()).hexdigest()
+        # Like plan-fillers/plan-repeats, autopilot reads their output
         # out of plan.json, so plan.json cannot be part of its own cache key;
         # `proposals_reran` covers the case where they just rewrote it.
         if dry_run:
@@ -649,7 +658,7 @@ def run_episode(
         source = assemble_mod._resolve(part, base_dir)
         part_report = run_part(
             source, parts_dir, config, profile_sha, model_size, skip_set, force, dry_run,
-            progress=progress, should_cancel=should_cancel,
+            progress=progress, should_cancel=should_cancel, profile_name=profile_name,
         )
         report.parts.append(part_report)
         edited_parts.append(part_report.edited_wav or source)

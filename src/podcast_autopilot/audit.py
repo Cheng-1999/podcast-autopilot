@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,6 +22,9 @@ ALLOWED_CROSSFADE_CURVES = {"tri", "qsin", "esin", "log", "hsin"}
 # an enabled "filler" -- both are rendered as a cut by apply.py once a human
 # turns them on, so both must be charged against the removal budget.
 PARTITION_KINDS = {"keep", "cut", "fade"}
+
+# A pre-computed digest handed to audit_plan must look like one; see audit_plan.
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 # Kinds that nest proposals inside a keep span (see comment above); the
 # containment and same-kind-overlap checks below run once per kind here.
@@ -67,20 +71,25 @@ def _effective_keep_spans(plan: EditPlan) -> list[tuple[float, float]]:
     return spans
 
 
-def audit_plan(plan: EditPlan, audio_path: Path, source_sha256: str | None = None) -> AuditResult:
+def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = None) -> AuditResult:
     """Fail-closed validation of an edit plan against the audio file on disk.
 
     Any single problem (bad hash, unknown kind, out-of-range item, overlap,
     unsorted items) makes the whole plan unusable: ok=False and no partial
     coverage numbers.
 
-    `source_sha256` must be the digest of `audio_path` itself; it only exists
-    so a caller that audits the same file many times in a row (autopilot.py
-    runs one audit per candidate edit) does not re-read a gigabyte of WAV for
-    every one of them. Omit it and the digest is measured here, as always.
+    `source_sha256` is keyword-only and must be the digest of `audio_path`
+    itself; it only exists so a caller that audits the same file many times in
+    a row (autopilot.py runs one audit per candidate edit) does not re-read a
+    gigabyte of WAV for every one of them. Anything that is not a 64-character
+    lowercase hex digest is a caller bug, not a plan problem, so it raises
+    instead of silently turning the only integrity check in the system into a
+    no-op. Omit it and the digest is measured here, as always.
     """
     errors: list[str] = []
     audio_path = Path(audio_path)
+    if source_sha256 is not None and not _SHA256.fullmatch(source_sha256 if isinstance(source_sha256, str) else ""):
+        raise ValueError("source_sha256 must be a 64-character lowercase hex digest of audio_path")
 
     if not audio_path.is_file():
         return AuditResult(ok=False, errors=[f"source audio not found: {audio_path}"])
