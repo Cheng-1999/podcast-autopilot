@@ -34,7 +34,15 @@ from .. import plan as plan_mod
 from .. import probe as probe_mod
 from .. import qc as qc_mod
 from .. import run as run_mod
-from ..config import AISuggestConfigError, DEFAULT_MODELS_DIR, FFmpegNotFoundError, load_config, resolve_ffmpeg_binaries
+from ..config import (
+    AISuggestConfigError,
+    AutopilotConfigError,
+    DEFAULT_MODELS_DIR,
+    FFmpegNotFoundError,
+    SpliceConfigError,
+    load_config,
+    resolve_ffmpeg_binaries,
+)
 from . import episodes as episodes_mod
 from . import media as media_mod
 from .jobs import EpisodeBusyError, EpisodeDeletingError, Job, JobManager
@@ -333,8 +341,8 @@ def run_episode(episode_id: str, body: RunRequest, request: Request) -> dict:
     profile_config_path = cli_mod._resolve_profile_config_path(body.profile, base_dir=project_root)
     try:
         config = load_config(profile_config_path)
-    except AISuggestConfigError as exc:
-        raise HTTPException(400, f"invalid ai_suggest config for profile {body.profile!r}: {exc}")
+    except (AISuggestConfigError, AutopilotConfigError, SpliceConfigError) as exc:
+        raise HTTPException(400, f"invalid config for profile {body.profile!r}: {exc}")
     model_size = body.model or config.whisper_model_size
 
     try:
@@ -681,8 +689,8 @@ def ai_suggest_cuts(episode_id: str, part_id: str, body: AISuggestRequest, reque
     profile_config_path = cli_mod._resolve_profile_config_path(body.profile, base_dir=project_root)
     try:
         config = load_config(profile_config_path)
-    except AISuggestConfigError as exc:
-        raise HTTPException(400, f"invalid ai_suggest config for profile {body.profile!r}: {exc}")
+    except (AISuggestConfigError, AutopilotConfigError, SpliceConfigError) as exc:
+        raise HTTPException(400, f"invalid config for profile {body.profile!r}: {exc}")
     if not config.ai_suggest_command:
         raise HTTPException(400, "ai_suggest is not configured for this profile; set ai_suggest.command")
 
@@ -755,7 +763,7 @@ def ai_suggest_status(request: Request, profile: str = "default") -> dict:
 
     try:
         config = load_config(profile_config_path)
-    except AISuggestConfigError as exc:
+    except (AISuggestConfigError, AutopilotConfigError, SpliceConfigError) as exc:
         return {
             "profile": profile,
             "profile_config_found": profile_config_path is not None,
@@ -926,6 +934,46 @@ def get_part_qc(
         from ..export_freshness import check_export_receipt
         result["render_receipt"] = check_export_receipt(part_dir, part_id, source_hash)
     return result
+
+
+# --- splice joins -----------------------------------------------------------
+
+
+@router.get("/episodes/{episode_id}/parts/{part_id}/joins")
+def get_part_joins(episode_id: str, part_id: str, request: Request) -> dict:
+    """The joins the last render recorded, with their measured scores.
+
+    Read-only and deliberately not `@exclusive_edit`, like the QC endpoint:
+    the editor's QC tab fetches it on mount and must not block a running job.
+    Source of truth is `receipt.json`, so what this returns is what was
+    actually rendered and measured, never a fresh analysis of the draft --
+    use `POST .../editor/joins` for that.
+    """
+    project_root = _project_root(request)
+    ref = _ref_or_404(project_root, episode_id)
+    part_dir = _part_dir_or_404(project_root, episode_id, ref, part_id)
+    receipt_path = part_dir / "receipt.json"
+    if not receipt_path.is_file() or receipt_path.is_symlink():
+        raise HTTPException(404, "No render receipt for this part yet; render it before reading its joins")
+    try:
+        if receipt_path.stat().st_size > 8_000_000:
+            raise HTTPException(422, "Receipt is too large to read")
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except HTTPException:
+        raise
+    except (OSError, ValueError):
+        raise HTTPException(422, "Receipt cannot be read") from None
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("joins"), list):
+        raise HTTPException(404, "The last render of this part recorded no joins")
+    joins = [entry for entry in receipt["joins"] if isinstance(entry, dict)]
+    splice = receipt.get("splice") if isinstance(receipt.get("splice"), dict) else {}
+    return {
+        "joins": joins,
+        "splice": splice,
+        "listen": [entry.get("cut_id") for entry in joins
+                   if entry.get("flags") or (isinstance(entry.get("score"), (int, float)) and entry["score"] < 0.6)],
+        "created": receipt.get("created"),
+    }
 
 
 # --- clips ------------------------------------------------------------------

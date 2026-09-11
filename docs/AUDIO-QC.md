@@ -21,6 +21,35 @@ Audio compliance and export freshness are separate results: good-sounding old
 audio is still stale. Receipts are local, unsigned evidence, not tamper-proof
 certification or a check of unsaved browser changes.
 
+## Join quality (splice engine)
+
+`podcast_autopilot.splice.measure_joins` scores every join the render produced,
+on the rendered file, in a window around the join -- never the whole export.
+Per join it measures RMS over the 50 ms before and after the join, the peak
+first difference within 1 ms of the join sample (a click), and speech energy in
+the final 10 ms on either side. Each finding is a flag, and
+`score = 1 - penalties` clamped to [0, 1]:
+
+| flag | meaning | penalty |
+|---|---|---|
+| `level_jump` | the two sides differ by more than `splice.level_jump_db` (6 dB by default) | 0.45 |
+| `click` | a first-difference spike at the join that the surrounding window does not have | 0.45 |
+| `speech_at_boundary` | speech energy runs right up to both sides: no pause at the join | 0.2 |
+| `gap_too_short` | `room_tone: off` left a pause below `splice.gap_min_ms` | 0.15 |
+
+Scores and flags are written to the part receipt (`receipt.json`, keys `joins`
+and `splice`; the receipt schema id is unchanged and both keys are additive) and
+served by `GET /api/episodes/<ep>/parts/<part>/joins`. A join with any flag or a
+score below 0.6 is listed as "listen" there and by
+`python -m podcast_autopilot joins <episode.yaml>`; the run report adds one
+`Joins: <n> spliced, mean score <x>, <n> flagged` line per part.
+
+A score is evidence about *this* render, measured with the same thresholds that
+produced the edit, not a claim about perceived quality: a 1.0 join can still be
+editorially wrong, and a flagged join can be exactly what the human wanted.
+Joins are also not comparable across profiles -- `splice.config_hash` in the
+receipt identifies the policy the scores were measured under.
+
 ## Unknown is not a pass
 
 - Silent audio can legitimately produce `-inf` loudness and peak values. The
@@ -58,7 +87,8 @@ sample peaks and DC offsets per channel. Empty/truncated files fail. Unsupported
 float/compressed formats leave this scan unavailable and cannot pass the current
 complete QC check. It does not replace oversampled true-peak measurement.
 
-Run `python -m pytest tests/test_qc.py tests/test_qc_real.py tests/test_qc_limits.py tests/test_pcm_qc.py -q` with the project
-environment. Current tests establish parsing/serialization and measured tone
-peak accuracy, not complete podcast quality, duration/channel integrity, join
-quality, or perceptual clipping detection.
+Run `python -m pytest tests/test_qc.py tests/test_qc_real.py tests/test_qc_limits.py tests/test_pcm_qc.py tests/test_splice.py tests/test_splice_api.py -q`
+with the project environment. Current tests establish parsing/serialization,
+measured tone peak accuracy and the splice engine's refinement, flags and
+scores against synthetic PCM, not complete podcast quality, duration/channel
+integrity, or perceptual clipping detection.

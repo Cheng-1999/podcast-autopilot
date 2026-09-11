@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from podcast_autopilot.plan import (
+    OPTIONAL_ITEM_FIELDS,
     SCHEMA_ID,
     EditPlan,
     load_plan,
@@ -60,7 +61,9 @@ def _legacy_plan(tmp_path: Path, curve: str | None = None) -> Path:
     })
     document = plan.model_dump(by_alias=True, mode="json")
     for item in document["items"]:
-        for key in ("gain_db", "fade_in_s", "fade_out_s", "confidence"):
+        # Every optional item field the writer strips, so this fixture stays
+        # the shape a real plan.json has as new optional fields are added.
+        for key in OPTIONAL_ITEM_FIELDS:
             item.pop(key, None)
     if curve is None:
         document["render"].pop("crossfade_curve")

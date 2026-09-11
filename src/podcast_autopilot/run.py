@@ -122,6 +122,9 @@ class PartReport:
     stages: list[StageOutcome] = field(default_factory=list)
     seconds_removed: float = 0.0
     disabled_filler_proposals: list[dict] = field(default_factory=list)
+    # Splice engine report for this part's render, read back from receipt.json
+    # so a cached apply stage still reports the joins it produced.
+    joins: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -608,18 +611,47 @@ def run_part(
             _emit(progress, stage, report.stem, "started")
             t0 = time.monotonic()
             loaded_plan = plan_mod.load_plan(plan_path)
-            nested_output = apply_mod.apply_plan(loaded_plan, clean_wav, part_dir, config)
+            transcript_data = None
+            transcript_file = part_dir / "transcript.json"
+            if transcript_file.is_file():
+                try:
+                    transcript_data = transcribe_mod.load_transcript(transcript_file)
+                except (OSError, ValueError):
+                    # The word guard is an optimisation of the silence
+                    # detector, not a precondition: an unreadable transcript
+                    # degrades the splice to detector-only, it never fails
+                    # the render.
+                    transcript_data = None
+            nested_output, joins = apply_mod.apply_plan_with_joins(
+                loaded_plan, clean_wav, part_dir, config, transcript=transcript_data
+            )
             if nested_output != edited_wav:
                 shutil.move(str(nested_output), str(edited_wav))
                 shutil.rmtree(nested_output.parent, ignore_errors=True)
-            receipts_mod.write_receipt(loaded_plan, clean_wav, plan_path, edited_wav, part_dir, config)
+            receipts_mod.write_receipt(
+                loaded_plan, clean_wav, plan_path, edited_wav, part_dir, config,
+                joins=joins if joins else None,
+            )
             _record(cache, stage, key, profile_sha)
             _save_cache(cache_path, cache)
             elapsed = time.monotonic() - t0
             report.stages.append(StageOutcome(stage, "ran", elapsed))
             _emit(progress, stage, report.stem, "finished", elapsed)
 
+    report.joins = _receipt_joins(receipt_path)
     return report
+
+
+def _receipt_joins(receipt_path: Path) -> list[dict]:
+    """The joins recorded by the last render of this part, or none."""
+    try:
+        if not receipt_path.is_file() or receipt_path.stat().st_size > 8_000_000:
+            return []
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    joins = data.get("joins") if isinstance(data, dict) else None
+    return [entry for entry in joins if isinstance(entry, dict)] if isinstance(joins, list) else []
 
 
 def _assemble_manifest_for(manifest: assemble_mod.EpisodeManifest, edited_parts: list[Path]) -> assemble_mod.EpisodeManifest:
@@ -778,6 +810,14 @@ def _fmt_loudness(info: dict | None) -> str:
     return f"{lufs:.1f} LUFS / {tp:.1f} dBTP"
 
 
+def _fmt_joins(joins: list[dict]) -> str:
+    """`<count> joins, mean score <x>, <n> flagged` for the run report."""
+    scores = [float(join["score"]) for join in joins if isinstance(join.get("score"), (int, float))]
+    flagged = sum(1 for join in joins if join.get("flags"))
+    mean = f"{sum(scores) / len(scores):.2f}" if scores else "n/a"
+    return f"{len(joins)} spliced, mean score {mean}, {flagged} flagged"
+
+
 def write_run_report(report: RunReport, path: Path) -> Path:
     lines: list[str] = []
     lines.append(f"# Run Report: {report.episode_yaml.stem}")
@@ -797,6 +837,8 @@ def write_run_report(report: RunReport, path: Path) -> Path:
         lines.append(f"- Loudness before clean: {_fmt_loudness(part.probe_before)}")
         lines.append(f"- Loudness after clean: {_fmt_loudness(part.loudness_after_clean)}")
         lines.append(f"- Seconds removed (pauses + enabled fillers): {part.seconds_removed:.2f}s")
+        if part.joins:
+            lines.append(f"- Joins: {_fmt_joins(part.joins)}")
         if part.transcript_path:
             lines.append(f"- Transcript: `{part.transcript_path}`")
         if part.plan_path:

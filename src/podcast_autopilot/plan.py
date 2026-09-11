@@ -31,6 +31,24 @@ class ProfileInfo(BaseModel):
     max_removed_fraction: float = 0.25
 
 
+class SpliceOverride(BaseModel):
+    """Per-item override of the profile's `splice:` policy.
+
+    Every field is optional and means "use the profile value"; `extra=forbid`
+    so a typo in the editor is a 422 instead of a setting that silently does
+    nothing. Ranges are validated by audit.py, next to every other plan
+    range check, not here -- a plan.json on disk must still *load* so the
+    editor can show and repair it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    snap: bool | None = None
+    gap_ms: float | None = None
+    crossfade_ms: float | None = None
+    breath: str | None = None
+
+
 class PlanItem(BaseModel):
     """One edit-plan entry.
 
@@ -53,6 +71,9 @@ class PlanItem(BaseModel):
     # stripped when None, exactly like gain_db: plans written before this field
     # existed stay byte-identical and still load.
     confidence: float | None = None
+    # Render-time splice policy for the join this item creates (splice.py).
+    # Stripped when None for the same byte-identity reason as the fields above.
+    splice: SpliceOverride | None = None
 
 
 class RenderSettings(BaseModel):
@@ -89,6 +110,29 @@ def load_plan(path: Path) -> EditPlan:
     return EditPlan.model_validate(data)
 
 
+OPTIONAL_ITEM_FIELDS = ("gain_db", "fade_in_s", "fade_out_s", "confidence", "splice")
+
+
+def strip_optional_item_fields(item: dict) -> dict:
+    """Drop item fields that are None, in place.
+
+    A plan written before one of these fields existed must survive a
+    load-and-save byte-identically, or every project on disk silently
+    invalidates its editor revision and its render cache.
+    """
+    for key in OPTIONAL_ITEM_FIELDS:
+        if item.get(key) is None:
+            item.pop(key, None)
+    # A splice override carrying only None fields is the same as no override.
+    override = item.get("splice")
+    if isinstance(override, dict):
+        for key in [key for key, value in override.items() if value is None]:
+            override.pop(key)
+        if not override:
+            item.pop("splice", None)
+    return item
+
+
 def plan_document(plan: EditPlan) -> dict:
     """The canonical on-disk JSON shape of a plan.
 
@@ -99,9 +143,7 @@ def plan_document(plan: EditPlan) -> dict:
     """
     data = plan.model_dump(by_alias=True, mode="json")
     for item in data.get("items", []):
-        for key in ("gain_db", "fade_in_s", "fade_out_s", "confidence"):
-            if item.get(key) is None:
-                item.pop(key, None)
+        strip_optional_item_fields(item)
     render = data.get("render")
     if isinstance(render, dict) and render.get("crossfade_curve") == DEFAULT_CROSSFADE_CURVE:
         render.pop("crossfade_curve", None)

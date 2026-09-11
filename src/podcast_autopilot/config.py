@@ -35,7 +35,17 @@ class AutopilotConfigError(ValueError):
     """
 
 
+class SpliceConfigError(ValueError):
+    """Raised when a profile's `splice:` block is malformed.
+
+    Fail closed like the autopilot block: a typo in a snap window or a gap
+    target silently widening every cut is worse than refusing to run.
+    """
+
+
 AUTOPILOT_MODES = ("off", "review", "assist", "full")
+SPLICE_BREATH_MODES = ("keep_one", "keep_left", "keep_right", "ignore")
+SPLICE_ROOM_TONE_MODES = ("auto", "off")
 
 
 @dataclass
@@ -67,12 +77,15 @@ class AppConfig:
     ai_suggest_timeout_s: float = 120.0
     ai_suggest_reviewers: dict[str, list[str] | str] = field(default_factory=dict)
     autopilot: "AutopilotConfig" = None  # type: ignore[assignment]
+    splice: "SpliceConfig" = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.pauses is None:
             self.pauses = PauseConfig()
         if self.autopilot is None:
             self.autopilot = AutopilotConfig()
+        if self.splice is None:
+            self.splice = SpliceConfig()
         if self.voice_chain is None:
             self.voice_chain = VoiceChainConfig(denoise_engine=self.denoise_engine)
         if self.clips is None:
@@ -93,6 +106,33 @@ class AutopilotConfig:
     repeat_min_similarity: float = 0.85
     ai_max_cut_s: float = 20.0
     ai_require_unanimous: bool = True
+
+
+@dataclass
+class SpliceConfig:
+    """Render-time policy for `splice.py`: how an approved cut is joined.
+
+    Every value is a policy, never a plan edit: the human's approved span is
+    still the source of truth and refinement may only extend a cut into
+    silence or a breath (see docs/SPLICE-EDITORIAL-SPEC.md, rules 1-8).
+    Defaults match that spec; a profile with no `splice:` block gets them
+    with `enabled: true`.
+    """
+
+    enabled: bool = True
+    snap_window_ms: float = 60.0
+    zero_cross_ms: float = 5.0
+    silence_db: float = -45.0
+    breath: str = "keep_one"
+    breath_max_ms: float = 500.0
+    gap_target_ms: float = 200.0
+    gap_min_ms: float = 60.0
+    gap_max_ms: float = 400.0
+    gap_filler_ms: float = 90.0
+    crossfade_silence_ms: float = 5.0
+    crossfade_speech_ms: float = 25.0
+    level_jump_db: float = 6.0
+    room_tone: str = "auto"
 
 
 @dataclass
@@ -227,6 +267,61 @@ def _load_autopilot_config(data: object) -> AutopilotConfig:
     )
 
 
+def _splice_number(data: dict, name: str, default: float) -> float:
+    """A `splice:` scalar: positive and finite, or the block is refused."""
+    try:
+        number = float(data.get(name, default))
+    except (TypeError, ValueError) as exc:
+        raise SpliceConfigError(f"splice.{name} must be a positive finite number") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise SpliceConfigError(f"splice.{name} must be a positive finite number; got {number}")
+    return number
+
+
+def _load_splice_config(data: object) -> SpliceConfig:
+    """Parse the profile's `splice:` block. A missing block means defaults."""
+    if data is None:
+        return SpliceConfig()
+    if not isinstance(data, dict):
+        raise SpliceConfigError(f"splice must be a mapping; got a {type(data).__name__}")
+    breath = data.get("breath", "keep_one")
+    if breath not in SPLICE_BREATH_MODES:
+        raise SpliceConfigError(f"splice.breath must be one of {list(SPLICE_BREATH_MODES)}; got {breath!r}")
+    room_tone = data.get("room_tone", "auto")
+    if room_tone not in SPLICE_ROOM_TONE_MODES:
+        raise SpliceConfigError(f"splice.room_tone must be one of {list(SPLICE_ROOM_TONE_MODES)}; got {room_tone!r}")
+    try:
+        silence_db = float(data.get("silence_db", -45.0))
+    except (TypeError, ValueError) as exc:
+        raise SpliceConfigError("splice.silence_db must be a finite number of dBFS") from exc
+    # silence_db is a dBFS threshold, so it is negative by nature and the
+    # "positive finite" rule above would reject every sane value.
+    if not math.isfinite(silence_db) or silence_db > 0:
+        raise SpliceConfigError(f"splice.silence_db must be a finite dBFS value at or below 0; got {silence_db}")
+    config = SpliceConfig(
+        enabled=bool(data.get("enabled", True)),
+        snap_window_ms=_splice_number(data, "snap_window_ms", 60.0),
+        zero_cross_ms=_splice_number(data, "zero_cross_ms", 5.0),
+        silence_db=silence_db,
+        breath=breath,
+        breath_max_ms=_splice_number(data, "breath_max_ms", 500.0),
+        gap_target_ms=_splice_number(data, "gap_target_ms", 200.0),
+        gap_min_ms=_splice_number(data, "gap_min_ms", 60.0),
+        gap_max_ms=_splice_number(data, "gap_max_ms", 400.0),
+        gap_filler_ms=_splice_number(data, "gap_filler_ms", 90.0),
+        crossfade_silence_ms=_splice_number(data, "crossfade_silence_ms", 5.0),
+        crossfade_speech_ms=_splice_number(data, "crossfade_speech_ms", 25.0),
+        level_jump_db=_splice_number(data, "level_jump_db", 6.0),
+        room_tone=room_tone,
+    )
+    if not (config.gap_min_ms <= config.gap_target_ms <= config.gap_max_ms):
+        raise SpliceConfigError(
+            "splice requires gap_min_ms <= gap_target_ms <= gap_max_ms; got "
+            f"{config.gap_min_ms}, {config.gap_target_ms}, {config.gap_max_ms}"
+        )
+    return config
+
+
 def load_config(config_path: Path | None = None) -> AppConfig:
     if config_path is None or not config_path.is_file():
         return AppConfig()
@@ -246,6 +341,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     denoise = data.get("denoise") or {}
     engine = str(denoise.get("engine", voice.get("denoise_engine", "auto")))
     autopilot = _load_autopilot_config(data.get("autopilot"))
+    splice = _load_splice_config(data.get("splice"))
     ai_suggest = data.get("ai_suggest") or {}
     if not isinstance(ai_suggest, dict):
         raise AISuggestConfigError(f"ai_suggest must be a mapping; got a {type(ai_suggest).__name__}")
@@ -285,6 +381,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         ai_suggest_timeout_s=ai_suggest_timeout_s,
         ai_suggest_reviewers=validated_reviewers,
         autopilot=autopilot,
+        splice=splice,
         clips=ClipsConfig(
             keywords=list(clips.get("keywords", [])),
             min_duration=float(clips.get("min_duration", 30.0)),

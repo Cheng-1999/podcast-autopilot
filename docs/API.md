@@ -33,6 +33,8 @@ When `web/dist` exists, all other non-API routes serve static assets with an SPA
   - [`POST /api/episodes/{id}/parts/{part}/editor/autopilot`](#post-apiepisodesidpartsparteditorautopilot)
   - [`GET /api/episodes/{id}/parts/{part}/editor/autopilot`](#get-apiepisodesidpartsparteditorautopilot)
   - [`PATCH /api/episodes/{id}/parts/{part}/editor/autopilot/declined`](#patch-apiepisodesidpartsparteditorautopilotdeclined)
+  - [`POST /api/episodes/{id}/parts/{part}/editor/joins`](#post-apiepisodesidpartsparteditorjoins)
+  - [`GET /api/episodes/{id}/parts/{part}/joins`](#get-apiepisodesidpartspartjoins)
   - [`GET /api/episodes/{id}/parts/{part}/transcript`](#get-apiepisodesidpartsparttranscript)
   - [`GET /api/episodes/{id}/parts/{part}/peaks`](#get-apiepisodesidpartspartpeaks)
 - [Clips](#clips)
@@ -851,6 +853,97 @@ The full updated `autopilot` record (same shape as `GET`).
 - `422 Unprocessable Entity`: an entry is neither a plan item id nor an `ai:<start>-<end>` range, or the list
   exceeds 20000 entries.
 - `500 Internal Server Error`: the record could not be written.
+
+---
+
+### `POST /api/episodes/{id}/parts/{part}/editor/joins`
+
+What the splice engine would do to this draft's enabled cuts, **without rendering anything**. Same gate as
+`preview`: the episode edit lock, a revision check and a full `audit_plan` pass, so join decisions can never be
+shown for a draft that would not render. `score` is always `null` here -- a score is measured on a rendered
+file (see `GET .../joins`).
+
+Boundaries are refined only into silence or a breath, never into a kept word (with a transcript), a protected
+region, or past `profile.max_removed_fraction`. `rules` explains every decision in order, and is meant to be
+shown to the human verbatim. See `docs/SPLICE-EDITORIAL-SPEC.md` and the `splice:` block in
+`profiles/default.example.yaml`.
+
+#### Request Body
+
+```json
+{ "revision": "<sha256 of the current plan.json>", "items": [ ...plan items... ], "render": { "crossfade_ms": 20 } }
+```
+
+#### Response (200 OK)
+
+```json
+{
+  "joins": [
+    {
+      "cut_id": "manual", "kind": "cut",
+      "requested": [2.25, 2.35], "refined": [2.01, 2.41],
+      "gap_ms": 200.0, "gap_source": "natural",
+      "crossfade_ms": 5.0, "curve": "tri",
+      "breath": "none_found",
+      "rules": ["start snapped -60 ms to silence", "end snapped +60 ms to silence",
+                "gap trimmed 180 ms toward the 200 ms target"],
+      "score": null, "flags": [],
+      "room_tone_start": null, "output_time": null
+    }
+  ],
+  "splice": { "enabled": true, "config_hash": "<sha256 of the effective splice policy>" }
+}
+```
+
+`kind` is `cut`, `filler` or `repeat`; `gap_source` is `natural`, `room_tone` or `none`; `breath` is
+`kept_left`, `kept_right`, `none_found` or `ignored`. `flags` are drawn from `level_jump`, `click`,
+`gap_too_short` and `speech_at_boundary`. An empty `joins` array means the plan has no enabled cut, or
+`splice.enabled` is false for the part's profile.
+
+#### Error Responses
+- `404 Not Found`: the part or its `plan.json`/clean audio is missing.
+- `409 Conflict`: `revision` is not the current plan revision, or the episode is busy.
+- `422 Unprocessable Entity`: duplicate item ids, a failed audit (the audit errors are returned), or the audio
+  could not be analyzed.
+- `400 Bad Request`: the part's profile has an invalid `splice:`, `autopilot:` or `ai_suggest:` block.
+
+---
+
+### `GET /api/episodes/{id}/parts/{part}/joins`
+
+The joins the **last render** recorded in `receipt.json`, with the scores measured on the rendered file.
+Read-only and lock-free, like the QC endpoint, so the QC tab can fetch it while a job runs. This is evidence
+about the export on disk, not an analysis of the current draft -- use `POST .../editor/joins` for that.
+
+#### Response (200 OK)
+
+```json
+{
+  "joins": [ { "...": "same shape as above, with score and flags filled in" } ],
+  "splice": { "enabled": true, "config_hash": "<sha256>" },
+  "listen": ["second"],
+  "created": "2026-09-11T00:00:00+00:00"
+}
+```
+
+`listen` lists the `cut_id`s a human should audition: any join with a flag or a score below 0.6.
+
+`POST .../editor/splice-preview` with `mode: "cut"` auditions the **refined** span, so A/B equals export, and
+returns the same decision in its response headers: `X-Splice-Refined-Start`, `X-Splice-Refined-End`,
+`X-Splice-Gap-Ms` and `X-Splice-Crossfade-Ms` (alongside the existing `X-Audition-*` headers). An explicit
+`crossfade_ms` in the request still wins over the splice engine's choice.
+
+The audition analyses the **whole draft**, not just the cut being auditioned, and then reports that one
+join: the removal budget is spent join by join in plan order and the room tone is the quietest window any
+join found, so a single-cut analysis would advertise an extension the export never makes.
+
+A malformed `splice:`, `autopilot:` or `ai_suggest:` block in the part's profile is a `400 Bad Request` on
+every editor endpoint that loads a profile -- `preview`, `joins`, `splice-preview` and `autopilot` -- never a 500.
+
+#### Error Responses
+- `404 Not Found`: the part is missing, there is no receipt yet, or the last render recorded no joins (a
+  render from before the splice engine, or with `splice.enabled: false`).
+- `422 Unprocessable Entity`: the receipt is unreadable or oversized.
 
 ---
 

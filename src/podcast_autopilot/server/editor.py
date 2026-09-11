@@ -17,12 +17,14 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from .. import autopilot as autopilot_mod
+from .. import splice as splice_mod
 from ..apply import apply_plan
 from ..audit import audit_plan, sha256_of_file
 from ..cli import _resolve_profile_config_path
-from ..config import AISuggestConfigError, AutopilotConfigError, load_config
+from ..config import AISuggestConfigError, AutopilotConfigError, SpliceConfigError, load_config
 from ..ffmpeg import run_ffmpeg
-from ..plan import EditPlan, PlanItem, RenderSettings, plan_document, save_plan_with_history
+from ..plan import EditPlan, PlanItem, RenderSettings, plan_document, save_plan_with_history, strip_optional_item_fields
+from ..transcribe import load_transcript
 from .edit_guard import exclusive_edit
 from .media import _is_safe_segment
 from .routes import _part_dir_or_404, _ref_or_404, _require_valid_profile_name, generate_ai_suggestions
@@ -117,16 +119,62 @@ def _candidate(path: Path, audio: Path, body: Draft):
 
 
 def _dump_items(items: list[PlanItem]) -> list[dict]:
-    data = [item.model_dump(mode="json") for item in items]
-    for item in data:
-        for key in ("gain_db", "fade_in_s", "fade_out_s", "confidence"):
-            if item.get(key) is None:
-                item.pop(key, None)
-    return data
+    return [strip_optional_item_fields(item.model_dump(mode="json")) for item in items]
 
 
 def _dump_plan(plan: EditPlan) -> dict:
     return plan_document(plan)
+
+
+def _profile_config(request: Request, profile: str):
+    """Load a profile, mapping every fail-closed config error to 400.
+
+    The splice block joins the AI and autopilot blocks here: a typo in a
+    profile must be a readable rejection, not a 500 from deep inside a render.
+    """
+    try:
+        return load_config(_resolve_profile_config_path(profile, base_dir=request.app.state.project_root))
+    except (AISuggestConfigError, AutopilotConfigError, SpliceConfigError) as exc:
+        raise HTTPException(400, f"invalid config for profile {profile!r}: {exc}") from None
+
+
+def _transcript_for(plan_path: Path) -> dict | None:
+    """The part's transcript, when there is a readable one.
+
+    The splice word guard (rule 1) is an refinement of the silence detector,
+    never a precondition: a missing or damaged transcript degrades the splice
+    to detector-only rather than failing the request.
+    """
+    path = plan_path.parent / "transcript.json"
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 64_000_000:
+        return None
+    try:
+        return load_transcript(path)
+    except (OSError, ValueError):
+        return None
+
+
+@router.post("/joins")
+@exclusive_edit
+def editor_joins(episode_id: str, part_id: str, body: Draft, request: Request):
+    """What the splice engine would do to this draft's cuts, without rendering.
+
+    Same gate as preview -- stale revision 409, failed audit 422 -- so the
+    inspector can never show join decisions for a draft that could not be
+    rendered. Scores are null: they are measured on a rendered file, and
+    nothing is rendered here.
+    """
+    path, audio = _paths(request, episode_id, part_id)
+    plan = _candidate(path, audio, body)
+    config = _profile_config(request, plan.profile.name)
+    try:
+        joins = splice_mod.analyze_joins(plan, audio, _transcript_for(path), config)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, f"Joins could not be analyzed: {exc}") from None
+    return {
+        "joins": [join.to_dict() for join in joins],
+        "splice": splice_mod.splice_receipt_block(config),
+    }
 
 
 @router.get("")
@@ -272,10 +320,7 @@ def run_autopilot_endpoint(episode_id: str, part_id: str, body: AutopilotRequest
 
     _require_valid_profile_name(body.profile)
     part_dir = path.parent
-    try:
-        config = load_config(_resolve_profile_config_path(body.profile, base_dir=request.app.state.project_root))
-    except (AISuggestConfigError, AutopilotConfigError) as exc:
-        raise HTTPException(400, f"invalid config for profile {body.profile!r}: {exc}")
+    config = _profile_config(request, body.profile)
     if config.autopilot.mode == "off":
         raise HTTPException(400, "autopilot is off for this profile; set autopilot.mode to review, assist or full")
 
@@ -351,7 +396,7 @@ def patch_autopilot_declined(episode_id: str, part_id: str, body: DeclinedReques
 def preview_editor(episode_id: str, part_id: str, body: Draft, request: Request):
     path, audio = _paths(request, episode_id, part_id)
     plan = _candidate(path, audio, body)
-    config = load_config(_resolve_profile_config_path(plan.profile.name, base_dir=request.app.state.project_root))
+    config = _profile_config(request, plan.profile.name)
     temporary = tempfile.TemporaryDirectory(prefix="podcast-preview-")
     try:
         rendered = apply_plan(plan, audio, Path(temporary.name), config)
@@ -363,6 +408,40 @@ def preview_editor(episode_id: str, part_id: str, body: Draft, request: Request)
         headers={"Cache-Control": "no-store"},
         background=BackgroundTask(temporary.cleanup),
     )
+
+
+def _preview_join(plan: EditPlan, audio: Path, plan_path: Path, config, body: "SplicePreviewRequest", start: float, end: float):
+    """The one `Join` the audition is about, analysed exactly like the export.
+
+    The item being auditioned is forced `enabled` for the analysis (a human
+    auditions a proposal *before* turning it on) and the rest of the draft is
+    kept, so the removal budget the refinement respects is the real one.
+    """
+    splice_cfg = splice_mod.splice_config(config)
+    if splice_cfg is None or not splice_cfg.enabled:
+        return None
+    items = list(body.items if body.items is not None else plan.items)
+    if body.cut_id:
+        target = body.cut_id
+        items = [
+            item.model_copy(update={"enabled": True}) if item.id == target else item
+            for item in items
+        ]
+    else:
+        target = "__splice-preview__"
+        items = [
+            *(item for item in items if item.kind == "protect"),
+            PlanItem(id="__splice-preview-keep__", kind="keep", start=0.0, end=plan.source.duration),
+            PlanItem(id=target, kind="cut", start=start, end=end),
+        ]
+    try:
+        found = splice_mod.analyze_joins(
+            plan.model_copy(update={"items": items}), audio, _transcript_for(plan_path), config,
+            only_ids={target},
+        )
+    except (OSError, ValueError):
+        return None
+    return found[0] if found else None
 
 
 @router.post("/splice-preview")
@@ -391,17 +470,22 @@ def preview_splice(episode_id: str, part_id: str, body: SplicePreviewRequest, re
     if start < 0 or end > plan.source.duration or end < start:
         raise HTTPException(422, f"Range [{start}, {end}] is out of bounds [0, {plan.source.duration}]")
 
+    config = _profile_config(request, plan.profile.name)
+    # A/B audition must equal export: the cut is auditioned through exactly the
+    # refinement apply_plan will render (same span, same gap, same crossfade).
+    join = _preview_join(plan, audio, path, config, body, start, end) if body.mode == "cut" else None
+    refined_start, refined_end = (join.refined if join else (start, end))
+
     pre_roll = body.pre_roll_s
     post_roll = body.post_roll_s
-    window_start = max(0.0, start - pre_roll)
-    window_end = min(plan.source.duration, end + post_roll)
+    window_start = max(0.0, refined_start - pre_roll)
+    window_end = min(plan.source.duration, refined_end + post_roll)
 
     if window_end <= window_start:
         raise HTTPException(422, "Audition window duration must be greater than zero")
 
     temporary = tempfile.TemporaryDirectory(prefix="podcast-splice-")
     output_path = Path(temporary.name) / f"{part_id}-splice.wav"
-    config = load_config(_resolve_profile_config_path(plan.profile.name, base_dir=request.app.state.project_root))
 
     try:
         if body.mode == "original":
@@ -415,14 +499,14 @@ def preview_splice(episode_id: str, part_id: str, body: SplicePreviewRequest, re
             ]
             run_ffmpeg(args, config)
         else:
-            left_dur = start - window_start
-            right_dur = window_end - end
+            left_dur = refined_start - window_start
+            right_dur = window_end - refined_end
             if left_dur < 0.005 and right_dur < 0.005:
                 raise HTTPException(422, "Cut occupies the entire audition window")
             elif left_dur < 0.005:
-                dur = max(0.001, window_end - end)
+                dur = max(0.001, window_end - refined_end)
                 args = [
-                    "-ss", f"{end:.6f}",
+                    "-ss", f"{refined_end:.6f}",
                     "-t", f"{dur:.6f}",
                     "-i", str(audio),
                     "-c:a", "pcm_s16le",
@@ -430,7 +514,7 @@ def preview_splice(episode_id: str, part_id: str, body: SplicePreviewRequest, re
                 ]
                 run_ffmpeg(args, config)
             elif right_dur < 0.005:
-                dur = max(0.001, start - window_start)
+                dur = max(0.001, refined_start - window_start)
                 args = [
                     "-ss", f"{window_start:.6f}",
                     "-t", f"{dur:.6f}",
@@ -440,22 +524,37 @@ def preview_splice(episode_id: str, part_id: str, body: SplicePreviewRequest, re
                 ]
                 run_ffmpeg(args, config)
             else:
-                xf_ms = body.crossfade_ms if body.crossfade_ms is not None else plan.render.crossfade_ms
+                if body.crossfade_ms is not None:
+                    xf_ms = float(body.crossfade_ms)
+                    curve = body.crossfade_curve
+                elif join is not None:
+                    xf_ms = join.crossfade_ms
+                    curve = join.curve
+                else:
+                    xf_ms = float(plan.render.crossfade_ms)
+                    curve = body.crossfade_curve
                 xf_s = xf_ms / 1000.0
                 d = max(0.001, min(xf_s, left_dur / 2, right_dur / 2))
-                curve = body.crossfade_curve
-                if xf_ms == 0:
-                    filtergraph = (
-                        f"[0:a]atrim=start={window_start:.6f}:end={start:.6f},asetpts=PTS-STARTPTS[left];"
-                        f"[0:a]atrim=start={end:.6f}:end={window_end:.6f},asetpts=PTS-STARTPTS[right];"
-                        f"[left][right]concat=n=2:v=0:a=1[out]"
-                    )
+                left = f"[0:a]atrim=start={window_start:.6f}:end={refined_start:.6f},asetpts=PTS-STARTPTS[left]"
+                right = f"[0:a]atrim=start={refined_end:.6f}:end={window_end:.6f},asetpts=PTS-STARTPTS[right]"
+                gap_s = (join.gap_ms / 1000.0) if (join and join.gap_source == "room_tone" and join.room_tone_start is not None) else 0.0
+                if gap_s > 0:
+                    tone_start = float(join.room_tone_start)
+                    tone = f"[0:a]atrim=start={tone_start:.6f}:end={tone_start + gap_s:.6f},asetpts=PTS-STARTPTS[tone]"
+                    if xf_ms == 0:
+                        mix = "[left][tone]concat=n=2:v=0:a=1[lt];[lt][right]concat=n=2:v=0:a=1[out]"
+                    else:
+                        dt = max(0.001, min(xf_s, left_dur / 2, gap_s / 2))
+                        dr = max(0.001, min(xf_s, gap_s / 2, right_dur / 2))
+                        mix = (
+                            f"[left][tone]acrossfade=d={dt:.6f}:c1={curve}:c2={curve}[lt];"
+                            f"[lt][right]acrossfade=d={dr:.6f}:c1={curve}:c2={curve}[out]"
+                        )
+                    filtergraph = f"{left};{right};{tone};{mix}"
+                elif xf_ms == 0:
+                    filtergraph = f"{left};{right};[left][right]concat=n=2:v=0:a=1[out]"
                 else:
-                    filtergraph = (
-                        f"[0:a]atrim=start={window_start:.6f}:end={start:.6f},asetpts=PTS-STARTPTS[left];"
-                        f"[0:a]atrim=start={end:.6f}:end={window_end:.6f},asetpts=PTS-STARTPTS[right];"
-                        f"[left][right]acrossfade=d={d:.6f}:c1={curve}:c2={curve}[out]"
-                    )
+                    filtergraph = f"{left};{right};[left][right]acrossfade=d={d:.6f}:c1={curve}:c2={curve}[out]"
                 args = [
                     "-i", str(audio),
                     "-filter_complex", filtergraph,
@@ -477,6 +576,12 @@ def preview_splice(episode_id: str, part_id: str, body: SplicePreviewRequest, re
             "X-Audition-Mode": body.mode,
             "X-Audition-Window-Start": f"{window_start:.3f}",
             "X-Audition-Window-End": f"{window_end:.3f}",
+            # What the export will do at this join; identical to the matching
+            # entry from POST .../editor/joins.
+            "X-Splice-Refined-Start": f"{refined_start:.3f}",
+            "X-Splice-Refined-End": f"{refined_end:.3f}",
+            "X-Splice-Gap-Ms": f"{(join.gap_ms if join else 0.0):.0f}",
+            "X-Splice-Crossfade-Ms": f"{(join.crossfade_ms if join else float(plan.render.crossfade_ms)):.0f}",
         },
         background=BackgroundTask(temporary.cleanup),
     )

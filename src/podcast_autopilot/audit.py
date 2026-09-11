@@ -10,6 +10,12 @@ from .plan import EditPlan
 
 ALLOWED_KINDS = {"keep", "cut", "fade", "filler", "repeat", "clip", "protect"}
 ALLOWED_CROSSFADE_CURVES = {"tri", "qsin", "esin", "log", "hsin"}
+# Per-item splice overrides (plan.SpliceOverride). The ceilings are sanity
+# bounds, not policy: a 10 s "gap" or a 2 s crossfade at one join is a typo,
+# and both reach a filtergraph.
+ALLOWED_BREATH_MODES = {"keep_one", "keep_left", "keep_right", "ignore"}
+MAX_SPLICE_GAP_MS = 5000.0
+MAX_SPLICE_CROSSFADE_MS = 1000.0
 
 # "filler" and "repeat" items are proposal annotations nested inside a "keep"
 # span (a human flips enabled=true to turn one into an actual cut at apply
@@ -133,6 +139,19 @@ def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = 
         # near-silent instead of merely softened at its edges.
         fade_in = item.fade_in_s if item.fade_in_s is not None and math.isfinite(item.fade_in_s) and item.fade_in_s > 0 else 0.0
         fade_out = item.fade_out_s if item.fade_out_s is not None and math.isfinite(item.fade_out_s) and item.fade_out_s > 0 else 0.0
+        override = getattr(item, "splice", None)
+        if override is not None:
+            if override.breath is not None and override.breath not in ALLOWED_BREATH_MODES:
+                errors.append(
+                    f"item {item.id}: splice.breath must be one of {sorted(ALLOWED_BREATH_MODES)}, "
+                    f"got '{override.breath}'"
+                )
+            for name, limit in (("gap_ms", MAX_SPLICE_GAP_MS), ("crossfade_ms", MAX_SPLICE_CROSSFADE_MS)):
+                value = getattr(override, name)
+                if value is None:
+                    continue
+                if not math.isfinite(value) or value < 0 or value > limit:
+                    errors.append(f"item {item.id}: splice.{name} must be between 0 and {limit:g} ms, got {value}")
         if fade_in + fade_out > (item.end - item.start) + 1e-9:
             errors.append(
                 f"item {item.id}: fade_in_s + fade_out_s ({fade_in + fade_out:g}s) "

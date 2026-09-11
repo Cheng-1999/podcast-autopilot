@@ -129,3 +129,30 @@ clips:
 #                                 #   or malformed reviewer entry sends the cut to the human queue. A cached
 #                                 #   "approved" label can never stand in for missing votes, and a provider
 #                                 #   name is a configuration claim, not a verified vendor identity.
+
+# Splice engine: how an approved cut is joined at render time (splice.py and
+# docs/SPLICE-EDITORIAL-SPEC.md). Refinement is a render-time policy, never an
+# edit: it may only extend a cut into silence or a breath, never into a kept
+# word, a protected region, or past pauses.max_removed_fraction. Every join is
+# recorded in the part receipt with a measured score, listed by
+# `GET /api/episodes/<ep>/parts/<part>/joins` and
+# `python -m podcast_autopilot joins <episode.yaml>`.
+# Defaults shown; the whole block may be omitted. Set enabled: false to render
+# exactly the approved spans with render.crossfade_ms at every join, as before.
+# splice:
+#   enabled: true
+#   snap_window_ms: 60        # how far a boundary may move to find silence/zero crossing
+#   zero_cross_ms: 5          # search radius for a zero crossing at the final boundary
+#   silence_db: -45           # RMS below this (dBFS, 10 ms frames) counts as silence
+#   breath: keep_one          # keep_one | keep_left | keep_right | ignore
+#   breath_max_ms: 500        # a low-level burst longer than this is speech, not breath
+#   gap_target_ms: 200        # natural pause to leave at a sentence-level join
+#   gap_min_ms: 60
+#   gap_max_ms: 400           # ceiling for the gap target, including a per-item gap_ms override
+#                             # inserted room tone is copied from a window measured quiet for the
+#                             # whole gap, so a part with no pause that long simply gets no tone
+#   gap_filler_ms: 90         # target when the removed span is a filler word inside a phrase
+#   crossfade_silence_ms: 5   # both sides silent at the join
+#   crossfade_speech_ms: 25   # at least one side has speech energy at the join
+#   level_jump_db: 6          # QC: RMS 50 ms before vs after the join; larger flags level_jump
+#   room_tone: auto           # auto | off ; off = never insert tone, only keep natural silence

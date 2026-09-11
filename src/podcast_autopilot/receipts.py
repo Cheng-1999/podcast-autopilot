@@ -11,6 +11,7 @@ from .audit import sha256_of_file
 from .config import AppConfig
 from .ffmpeg import ffmpeg_version, measure_loudness
 from .plan import EditPlan
+from .splice import splice_receipt_block
 
 RECEIPT_SCHEMA_ID = "podcast-autopilot.receipt/v1"
 
@@ -22,7 +23,15 @@ def write_receipt(
     output_path: Path,
     out_dir: Path,
     config: AppConfig | None = None,
+    joins: list | None = None,
 ) -> Path:
+    """Write `<out_dir>/receipt.json` for one rendered part.
+
+    `joins` are the splice engine's per-join decisions and measured scores
+    (see splice.py). They are additive: the receipt schema id is unchanged,
+    and a caller that renders without the splice engine writes exactly the
+    receipt it wrote before.
+    """
     source_path = Path(source_path)
     plan_path = Path(plan_path)
     output_path = Path(output_path)
@@ -64,6 +73,10 @@ def write_receipt(
             "input_thresh": finite_measurement("input_thresh"),
         },
     }
+
+    if joins is not None:
+        receipt["joins"] = [join.to_dict() if hasattr(join, "to_dict") else dict(join) for join in joins]
+        receipt["splice"] = splice_receipt_block(config)
 
     receipt_path = Path(out_dir) / "receipt.json"
     data = json.dumps(receipt, indent=2, allow_nan=False)

@@ -19,6 +19,7 @@ from . import probe as probe_mod
 from . import receipts as receipts_mod
 from . import redundancy as redundancy_mod
 from . import run as run_mod
+from . import splice as splice_mod
 from . import transcribe as transcribe_mod
 from . import voice_chain as voice_chain_mod
 from .config import AISuggestConfigError, AppConfig, AutopilotConfigError, load_config
@@ -123,9 +124,24 @@ def apply(
     if not result.ok:
         typer.echo("AUDIT FAILED:\n" + "\n".join(result.errors), err=True)
         raise typer.Exit(code=1)
-    output = apply_mod.apply_plan(plan, audio_path, out_dir, config)
-    receipt = receipts_mod.write_receipt(plan, audio_path, plan_path, output, output.parent, config)
+    transcript_path = Path(plan_path).parent / "transcript.json"
+    transcript = None
+    if transcript_path.is_file():
+        try:
+            transcript = transcribe_mod.load_transcript(transcript_path)
+        except (OSError, ValueError):
+            transcript = None  # Detector-only splice; see apply_plan_with_joins.
+    output, rendered_joins = apply_mod.apply_plan_with_joins(
+        plan, audio_path, out_dir, config, transcript=transcript
+    )
+    receipt = receipts_mod.write_receipt(
+        plan, audio_path, plan_path, output, output.parent, config,
+        joins=rendered_joins if rendered_joins else None,
+    )
     typer.echo(f"output: {output}\nreceipt: {receipt}\nseconds removed: {result.total_cut_duration:.3f}")
+    if rendered_joins:
+        listen = splice_mod.listen_joins(rendered_joins)
+        typer.echo(f"joins: {len(rendered_joins)} spliced, {len(listen)} to listen to")
 
 
 @app.command()
@@ -593,6 +609,54 @@ def autopilot(
                                "record": str(record_path), "summary": result.record["summary"]},
                               ensure_ascii=False))
     if failed:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def joins(
+    episode_yaml: Path = typer.Argument(..., exists=True, readable=True),
+    part: Optional[str] = typer.Option(None, "--part", help="Only this part stem; default is every part"),
+    out_dir: Path = typer.Option(Path("out"), "--out-dir"),
+) -> None:
+    """Print the splice engine's joins from each part's last receipt.
+
+    Read-only: it reports what the last render decided and measured, and never
+    renders or edits anything. A part whose receipt has no joins (rendered
+    before the splice engine, or with `splice.enabled: false`) says so.
+    """
+    manifest = assemble_mod.load_manifest(episode_yaml)
+    parts_dir = Path(out_dir) / Path(episode_yaml).stem / "parts"
+    stems = [Path(entry).stem for entry in manifest.parts]
+    if part is not None:
+        if part not in stems:
+            typer.echo(f"JOINS FAILED: no part {part!r} in {episode_yaml} (parts: {stems})", err=True)
+            raise typer.Exit(code=1)
+        stems = [part]
+
+    missing = True
+    for stem in stems:
+        receipt_path = parts_dir / stem / "receipt.json"
+        rows = run_mod._receipt_joins(receipt_path)
+        typer.echo(f"# {stem}")
+        if not rows:
+            typer.echo(f"  no joins recorded in {receipt_path}")
+            continue
+        missing = False
+        typer.echo(f"  {'cut':<18} {'requested':>17} {'refined':>17} {'gap':>10} {'xfade':>10} {'score':>6}  flags")
+        for row in rows:
+            requested = row.get("requested") or [0.0, 0.0]
+            refined = row.get("refined") or requested
+            score = row.get("score")
+            typer.echo(
+                f"  {str(row.get('cut_id') or '-'):<18}"
+                f" {requested[0]:7.3f}-{requested[1]:<9.3f}"
+                f" {refined[0]:7.3f}-{refined[1]:<9.3f}"
+                f" {float(row.get('gap_ms', 0.0)):6.0f} ms"
+                f" {float(row.get('crossfade_ms', 0.0)):6.0f} ms"
+                f" {('-' if score is None else f'{float(score):.2f}'):>6}"
+                f"  {','.join(row.get('flags') or []) or '-'}"
+            )
+    if missing:
         raise typer.Exit(code=1)
 
 
