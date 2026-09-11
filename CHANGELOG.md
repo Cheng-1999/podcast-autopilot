@@ -2,8 +2,9 @@
 
 ## Unreleased — 2026-09-11
 
-Autopilot policy engine, one-screen editor workspace, and the audit fixes that
-made clip gain/fades and the benchmark honest. pytest 580, vitest 267, e2e 6/6.
+Autopilot policy engine, one-screen editor workspace, the splice engine that
+makes approved cuts sound right, and the AI editorial pass. pytest 805,
+vitest 360, Playwright 7/7.
 
 - `b0422bf` (agy, T-0028 continuation): splice A/B audition, clip gain and
   fades with selectable crossfade curves, export QC, evaluation benchmark
@@ -30,6 +31,58 @@ made clip gain/fades and the benchmark honest. pytest 580, vitest 267, e2e 6/6.
   export with freshness from the render receipt; transcript editing is
   transcript-only (seek, word-range select), `[` `]` select, Shift+A / Shift+B
   audition, five locales.
+- `6847e0a` test(ai): live three-CLI cross-review smoke test recorded in
+  `ops/reports/2026-09-11-live-ai-cross-review.md` (`ai-check` passed for
+  claude, codex and antigravity; two synthetic cases returned structured votes,
+  a meaning reversal rejected 3/3 and a redundant repeat approved 3/3).
+  `tests/test_reviewed_export.py` replays those vote patterns through
+  `run_autopilot` with a real ffmpeg render, mono and stereo. Synthetic text
+  only: no podcast data, no plan writes, and no accuracy claim follows from it.
+  JSON booleans are no longer accepted as seconds or as `valid`.
+- `df519b2` feat(splice): new `splice.py` refines every approved cut at render
+  time: boundary snapping to silence and a zero crossing under a transcript
+  word guard, one breath at the join, a natural gap (trim excess or insert room
+  tone), a per-join crossfade, and post-render measurement written to the
+  receipt with a score and flags. Adds a profile `splice:` block (enabled by
+  default), `POST .../editor/joins`, `GET .../parts/{part}/joins`, refined
+  splice-preview auditions, a RUN_REPORT `Joins` line and CLI `joins`.
+  Plans with no silence structure render byte-identically to before. Real EP5
+  plan: 14 joins in 1.2 s. Analysis still costs roughly two ffmpeg spawns per
+  join. pytest 723 (674 before).
+- `b2cd584` feat(editor): the join plan becomes visible. Inspector gains a
+  debounced Join strip for the selected cut with gap, crossfade and Snap
+  overrides written to `item.splice` (undoable, never previewed while the edit
+  lock is held); QC gains a Joins section listening-first on flagged or
+  sub-0.6 scores; Queue rows show the last export's score and an amber flag
+  dot. Five locales, vitest 324 (283 before), Playwright 7/7 against mocked
+  `/joins` routes: no e2e dependency on real ffmpeg.
+- `62b7ffd` docs: `docs/SPLICE-EDITORIAL-SPEC.md`, the implementation contract
+  both parts were built against, plus the Part B adversarial review and fix
+  reports under `ops/reports/`.
+- `afba1fe` feat(editorial): a configured CLI reads the whole transcript and
+  returns a summary, a structure list and typed marks (cut, tighten, keep,
+  chapter, flag). `ai_editorial.py` validates fail-closed, snaps mark edges to
+  transcript word edges within 0.5 s, and converts: cut and tighten into
+  audited candidates that go through the three-reviewer pass and the autopilot
+  tiers, keep into a disabled protect proposal, chapter and flag into stored
+  records that never reach the manifest. Adds immutable content-addressed run
+  history, `POST/GET .../editor/editorial` (+ runs), CLI `editorial
+  <episode.yaml> [--part] [--style]`, `ai-check <provider> --editorial` and
+  `ai_suggest.proposer`. Nothing is ever applied automatically and `plan.json`
+  is never written by the pass. Live contract checks used synthetic data only:
+  claude 6 s, antigravity 54 s, codex blocked by an exhausted ChatGPT usage
+  limit until 2026-09-15, so no real episode has been scored. pytest 805
+  (723 before).
+- `bc415a6` feat(editor): Editorial block above the Queue tiers with a style
+  select and `Analyze episode` behind a consent dialog that names the provider
+  and says the transcript is sent, failing closed without confirmation; then
+  summary, structure (seek), keep marks with an undoable Protect, flags,
+  chapters with a single copy action that writes nothing to the manifest, and
+  dropped marks in a `<details>`. Queue rows gain CUT / TIGHTEN badges and
+  severity ticks; the transcript renders keep runs and structure boundaries.
+  vitest 360 (324 before), Playwright 7/7 with mocked editorial routes.
+- `00c14a2` docs(ops): Part A implementation, review and fix reports.
+
 
 ## 0.2.0
 

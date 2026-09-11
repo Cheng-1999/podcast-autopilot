@@ -172,6 +172,65 @@ pipeline 裡呼叫任何 CLI。每個 part 印一行 JSON 摘要，任何 part �
 真實環境驗證（見 [`docs/ADR-001-AI-REVIEWS.md`](docs/ADR-001-AI-REVIEWS.md)），
 所以預設維持 `review`。
 
+## 接點修飾（splice engine）
+
+每個被核可的剪輯在 render 當下由 `src/podcast_autopilot/splice.py` 重新修飾接點。plan 仍然是
+人類意圖的唯一來源，修飾只是渲染期政策，可以逐項覆寫（df519b2）。profile 的 `splice:` 區塊
+（註解範例在 `profiles/default.example.yaml`）預設值：`enabled: true`、`snap_window_ms: 60`、
+`zero_cross_ms: 5`、`silence_db: "-20LU"`（相對整合響度；也可寫絕對值如 `-45dB`）、`breath: keep_one`、`breath_max_ms: 500`、
+`gap_target_ms: 200`（下限 60、上限 400、filler 用 `gap_filler_ms: 90`）、
+`crossfade_silence_ms: 5`、`crossfade_speech_ms: 25`、`level_jump_db: 6`、`room_tone: auto`。
+
+規則摘要：
+
+- 邊界吸附到前後的靜音段再落在零交叉點；逐字稿字邊界是守衛，永遠不會吃進保留的字。
+- 接點只留一次呼吸（`keep_one` 拿掉左側那次，留右側屬於下一句的那次）。
+- 自然間隔修到 `gap_target_ms`：太長就修掉多的，太短就從整段最安靜的窗補 room tone。
+- 逐接點選 crossfade：兩側都靜音用 5 ms `tri`，有人聲碰到邊界用 25 ms `qsin`。
+- 渲染後量測每個接點（前後 RMS 落差、click、邊界上的人聲），0..1 分數與 flags 寫進 receipt。
+- 啟用中的 `protect` 區段與 audit 的移除上限是硬限制，會擋下任何延伸。
+
+編輯器裡看得到的地方：inspector 選到某個 cut 時多一條 Join 條（顯示吸附量、gap、crossfade，
+可覆寫 gap / crossfade 與 Snap）、QC 分頁的 **Joins** 清單（分數 < 0.6 或有 flag 的排最前面，
+點一下選取該 cut 並試聽）、Queue 每列信心條後的分數與有 flag 時的琥珀色圓點（b2cd584）。
+
+```powershell
+python -m podcast_autopilot joins examples\episode.example.yaml [--part part-1]
+```
+
+`joins` 是唯讀的，只印上一次 receipt 記下的接點表；`RUN_REPORT.md` 每個 part 也多一行 Joins。
+沒有靜音結構的計畫渲染結果與加入這個引擎之前逐位元相同。
+
+## 編輯稿分析（editorial pass）
+
+讓設定好的 CLI 讀完一整份逐字稿，回一個 JSON 物件：整集摘要、段落結構，以及五種 mark
+（cut / tighten / keep / chapter / flag，各帶 severity 與理由）。隨選功能，不在 `run` 的
+pipeline 裡，因為它會花掉一次推論呼叫（afba1fe）。設定：`ai_suggest.proposer:
+claude | codex | antigravity`（同一區塊的 `command` 有設定時優先）。
+
+```powershell
+python -m podcast_autopilot editorial examples\episode.example.yaml [--part part-1] [--style tight]
+python -m podcast_autopilot ai-check claude --editorial
+```
+
+`--style` 是 `minimal`（只挑明顯口誤與重錄）、`natural`（預設，加上離題、長停頓、重複贅述）、
+`tight`（更積極）。`ai-check <provider> --editorial` 用三行合成逐字稿驗證合約，不送節目資料。
+五種 mark 的去向：
+
+- `cut`：變成一般的 AI 候選，照樣過 `audit_plan`、三位 reviewer 複審、再由 autopilot 分層。
+- `tighten`：只把該段裡超過 `target_ms` 的靜音剪掉，變成同樣形式的候選。
+- `keep`：變成一個**停用中**的 `protect` 提案，要人在 Queue 按 Protect 才會生效。
+- `chapter` / `flag`（以及 summary、structure）：只儲存與顯示，永遠不會變成剪輯。
+
+編輯器 Queue 分頁上方多一個 Editorial 區塊：style 選單與 `Analyze episode`，確認對話框會說出
+provider 名稱並明講會送出逐字稿，沒有確認就不會送（bc415a6）。安全邊界：永遠不會自動套用，
+也不會寫 `plan.json`；逐字稿與模型輸出一律當成不可信資料；驗證 fail-closed（時間須為有限值
+且落在長度內、kind 與 severity 走白名單、最多 200 個 mark、每個字串 500 字），壞掉的 mark 被
+丟掉並記下原因，整次 run 仍然保留。
+
+今日以合成資料做的合約檢查：claude 6 秒通過、antigravity 54 秒通過；codex 因 ChatGPT 用量
+上限已用盡（到 2026-09-15）無法測試。
+
 ## Clips
 
 `clips` 從 `out/<檔名>/transcript.json`（沒有的話先轉錄一次）切出適合當社群
