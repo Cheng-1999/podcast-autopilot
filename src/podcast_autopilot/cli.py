@@ -78,6 +78,69 @@ def ai_check(
                            "scope": "synthetic protocol only; not audio quality or sandbox certification"}))
 
 
+corpus_app = typer.Typer(add_completion=False, help="Build benchmark corpora from real, already-edited episodes")
+app.add_typer(corpus_app, name="corpus")
+
+
+@corpus_app.command("export")
+def corpus_export(
+    episode_yaml: Path = typer.Argument(..., exists=True, readable=True),
+    part: Optional[str] = typer.Option(None, "--part", help="Only this part stem; default is every part"),
+    out: Path = typer.Option(Path("benchmarks/corpus/real"), "--out", help="Directory to write one case JSON per part"),
+    out_dir: Path = typer.Option(Path("out"), "--out-dir"),
+) -> None:
+    """Write one benchmark case per part from the human's own saved decisions.
+
+    The answer key is `plan.json` as the human left it -- enabled cut/filler/
+    repeat spans as `gold_cuts`, enabled protects as `gold_protected` -- and
+    the candidates are every row in `autopilot.json`, tier and confidence
+    intact, so `benchmark` can report what the machine enabled on its own
+    separately from what it merely offered. No audio and no transcript text is
+    copied; only digests, so a case that no longer matches its material can be
+    recognised instead of silently re-scored.
+    """
+    from .eval_benchmark import build_case
+
+    manifest = assemble_mod.load_manifest(episode_yaml)
+    parts_dir = Path(out_dir) / Path(episode_yaml).stem / "parts"
+    stems = [Path(entry).stem for entry in manifest.parts]
+    if part is not None:
+        if part not in stems:
+            typer.echo(f"CORPUS EXPORT FAILED: no part {part!r} in {episode_yaml} (parts: {stems})", err=True)
+            raise typer.Exit(code=1)
+        stems = [part]
+
+    destination = Path(out)
+    destination.mkdir(parents=True, exist_ok=True)
+    written = 0
+    failed = False
+    for stem in stems:
+        part_dir = parts_dir / stem
+        plan_path = part_dir / "plan.json"
+        if not plan_path.is_file():
+            failed = True
+            typer.echo(json.dumps({"part": stem, "ok": False, "error": f"{plan_path} is missing; run the pipeline first"},
+                                  ensure_ascii=False))
+            continue
+        transcript_path = part_dir / "transcript.json"
+        case = build_case(
+            f"{Path(episode_yaml).stem}-{stem}", stem,
+            plan_mod.load_plan(plan_path),
+            autopilot_mod.read_record(part_dir),
+            plan_sha256=audit_mod.sha256_of_file(plan_path),
+            transcript_sha256=audit_mod.sha256_of_file(transcript_path) if transcript_path.is_file() else None,
+        )
+        case_path = destination / f"{case.case_id}.json"
+        case_path.write_text(json.dumps(case.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        written += 1
+        typer.echo(json.dumps({"part": stem, "ok": True, "case": str(case_path),
+                               "gold_cuts": len(case.gold_cuts), "gold_protected": len(case.gold_protected),
+                               "candidates": len(case.candidate_cuts or [])}, ensure_ascii=False))
+    typer.echo(json.dumps({"written": written, "out": str(destination)}, ensure_ascii=False))
+    if failed:
+        raise typer.Exit(code=1)
+
+
 @app.command("benchmark")
 def benchmark(
     corpus: Optional[Path] = typer.Option(None, "--corpus", help="Path to custom evaluation corpus directory containing JSON benchmark cases"),
@@ -752,11 +815,15 @@ def joins(
             requested = row.get("requested") or [0.0, 0.0]
             refined = row.get("refined") or requested
             score = row.get("score")
+            # A mute inserts nothing: its `gap_ms` is the muted duration, not
+            # room tone laid into a join, and printing it as a gap reads as an
+            # insertion that never happened.
+            gap = "     -   " if row.get("gap_source") == "mute" else f"{float(row.get('gap_ms', 0.0)):6.0f} ms"
             typer.echo(
                 f"  {str(row.get('cut_id') or '-'):<18}"
                 f" {requested[0]:7.3f}-{requested[1]:<9.3f}"
                 f" {refined[0]:7.3f}-{refined[1]:<9.3f}"
-                f" {float(row.get('gap_ms', 0.0)):6.0f} ms"
+                f" {gap}"
                 f" {float(row.get('crossfade_ms', 0.0)):6.0f} ms"
                 f" {('-' if score is None else f'{float(score):.2f}'):>6}"
                 f"  {','.join(row.get('flags') or []) or '-'}"

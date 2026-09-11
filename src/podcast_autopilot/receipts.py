@@ -24,6 +24,7 @@ def write_receipt(
     out_dir: Path,
     config: AppConfig | None = None,
     joins: list | None = None,
+    plan_sha256: str | None = None,
 ) -> Path:
     """Write `<out_dir>/receipt.json` for one rendered part.
 
@@ -31,6 +32,13 @@ def write_receipt(
     (see splice.py). They are additive: the receipt schema id is unchanged,
     and a caller that renders without the splice engine writes exactly the
     receipt it wrote before.
+
+    `plan_sha256` is the digest of the plan bytes that were actually rendered.
+    It exists for the dashboard's export job, where the human may save the plan
+    during the minutes a render takes: hashing `plan_path` afterwards would
+    make the receipt claim a plan this file was never rendered from, and the
+    freshness check would call a stale export current. Callers that hold the
+    plan file still (the pipeline) leave it None and the file is hashed.
     """
     source_path = Path(source_path)
     plan_path = Path(plan_path)
@@ -51,7 +59,7 @@ def write_receipt(
         },
         "plan": {
             "path": str(plan_path),
-            "sha256": sha256_of_file(plan_path),
+            "sha256": plan_sha256 or sha256_of_file(plan_path),
         },
         "output": {
             "path": str(output_path),

@@ -25,12 +25,12 @@ from starlette.concurrency import run_in_threadpool
 
 from .. import ai_editorial as ai_editorial_mod
 from .. import ai_suggest as ai_suggest_mod
-from .. import pauses as pauses_mod
 from ..ai_review import review_candidates
 from .. import assemble as assemble_mod
 from .. import autopilot as autopilot_mod
 from .. import audit as audit_mod
 from .. import cli as cli_mod
+from .. import cutlist as cutlist_mod
 from .. import ffmpeg as ffmpeg_mod
 from .. import plan as plan_mod
 from .. import probe as probe_mod
@@ -850,28 +850,34 @@ def _save_merged_suggestions(suggestion_path: Path, source_hash: str, candidates
                                   "source_hash": source_hash, "provenance": provenance})
 
 
-def _editorial_silence_config(config, marks: list[dict], silence_db: float):
-    """`detect_silences` tuned to what a `tighten` mark actually asks for.
+# The pad each side of a `tighten` span that the silence detector decodes, so a
+# pause straddling the mark's edge is measured as one run.
+EDITORIAL_SPAN_PAD_S = 0.5
 
-    The spec says "the silent runs inside the span (silence detector at
-    `splice.silence_db`)", not the pause detector's own policy.
-    `pauses.min_duration` (0.6 s by default) is longer than many pauses a
-    tighten mark wants shortened, so those marks could never match anything and
-    were always dropped as "no silence".
 
-    `silence_db` arrives already resolved by `splice.silence_threshold`, so the
-    scan is handed an absolute dBFS value and `detect_silences` needs no
-    loudness probe of its own: the relative policy is measured once, by the
-    caller, against the same file the splice engine analyses.
+def _span_silence_detector(clean_wav: Path, config, duration: float):
+    """A per-`tighten`-mark silence detector over the decoded span.
+
+    The editorial pass used to run `silencedetect` over the whole 66-minute
+    file at a threshold resolved from the whole file's loudness, which is both
+    slow and wrong at the scale a `tighten` mark cares about: one loud passage
+    raises the file's integrated loudness and every quiet passage's pauses
+    then read as speech. This measures each span (padded by
+    `EDITORIAL_SPAN_PAD_S`) with the splice engine's own 10 ms frames and the
+    same resolved threshold, and reports "no runs" rather than failing when a
+    span cannot be decoded -- `convert_marks` then drops the mark with the
+    measured pause in its reason.
     """
-    from dataclasses import replace
+    def detect(mark: dict, silence_db: float) -> list[tuple[float, float]]:
+        try:
+            return splice_mod.span_silence_runs(
+                clean_wav, float(mark["start"]), float(mark["end"]), silence_db, config,
+                pad_s=EDITORIAL_SPAN_PAD_S, duration=duration,
+            )
+        except (OSError, ValueError, RuntimeError):
+            return []
 
-    targets = [float(mark["target_ms"]) / 1000.0
-               for mark in marks if mark["kind"] == "tighten" and mark.get("target_ms")]
-    # Below target + MIN_TIGHTEN_CUT_S a run cannot produce a cut at all.
-    minimum = min(targets) + ai_editorial_mod.MIN_TIGHTEN_CUT_S if targets else 0.05
-    tuned = replace(config.pauses, noise=f"{silence_db:g}dB", min_duration=minimum)
-    return replace(config, pauses=tuned)
+    return detect
 
 
 def run_editorial_pass(part_dir: Path, profile: str, style: str, config, plan_path: Path,
@@ -915,19 +921,24 @@ def run_editorial_pass(part_dir: Path, profile: str, style: str, config, plan_pa
 
     marks = ai_editorial_mod.snap_marks(parsed.marks, ai_editorial_mod.transcript_word_edges(transcript),
                                         duration=plan.source.duration)
-    silences: list[tuple[float, float]] = []
+    silences = _span_silence_detector(clean_wav, config, plan.source.duration)
     unavailable = None
     silence_db = None
     if any(mark["kind"] == "tighten" for mark in marks):
         try:
             silence_db, _note = splice_mod.silence_threshold(config.splice, clean_wav, config)
-            silences = pauses_mod.detect_silences(clean_wav, _editorial_silence_config(config, marks, silence_db))
         except (OSError, ValueError, RuntimeError):
             # A tighten mark needs the silence detector; without it the mark is
             # dropped with a recorded reason rather than guessed at.
             unavailable = "silence detection is unavailable for this part"
-    converted = ai_editorial_mod.convert_marks(marks, silences, tighten_unavailable=unavailable,
-                                               silence_db=silence_db)
+    converted = ai_editorial_mod.convert_marks(
+        marks,
+        (lambda mark: silences(mark, silence_db)) if silence_db is not None else [],
+        tighten_unavailable=unavailable,
+        silence_db=silence_db,
+        enabled_cuts=[(item.id, item.start, item.end) for item in plan.items
+                      if item.enabled and item.kind in ("cut", "filler", "repeat")],
+    )
     candidates = _audit_candidates(plan, clean_wav, converted.candidates)
     candidates = review_candidates(segments, candidates, config.ai_suggest_reviewers,
                                    config.ai_suggest_timeout_s)
@@ -1202,6 +1213,58 @@ def get_part_joins(episode_id: str, part_id: str, request: Request) -> dict:
                    if entry.get("flags") or (isinstance(entry.get("score"), (int, float)) and entry["score"] < 0.6)],
         "created": receipt.get("created"),
     }
+
+
+# --- cut list ---------------------------------------------------------------
+
+
+@router.get("/episodes/{episode_id}/parts/{part_id}/cutlist")
+def get_part_cutlist(episode_id: str, part_id: str, request: Request, format: str = "json"):
+    """The enabled removals of this part, as JSON rows or a CMX3600 EDL.
+
+    Read-only and deliberately not `@exclusive_edit`, like QC and Joins: it
+    reads `plan.json` once and analyses the joins the way a render would, so
+    holding the episode lock for the length of that analysis would 409 every
+    concurrent save for no benefit. What it reports is the *saved* plan, never
+    an unsaved draft -- a cut list a human hands to another tool has to name a
+    revision that exists on disk.
+    """
+    if format not in ("json", "edl"):
+        raise HTTPException(422, "cut list format must be json or edl")
+    project_root = _project_root(request)
+    ref = _ref_or_404(project_root, episode_id)
+    part_dir = _part_dir_or_404(project_root, episode_id, ref, part_id)
+    plan_path = part_dir / "plan.json"
+    if not plan_path.is_file():
+        raise HTTPException(404, "plan.json not found; run the pipeline first")
+    try:
+        plan = plan_mod.load_plan(plan_path)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, f"plan.json cannot be read: {exc}") from None
+
+    audio = part_dir / f"{part_id}.clean.wav"
+    profile = plan.profile.name or "default"
+    _require_valid_profile_name(profile)
+    try:
+        config = load_config(cli_mod._resolve_profile_config_path(profile, base_dir=project_root))
+    except (AISuggestConfigError, AutopilotConfigError, SpliceConfigError) as exc:
+        raise HTTPException(400, f"invalid config for profile {profile!r}: {exc}") from None
+
+    transcript = None
+    transcript_path = part_dir / "transcript.json"
+    if transcript_path.is_file() and not transcript_path.is_symlink() and transcript_path.stat().st_size <= 64_000_000:
+        try:
+            transcript = json.loads(transcript_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            transcript = None
+
+    rows = cutlist_mod.cutlist_rows(plan, audio if audio.is_file() else None, transcript, config)
+    filename = f"{part_id}.cutlist.{'edl' if format == 'edl' else 'json'}"
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"}
+    if format == "edl":
+        return PlainTextResponse(cutlist_mod.render_edl(plan, rows, part_id), headers=headers)
+    return JSONResponse({"part": part_id, "revision": audit_mod.sha256_of_file(plan_path),
+                         "fps": cutlist_mod.EDL_FPS, "cuts": rows}, headers=headers)
 
 
 # --- clips ------------------------------------------------------------------

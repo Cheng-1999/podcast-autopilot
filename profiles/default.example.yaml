@@ -132,6 +132,11 @@ clips:
 # Defaults shown; uncomment and edit to change them.
 # autopilot:
 #   mode: review
+#   filler_mode: cut              # cut | mute. How an auto-enabled filler/repeat is rendered:
+#                                 #   "cut" removes the span; "mute" keeps its duration and replaces
+#                                 #   the audio with room tone, so no timestamp after it moves. A mute
+#                                 #   buys no time and is capped separately from max_removed_fraction.
+#                                 #   Only ever applied to detector proposals, never to an AI cut.
 #   filler_min_probability: 0.85  # filler proposal auto-enables at/above this word probability
 #   repeat_min_similarity: 0.85   # repeat proposal auto-enables at/above this similarity
 #   ai_max_cut_s: 20.0            # an AI cut longer than this always goes to the human queue

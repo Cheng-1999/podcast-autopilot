@@ -25,7 +25,7 @@ import numpy as np
 from .audit import ALLOWED_CROSSFADE_CURVES
 from .config import AppConfig, SpliceConfig, absolute_level_db, relative_level_offset
 from .ffmpeg import decode_pcm_s16le_mono, run_ffprobe_json
-from .plan import EditPlan, PlanItem
+from .plan import EditPlan, PlanItem, is_mute
 from .probe import probe_audio
 
 # Kinds that produce a join when enabled: each one removes a span and leaves
@@ -327,6 +327,106 @@ def room_tone_window(
     return candidate[1], length
 
 
+def room_tone_level(
+    audio_path: Path,
+    config: AppConfig | None = None,
+    *,
+    scan_seconds: float = 120.0,
+    sample_rate: int | None = None,
+    length: float = ROOM_TONE_S,
+    max_level_db: float | None = None,
+) -> tuple[float, float] | None:
+    """`(start, duration)` of the quietest `length` seconds, or None.
+
+    `room_tone_window` always answers -- it is used where *some* tone is
+    better than none. This variant is for the mute renderer, which has to
+    know whether the file actually contains a quiet window: `max_level_db`
+    rejects a "quietest" window that is really just the least loud speech,
+    and returning None is what makes `apply` fall back to `volume=0`.
+    """
+    audio_path = Path(audio_path)
+    sr = _sample_rate(audio_path, config, sample_rate)
+    length = max(FRAME_S, float(length))
+    window = _decode_window(audio_path, config, 0.0, max(length, scan_seconds), sr)
+    candidate = _room_tone_candidate(window, length)
+    if candidate is None:
+        return None
+    level, start = candidate
+    if max_level_db is not None and level > max_level_db:
+        return None
+    return start, length
+
+
+# --- silent runs ------------------------------------------------------------
+
+
+def silence_runs(pcm: np.ndarray | bytes, sr: int, threshold_db: float,
+                 *, offset: float = 0.0, min_length_s: float = 0.0) -> list[tuple[float, float]]:
+    """Every run of frames below `threshold_db`, as `(start, end)` seconds.
+
+    The same 10 ms RMS frames and the same threshold the splice engine and
+    the join scorer use, exposed so the editorial `tighten` conversion can ask
+    "how long is the longest pause *inside this span*" without running
+    `silencedetect` over a 66-minute file at a threshold resolved from the
+    whole file's loudness. `offset` shifts the result into absolute file time.
+
+    `pcm` is raw little-endian 16-bit mono samples (`decode_pcm_s16le_mono`)
+    or the decoded float array; anything shorter than one frame has no runs.
+    """
+    if isinstance(pcm, (bytes, bytearray, memoryview)):
+        samples = np.frombuffer(bytes(pcm), dtype="<i2").astype(np.float32)
+    else:
+        samples = np.asarray(pcm, dtype=np.float32)
+    db = _frame_db(samples, int(sr))
+    if db.size == 0:
+        return []
+    quiet = db < float(threshold_db)
+    runs: list[tuple[float, float]] = []
+    index = 0
+    while index < quiet.size:
+        if not quiet[index]:
+            index += 1
+            continue
+        start = index
+        while index < quiet.size and quiet[index]:
+            index += 1
+        run = (offset + start * FRAME_S, offset + index * FRAME_S)
+        if run[1] - run[0] >= min_length_s:
+            runs.append(run)
+    return runs
+
+
+def span_silence_runs(
+    audio_path: Path,
+    start: float,
+    end: float,
+    threshold_db: float,
+    config: AppConfig | None = None,
+    *,
+    pad_s: float = 0.5,
+    sample_rate: int | None = None,
+    duration: float | None = None,
+) -> list[tuple[float, float]]:
+    """`silence_runs` over the decoded `[start, end]` span, padded by `pad_s`.
+
+    The pad exists so a pause that begins just before the mark (a boundary the
+    model or the word snapper put mid-silence) is measured as one run instead
+    of being clipped at the span edge and read as two short ones. Results are
+    in absolute file seconds and are *not* clipped to the span -- the caller
+    decides how much of a run it may use.
+    """
+    audio_path = Path(audio_path)
+    sr = _sample_rate(audio_path, config, sample_rate)
+    window_start = max(0.0, float(start) - pad_s)
+    window_end = float(end) + pad_s
+    if duration is not None and math.isfinite(duration):
+        window_end = min(window_end, float(duration))
+    if window_end <= window_start:
+        return []
+    raw = decode_pcm_s16le_mono(audio_path, config, start=window_start, duration=window_end - window_start)
+    return silence_runs(raw, sr, threshold_db, offset=window_start)
+
+
 # --- structure around one boundary -----------------------------------------
 
 
@@ -495,7 +595,8 @@ def _requested_spans(plan: EditPlan, config: AppConfig | None) -> list[tuple[Pla
     pad_end = float(getattr(config, "filler_carve_padding_end_s", 0.0) or 0.0)
     duration = plan.source.duration
     spans: list[tuple[PlanItem, float, float]] = []
-    for item in sorted((it for it in plan.items if it.enabled and it.kind in JOIN_KINDS), key=lambda it: it.start):
+    for item in sorted((it for it in plan.items if it.enabled and it.kind in JOIN_KINDS and not is_mute(it)),
+                       key=lambda it: it.start):
         start, end = float(item.start), float(item.end)
         if item.kind == "filler":
             start = max(0.0, start - pad_start)
@@ -531,9 +632,11 @@ def analyze_joins(
         return []
     audio_path = Path(audio_path)
     requests = _requested_spans(plan, config)
-    if not requests:
-        return []
     wanted = None if only_ids is None else set(only_ids)
+    if not requests:
+        # A plan whose only removable items are mutes still has rows to report.
+        mutes = _mute_joins(plan, getattr(plan.render, "crossfade_curve", "tri") or "tri")
+        return [join for join in mutes if wanted is None or join.cut_id in wanted]
 
     threshold, threshold_note = silence_threshold(cfg, audio_path, config, integrated_lufs)
     cfg = replace(cfg, silence_db=threshold)
@@ -609,9 +712,39 @@ def analyze_joins(
             join.rules.append("no room tone found; gap left as rendered")
             continue
         join.room_tone_start = tone_start
+    joins.extend(_mute_joins(plan, plan_curve))
+    joins.sort(key=lambda join: (join.requested[0], join.requested[1], join.cut_id or ""))
     if wanted is not None:
         joins = [join for join in joins if join.cut_id in wanted]
     return joins
+
+
+def _mute_joins(plan: EditPlan, plan_curve: str) -> list[Join]:
+    """Rows for the muted spans: no join, but the QC list still has to show them.
+
+    A mute leaves no time discontinuity, so there is nothing to refine, nothing
+    to crossfade and nothing to score -- `output_time` stays None and
+    `measure_joins` skips it. It is reported so the Joins list is a complete
+    account of what the render did to the timeline, with `gap_source: "mute"`
+    and a `-mute` kind suffix a reader can tell apart from a real splice.
+    """
+    rows: list[Join] = []
+    for item in sorted((it for it in plan.items if it.enabled and it.kind in JOIN_KINDS and is_mute(it)),
+                       key=lambda it: it.start):
+        span = (float(item.start), float(item.end))
+        rows.append(Join(
+            cut_id=item.id,
+            kind=f"{item.kind}-mute",
+            requested=span,
+            refined=span,
+            gap_ms=round((span[1] - span[0]) * 1000.0, 3),
+            gap_source="mute",
+            crossfade_ms=0.0,
+            curve=plan_curve,
+            breath="ignored",
+            rules=["muted: audio replaced with room tone, duration preserved"],
+        ))
+    return rows
 
 
 def _guard_low(boundary: float, words: list[tuple[float, float]], protects: list[tuple[float, float]]) -> tuple[float, str | None]:

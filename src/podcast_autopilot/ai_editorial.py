@@ -29,6 +29,7 @@ import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from .ai_suggest import AISuggestError
 
@@ -366,13 +367,22 @@ def parse_editorial(payload: object, duration: float) -> EditorialParse:
         if start is None or end is None:
             _drop(dropped, entry, "structure start and end must be finite numbers")
             continue
-        if start < 0 or end > duration or end < start:
-            _drop(dropped, entry, f"structure span is outside [0, {duration:.3f}]")
+        if end < start:
+            _drop(dropped, entry, "structure end is before start")
             continue
         if title is None:
             _drop(dropped, entry, f"structure title must be a string of at most {MAX_STRING} characters")
             continue
-        structure.append({"start": start, "end": end, "title": title})
+        # A structure entry is a reading of the episode's shape, not an edit:
+        # a model that puts the last section's end a few seconds past the file
+        # is describing the same section, so clamping keeps the outline whole
+        # where dropping used to lose the ending entirely. Marks are still
+        # dropped when out of bounds -- those become cuts.
+        clamped_start, clamped_end = max(0.0, start), min(duration, end)
+        section = {"start": clamped_start, "end": clamped_end, "title": title}
+        if (clamped_start, clamped_end) != (start, end):
+            section["rules"] = ["clamped"]
+        structure.append(section)
 
     raw_marks = payload.get("marks")
     if raw_marks is None:
@@ -491,6 +501,22 @@ def snap_marks(marks: list[dict], edges: tuple[list[float], list[float]],
 # --- conversion --------------------------------------------------------------
 
 
+def longest_pause(mark: dict, silences: list[tuple[float, float]]) -> float:
+    """The longest silent run inside `mark`, in seconds (0.0 if there is none).
+
+    Clipped to the mark, because a run that starts before the span or ends
+    after it can only be tightened as far as the span reaches.
+    """
+    longest = 0.0
+    for raw_start, raw_end in silences:
+        start = max(float(raw_start), float(mark["start"]))
+        end = min(float(raw_end), float(mark["end"]))
+        length = end - start
+        if math.isfinite(length) and length > longest:
+            longest = length
+    return longest
+
+
 def tighten_cuts(mark: dict, silences: list[tuple[float, float]]) -> list[dict]:
     """Cuts that shorten every long silent run inside `mark` to `target_ms`.
 
@@ -521,17 +547,38 @@ def tighten_cuts(mark: dict, silences: list[tuple[float, float]]) -> list[dict]:
     return cuts
 
 
-def _no_silence_reason(mark: dict, silence_db: float | None) -> str:
-    """Why a `tighten` mark found nothing, naming the threshold that looked."""
+def _no_silence_reason(mark: dict, silence_db: float | None, longest: float | None = None) -> str:
+    """Why a `tighten` mark found nothing, naming the pause that was measured.
+
+    "no silence" used to be a claim with no number behind it, and on EP5 it was
+    the recorded reason for 60 of 67 tighten marks -- which reads as the model
+    inventing pauses rather than the detector measuring a real one that was
+    simply shorter than the target. Every drop now names the longest run the
+    detector actually found in the span, and the threshold it found it at.
+    """
     target_ms = float(mark.get("target_ms") or 0.0)
-    if silence_db is None:
-        return f"no silence longer than target_ms ({target_ms:.0f} ms) inside the span"
-    return f"no silence below {silence_db:.1f} dBFS longer than {target_ms:.0f} ms inside the span"
+    if longest is None:
+        if silence_db is None:
+            return f"no silence longer than target_ms ({target_ms:.0f} ms) inside the span"
+        return f"no silence below {silence_db:.1f} dBFS longer than {target_ms:.0f} ms inside the span"
+    measured = f"longest pause {longest:.2f} s < target {target_ms / 1000.0:.2f} s"
+    return measured if silence_db is None else f"{measured} (silence below {silence_db:.1f} dBFS)"
 
 
-def convert_marks(marks: list[dict], silences: list[tuple[float, float]] | None = None,
+def _overlapping_cut(mark: dict, enabled_cuts: list[tuple[str, float, float]]) -> str | None:
+    """The id of the first enabled cut this mark's span overlaps, if any."""
+    start, end = float(mark["start"]), float(mark["end"])
+    for cut_id, cut_start, cut_end in enabled_cuts:
+        if start < cut_end and end > cut_start:
+            return cut_id
+    return None
+
+
+def convert_marks(marks: list[dict],
+                  silences: "list[tuple[float, float]] | Callable[[dict], list[tuple[float, float]]] | None" = None,
                   *, tighten_unavailable: str | None = None,
-                  silence_db: float | None = None) -> EditorialConversion:
+                  silence_db: float | None = None,
+                  enabled_cuts: list[tuple[str, float, float]] | None = None) -> EditorialConversion:
     """Turn validated marks into the artefacts the rest of the system consumes.
 
     `cut` and `tighten` become candidates in the exact `ai_suggest` suggestion
@@ -548,9 +595,25 @@ def convert_marks(marks: list[dict], silences: list[tuple[float, float]] | None 
     it -- which is exactly what a too-low fixed threshold did on cleaned audio.
     """
     result = EditorialConversion()
-    silences = list(silences or [])
+    # A callable is the per-span detector (splice.span_silence_runs bound to
+    # this part's audio and threshold); a list is the whole-file map callers
+    # and tests already had. Both are read the same way below.
+    if callable(silences):
+        runs_for = silences
+    else:
+        fixed = list(silences or [])
+        runs_for = lambda _mark: fixed  # noqa: E731 - one-liner adapter
+    cuts_in_plan = list(enabled_cuts or [])
     for index, mark in enumerate(marks, start=1):
         kind = mark["kind"]
+        if kind in EDIT_KINDS:
+            # An edit mark over audio an enabled cut already removes cannot be
+            # rendered: `audit_plan` rejects the pair, so the candidate would
+            # reach the queue only to fail the moment a human enabled it.
+            conflict = _overlapping_cut(mark, cuts_in_plan)
+            if conflict is not None:
+                _drop(result.dropped, mark, f"overlaps enabled cut {conflict}")
+                continue
         if kind == "cut":
             if mark["end"] - mark["start"] <= 0:
                 _drop(result.dropped, mark, "cut span is empty")
@@ -567,9 +630,10 @@ def convert_marks(marks: list[dict], silences: list[tuple[float, float]] | None 
             if tighten_unavailable:
                 _drop(result.dropped, mark, tighten_unavailable)
                 continue
-            cuts = tighten_cuts(mark, silences)
+            runs = list(runs_for(mark) or [])
+            cuts = tighten_cuts(mark, runs)
             if not cuts:
-                _drop(result.dropped, mark, _no_silence_reason(mark, silence_db))
+                _drop(result.dropped, mark, _no_silence_reason(mark, silence_db, longest_pause(mark, runs)))
                 continue
             result.candidates.extend(cuts)
         elif kind == "keep":

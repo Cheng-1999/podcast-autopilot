@@ -14,6 +14,10 @@ SCHEMA_ID = "podcast-autopilot.edit-plan/v1"
 # every plan on disk would change each file's sha256 -- the editor revision,
 # the apply stage's cache key and export freshness all read that digest.
 DEFAULT_CROSSFADE_CURVE = "tri"
+# How a removable item is rendered. "cut" takes the span out; "mute" keeps its
+# duration and replaces the audio with room tone. Same byte-identity rule as
+# the curve above: the default is omitted on disk.
+DEFAULT_ITEM_MODE = "cut"
 _REVISION = re.compile(r"[0-9a-f]{64}")
 
 
@@ -74,6 +78,12 @@ class PlanItem(BaseModel):
     # Render-time splice policy for the join this item creates (splice.py).
     # Stripped when None for the same byte-identity reason as the fields above.
     splice: SpliceOverride | None = None
+    # "cut" (remove the span) or "mute" (keep its duration, replace its audio
+    # with room tone). Only meaningful on cut/filler/repeat items; audit.py is
+    # the gate that rejects it anywhere else and rejects unknown values.
+    # Stripped when it still holds the default, so a plan written before mute
+    # mode existed survives a load-and-save byte-identically.
+    mode: str = DEFAULT_ITEM_MODE
 
 
 class RenderSettings(BaseModel):
@@ -111,6 +121,10 @@ def load_plan(path: Path) -> EditPlan:
 
 
 OPTIONAL_ITEM_FIELDS = ("gain_db", "fade_in_s", "fade_out_s", "confidence", "splice")
+# Item fields written only when they differ from their default, for the same
+# byte-identity reason as OPTIONAL_ITEM_FIELDS: a plan saved before the field
+# existed must round-trip unchanged.
+DEFAULT_ITEM_FIELDS = {"mode": DEFAULT_ITEM_MODE}
 
 
 def strip_optional_item_fields(item: dict) -> dict:
@@ -122,6 +136,9 @@ def strip_optional_item_fields(item: dict) -> dict:
     """
     for key in OPTIONAL_ITEM_FIELDS:
         if item.get(key) is None:
+            item.pop(key, None)
+    for key, default in DEFAULT_ITEM_FIELDS.items():
+        if item.get(key) == default:
             item.pop(key, None)
     # A splice override carrying only None fields is the same as no override.
     override = item.get("splice")
@@ -229,3 +246,19 @@ def make_identity_keep_plan(source: SourceInfo, profile: ProfileInfo, created: s
     """A single 'keep' item spanning the whole source, used by selftest."""
     item = PlanItem(id="item-0001", kind="keep", start=0.0, end=source.duration, reason="identity", enabled=True)
     return EditPlan(schema=SCHEMA_ID, created=created, source=source, profile=profile, items=[item])
+
+
+def is_mute(item: PlanItem) -> bool:
+    """True when this item is rendered as a mute rather than a removal.
+
+    One predicate for every caller (audit, apply, splice, autopilot, the cut
+    list) so "does this span still exist in the output?" is answered the same
+    way everywhere. `getattr` because plans assembled in code by older tests
+    hand in objects without the field.
+    """
+    return getattr(item, "mode", DEFAULT_ITEM_MODE) == "mute"
+
+
+def removes_time(item: PlanItem) -> bool:
+    """True when an enabled `item` shortens the output (a real removal)."""
+    return item.kind in ("cut", "filler", "repeat") and not is_mute(item)

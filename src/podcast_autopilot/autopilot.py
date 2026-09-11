@@ -35,7 +35,7 @@ from pathlib import Path
 
 from .audit import audit_plan, sha256_of_file
 from .config import AppConfig, AutopilotConfig
-from .plan import EditPlan, PlanItem, carve_for_cut
+from .plan import EditPlan, PlanItem, carve_for_cut, is_mute, removes_time
 
 SCHEMA_ID = "podcast-autopilot.autopilot/v1"
 RECORD_NAME = "autopilot.json"
@@ -305,7 +305,7 @@ def _number(value: object) -> float:
 # --- the engine -------------------------------------------------------------
 
 
-def _decision(candidate: _Candidate, tier: str, rules: list[str]) -> dict:
+def _decision(candidate: _Candidate, tier: str, rules: list[str], mode: str | None = None) -> dict:
     return {
         "item_id": candidate.item.id,
         "kind": candidate.item.kind,
@@ -319,12 +319,18 @@ def _decision(candidate: _Candidate, tier: str, rules: list[str]) -> dict:
         "reviews": list(candidate.reviews),
         "origin": candidate.origin,
         "severity": candidate.severity,
+        # How this proposal would be rendered if enabled: "cut" removes the
+        # span, "mute" keeps its duration (plan.PlanItem.mode). Recorded on
+        # every row, not just the auto ones, so the queue's Accept can offer
+        # the same choice the engine would have made.
+        "mode": mode if mode is not None else getattr(candidate.item, "mode", "cut"),
     }
 
 
 def _policy_document(policy: AutopilotConfig) -> dict:
     return {
         "mode": policy.mode,
+        "filler_mode": policy.filler_mode,
         "filler_min_probability": policy.filler_min_probability,
         "repeat_min_similarity": policy.repeat_min_similarity,
         "ai_max_cut_s": policy.ai_max_cut_s,
@@ -469,19 +475,34 @@ def run_autopilot(
 
     # Removal budget: the audit's own rule, applied greedily so the most
     # confident (then earliest) edits are the ones that fit.
-    removed = sum(item.end - item.start for item in items if item.enabled and item.kind in ("cut", "filler", "repeat"))
-    enabled_ids: set[str] = set()
+    removed = sum(item.end - item.start for item in items
+                  if item.enabled and removes_time(item))
+    muted = sum(item.end - item.start for item in items
+                if item.enabled and item.kind in ("cut", "filler", "repeat") and is_mute(item))
+    enabled_ids: dict[str, str] = {}
     for candidate, rules in sorted(pending, key=lambda pair: (-pair[0].confidence, pair[0].item.start)):
         span = candidate.item.end - candidate.item.start
-        if duration <= 0 or (removed + span) / duration >= limit:
-            decisions.append(_decision(candidate, "review", [*rules, "removal budget"]))
+        # `filler_mode: mute` only reaches proposals the detectors made; an AI
+        # cut is a judgement about content, and silencing it in place would
+        # leave the words' worth of dead air in the show.
+        mode = policy.filler_mode if candidate.source in ("filler", "repeat") else "cut"
+        # A mute buys no time, so it spends the mute cap (audit_plan checks it
+        # separately) instead of the removal budget.
+        spent, cap = (muted, "mute cap") if mode == "mute" else (removed, "removal budget")
+        if duration <= 0 or (spent + span) / duration >= limit:
+            decisions.append(_decision(candidate, "review", [*rules, cap], mode=mode))
             continue
-        removed += span
-        enabled_ids.add(candidate.item.id)
-        decisions.append(_decision(candidate, "auto", rules))
+        if mode == "mute":
+            muted += span
+        else:
+            removed += span
+        enabled_ids[candidate.item.id] = mode
+        decisions.append(_decision(candidate, "auto", rules, mode=mode))
 
     final_items = [
-        item.model_copy(update={"enabled": True}) if item.id in enabled_ids else item for item in items
+        item.model_copy(update={"enabled": True, "mode": enabled_ids[item.id]})
+        if item.id in enabled_ids else item
+        for item in items
     ]
     result_plan = working.model_copy(update={"items": final_items})
     audited = audit_plan(result_plan, audio_path, source_sha256=digest)

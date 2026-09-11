@@ -38,6 +38,9 @@ When `web/dist` exists, all other non-API routes serve static assets with an SPA
   - [`GET /api/episodes/{id}/parts/{part}/editor/autopilot`](#get-apiepisodesidpartsparteditorautopilot)
   - [`PATCH /api/episodes/{id}/parts/{part}/editor/autopilot/declined`](#patch-apiepisodesidpartsparteditorautopilotdeclined)
   - [`POST /api/episodes/{id}/parts/{part}/editor/joins`](#post-apiepisodesidpartsparteditorjoins)
+  - [`POST /api/episodes/{id}/parts/{part}/editor/preview`](#post-apiepisodesidpartsparteditorpreview)
+  - [`POST /api/episodes/{id}/parts/{part}/editor/export`](#post-apiepisodesidpartsparteditorexport)
+  - [`GET /api/episodes/{id}/parts/{part}/cutlist`](#get-apiepisodesidpartspartcutlist)
   - [`GET /api/episodes/{id}/parts/{part}/joins`](#get-apiepisodesidpartspartjoins)
   - [`GET /api/episodes/{id}/parts/{part}/transcript`](#get-apiepisodesidpartsparttranscript)
   - [`GET /api/episodes/{id}/parts/{part}/peaks`](#get-apiepisodesidpartspartpeaks)
@@ -463,6 +466,52 @@ Returns the status and metadata for job `{id}`.
 - `failed`: Failed with error (see `error` field).
 - `cancelled`: Aborted by user cancel request.
 
+#### Render jobs (`kind: "render"`)
+
+A job started by `.../editor/preview` (async) or `.../editor/export` carries
+`kind: "render"` plus two extra fields, and gains a `result` object once it is
+`done`:
+
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `"render"` | Distinguishes it from `run` and `clips` jobs. |
+| `mode` | `"preview"` \| `"export"` | Which render this is. |
+| `progress` | number \| null | 0..1 fraction, also emitted as SSE `progress` events. |
+| `result` | object | **Present only when `status` is `done`.** |
+
+```json
+{
+  "id": "9f2c81aa40bd",
+  "kind": "render",
+  "mode": "preview",
+  "part_id": "EP5",
+  "status": "done",
+  "progress": 1.0,
+  "result": {
+    "mode": "preview",
+    "part": "EP5",
+    "path": "out/ep5-ep09/parts/EP5/previews/9f2c81aa40bd.wav",
+    "url": "/api/media/ep5-ep09/parts/EP5/previews/9f2c81aa40bd.wav",
+    "duration_s": 3894.21,
+    "joins_flagged": 3
+  }
+}
+```
+
+- `path` is project-relative; `url` is a media URL that supports `Range`, so an
+  `<audio>` element can seek without downloading the file.
+- `joins_flagged` is how many joins the splice engine flagged for a listen.
+- Cancelling a render job kills the ffmpeg process tree and removes the partial
+  output file; the job ends as `cancelled`. An export renders to a scratch path
+  and is only moved onto `<part>.edited.wav` when it is complete, so a cancel
+  leaves the previous export -- and the `receipt.json` describing it -- intact.
+  A cancel that arrives after ffmpeg has already exited (the join measurement
+  is not interruptible) still ends the job as `cancelled` with no `result`.
+- Render jobs do **not** block the editor: `GET`/`PUT .../editor`, the cut list
+  and QC all keep working while one runs. They do exclude a `run` or `clips`
+  job for the same episode (and vice versa), and only one render per part may
+  be in flight at a time.
+
 ---
 
 ### `GET /api/jobs/{id}/events`
@@ -530,7 +579,10 @@ data: <json_payload>
 
 ### `POST /api/jobs/{id}/cancel`
 
-Signals job `{id}` to cancel. If the job is currently running, cancellation is evaluated before the start of the next stage. If queued, it is marked cancelled immediately.
+Signals job `{id}` to cancel. For a `run`/`clips` job cancellation is evaluated
+before the start of the next stage; if queued, it is marked cancelled
+immediately. For a `render` job the ffmpeg process tree is killed within ~100 ms
+and the partial output file is deleted.
 
 #### Response (200 OK)
 
@@ -615,6 +667,27 @@ Each entry in `items` represents an edit directive or proposal:
 - `filler`: Automatic hesitation sound proposal (`enabled: false` by default). Nested inside a containing `keep` span.
 - `repeat`: Automatic retake / duplicated speech proposal (`enabled: false` by default). Detected by character 4-gram Jaccard similarity across adjacent speech segments and nested inside a containing `keep` span. Appears directly in this same `GET /api/episodes/{id}/parts/{part}/plan` response alongside `filler` and `clip` items (not a new or separate endpoint).
 - `clip`: Candidate social media teaser window (`enabled: false` by default, informational, does not modify audio output).
+
+Optional `PlanItem` fields (all omitted from `plan.json` when they hold their
+default, so an older plan round-trips byte-identically):
+
+| Field | Type | Applies to | Meaning |
+|---|---|---|---|
+| `gain_db` / `fade_in_s` / `fade_out_s` | number | `keep` | Clip gain and clip fades. |
+| `confidence` | number | `filler`, `repeat` | Detector confidence. |
+| `splice` | object | any join kind | Per-item override of the profile `splice:` policy. |
+| `mode` | `"cut"` \| `"mute"` | `cut`, `filler`, `repeat` | Default `"cut"`. |
+
+`mode: "mute"` keeps the span's **duration** in the output and replaces its
+audio with room tone (looped from the quietest window in the file, faded 5 ms
+in and out; `volume=0` when the file has no quiet window). Consequences:
+
+- A mute removes no time, so it is **not** charged against
+  `profile.max_removed_fraction`. Enabled mutes have their own ceiling at the
+  same fraction, refused with `enabled mutes silence NN% of source; limit is < NN%`.
+- A mute overlapping an enabled `protect` region is still refused.
+- A muted span creates no join, but it is listed in the joins output with its
+  `kind` suffixed `-mute` and `gap_source: "mute"`.
 
 #### Error Responses
 - `404 Not Found`: Episode, part, or `plan.json` not found.
@@ -1031,6 +1104,108 @@ shown to the human verbatim. See `docs/SPLICE-EDITORIAL-SPEC.md` and the `splice
 - `422 Unprocessable Entity`: duplicate item ids, a failed audit (the audit errors are returned), or the audio
   could not be analyzed.
 - `400 Bad Request`: the part's profile has an invalid `splice:`, `autopilot:` or `ai_suggest:` block.
+
+---
+
+### `POST /api/episodes/{id}/parts/{part}/editor/preview`
+
+Renders the draft in the request body. Two forms:
+
+- **Without** a `Prefer` header: renders inside the request and returns the WAV
+  as `audio/wav` (the original behaviour; fine for a short part).
+- **With `Prefer: respond-async`**: audits the draft, then returns `202
+  Accepted` with `{"job_id": "...", "job": {...}}` and renders in a cancellable
+  background job (see *Render jobs* above). The rendered file lands in
+  `out/<episode>/parts/<part>/previews/<job_id>.wav`; the newest 3 previews per
+  part are kept and older ones are deleted when a new render finishes.
+
+A preview never touches `<part>.edited.wav`, `plan.json` or `receipt.json`.
+
+#### Request body
+
+```json
+{ "revision": "<plan sha256>", "items": [ /* PlanItem[] */ ], "render": { } }
+```
+
+#### Error responses
+- `409 Conflict`: `revision` does not match the saved plan, the episode has a
+  `run`/`clips` job, or this part already has a render in flight (the message
+  names the running job id). A save that lands after the `202` does not fail
+  the job: an async preview renders the `items` it was given, not the plan.
+- `422 Unprocessable Entity`: the draft failed `audit_plan` (array of reasons).
+
+---
+
+### `POST /api/episodes/{id}/parts/{part}/editor/export`
+
+Renders `<part>.edited.wav` and rewrites `receipt.json` from the **saved** plan
+(never an unsaved draft), through exactly the pipeline `apply` stage's code
+path, and marks that stage cached so a later `run` reuses the file. Returns
+`202 Accepted` with `{"job_id": ..., "job": {...}}`.
+
+The editor stays writable while the export runs, so the saved plan may change
+mid-render. The receipt then names the revision that was actually rendered, and
+the `apply` stage is **not** marked cached -- the next `run` re-renders rather
+than shipping a file that does not match the plan on disk.
+
+#### Request body
+
+```json
+{ "revision": "<plan sha256>" }
+```
+
+#### Error responses
+- `409 Conflict`: `revision` is not the saved revision (save first), the
+  episode has a `run`/`clips` job, or this part is already rendering.
+- `422 Unprocessable Entity`: the saved plan failed `audit_plan`.
+
+---
+
+### `GET /api/episodes/{id}/parts/{part}/cutlist`
+
+The enabled removals of the saved plan, for another editing tool.
+
+| Query | Values | Default |
+|---|---|---|
+| `format` | `json` \| `edl` | `json` |
+
+Both forms send `Content-Disposition: attachment; filename="<part>.cutlist.<ext>"`.
+
+#### Response (200 OK, `format=json`)
+
+```json
+{
+  "part": "EP5",
+  "revision": "<plan sha256>",
+  "fps": 25,
+  "cuts": [
+    {
+      "id": "manual-0003", "kind": "cut", "mode": "cut",
+      "source_in": 12.4, "source_out": 14.9,
+      "refined_in": 12.31, "refined_out": 15.02,
+      "reason": "dead air"
+    }
+  ]
+}
+```
+
+`source_*` is what the human approved; `refined_*` is what the render actually
+takes out after splice refinement. `mode` is `"cut"` or `"mute"`.
+
+#### Response (200 OK, `format=edl`)
+
+A CMX3600 EDL at **25 fps**, `text/plain`: a `TITLE:` line, `FCM: NON-DROP
+FRAME`, then one event per *kept* segment with source and record timecode, a
+`* FROM CLIP NAME:` line and a `* CUT:` comment naming the cut that follows it.
+Timecode truncates rather than rounds, so 100.5 s is `00:01:40:12`.
+
+A muted span removes no time, so it never splits an event: it appears inside
+the event that contains it as an `M2   AX  ... <record timecode>` line plus a
+`* MUTE: <id> ...` comment.
+
+#### Error responses
+- `404 Not Found`: the part has no `plan.json` yet.
+- `422 Unprocessable Entity`: unknown `format`, or `plan.json` cannot be read.
 
 ---
 

@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from podcast_autopilot.plan import (
+    DEFAULT_ITEM_FIELDS,
     OPTIONAL_ITEM_FIELDS,
     SCHEMA_ID,
     EditPlan,
@@ -65,6 +66,9 @@ def _legacy_plan(tmp_path: Path, curve: str | None = None) -> Path:
         # the shape a real plan.json has as new optional fields are added.
         for key in OPTIONAL_ITEM_FIELDS:
             item.pop(key, None)
+        for key, default in DEFAULT_ITEM_FIELDS.items():
+            if item.get(key) == default:
+                item.pop(key, None)
     if curve is None:
         document["render"].pop("crossfade_curve")
     else:

@@ -628,28 +628,30 @@ def test_each_archived_candidate_carries_the_provenance_of_the_run_that_made_it(
 
 
 def test_tighten_scans_at_the_splice_silence_threshold_not_the_pause_policy(editor, monkeypatch):
-    """The spec asks for the silent runs inside the span at `splice.silence_db`.
-    The pause detector's own `0LU` costs a second full-file loudnorm probe and
-    its 0.6 s minimum hides every pause a tighten mark wants shortened."""
+    """The spec asks for the silent runs inside the span at `splice.silence_db`,
+    measured on the decoded span (C2) rather than by a whole-file
+    `silencedetect` pass whose 0.6 s minimum hid every pause a tighten mark
+    wants shortened."""
     from podcast_autopilot.server import routes as routes_mod
 
     seen: dict = {}
 
-    def fake_detect(path, config=None, integrated_lufs=None):
-        seen["noise"] = config.pauses.noise
-        seen["min_duration"] = config.pauses.min_duration
+    def fake_runs(path, start, end, threshold_db, config=None, **kwargs):
+        seen["threshold_db"] = threshold_db
+        seen["span"] = (start, end)
+        seen["pad_s"] = kwargs.get("pad_s")
         return [(5.0, 6.0)]
 
     client, url, _directory = editor
     configured_profile(Path.cwd(), extra={"splice": {"silence_db": -50},
                                           "pauses": {"noise": "0LU", "min_duration": 0.6}})
-    monkeypatch.setattr(routes_mod.pauses_mod, "detect_silences", fake_detect)
+    monkeypatch.setattr(routes_mod.splice_mod, "span_silence_runs", fake_runs)
 
     body = client.post(url + "/editorial", json={"revision": _revision(client, url)}).json()
 
-    assert seen["noise"] == "-50dB", "an absolute threshold, so no loudnorm probe is needed"
-    # target_ms 600 + the smallest cut worth making: anything shorter cannot
-    # produce a tighten cut at all.
-    assert seen["min_duration"] == pytest.approx(0.61)
+    assert seen["threshold_db"] == -50, "an absolute threshold, so no loudnorm probe is needed"
+    # Only the span is decoded, padded so a pause across the mark's edge is
+    # measured as one run rather than clipped into two short ones.
+    assert seen["pad_s"] == routes_mod.EDITORIAL_SPAN_PAD_S
     candidate = next(c for c in body["candidates"] if c["mark_kind"] == "tighten")
     assert (candidate["start"], candidate["end"]) == pytest.approx((5.3, 5.7))

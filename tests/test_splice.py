@@ -850,7 +850,10 @@ def test_the_tighten_conversion_uses_the_same_resolved_threshold(tmp_path):
     relative_db, followed = convert(SpliceConfig().silence_db)
 
     assert fixed.candidates == []
-    assert fixed.dropped[0]["reason"] == "no silence below -45.0 dBFS longer than 500 ms inside the span"
+    # The drop names the pause the detector measured, not just the threshold
+    # it looked at (C2): at -45 dBFS the room tone reads as content, so the
+    # longest silent run inside the span is zero.
+    assert fixed.dropped[0]["reason"] == "longest pause 0.00 s < target 0.50 s (silence below -45.0 dBFS)"
     [candidate] = followed.candidates
     assert relative_db > fixed_db
     # The 2 s pause keeps 500 ms centred in it and the rest becomes the cut.

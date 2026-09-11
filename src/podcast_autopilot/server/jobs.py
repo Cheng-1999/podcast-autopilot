@@ -17,16 +17,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from .. import apply as apply_mod
 from .. import assemble as assemble_mod
 from .. import audit as audit_mod
 from .. import clips as clips_mod
+from .. import ffmpeg as ffmpeg_mod
+from .. import plan as plan_mod
 from .. import probe as probe_mod
 from .. import run as run_mod
+from .. import splice as splice_mod
 from .. import transcribe as transcribe_mod
 from .. import voice_chain as voice_chain_mod
 from ..config import AppConfig
+from . import media as media_mod
 
 TERMINAL_STATUSES = {"done", "failed", "cancelled"}
+
+# How many rendered previews a part keeps. A preview is a 66-minute WAV; the
+# browser only ever plays the newest, and the two before it exist so a human
+# can A/B the last few drafts without re-rendering.
+PREVIEW_RETENTION = 3
 
 # A stage can legitimately run for a long time (e.g. `large-v3` transcription
 # of a 90-minute episode on CPU), so this is deliberately generous -- it only
@@ -50,6 +60,23 @@ class EpisodeBusyError(RuntimeError):
     def __init__(self, episode_id: str) -> None:
         super().__init__(f"episode {episode_id!r} already has an active job")
         self.episode_id = episode_id
+
+
+class RenderBusyError(RuntimeError):
+    """Raised when a part already has a preview/export render in flight.
+
+    Carries the running job's id so the endpoint can tell the browser which
+    job to watch (or cancel) instead of just refusing.
+    """
+
+    def __init__(self, part_id: str, job_id: str) -> None:
+        super().__init__(f"part {part_id!r} is already rendering (job {job_id})")
+        self.part_id = part_id
+        self.job_id = job_id
+
+
+class RenderError(RuntimeError):
+    """A render job refused its inputs (stale revision, failed audit)."""
 
 
 @dataclass
@@ -186,6 +213,10 @@ class Job:
         part_dir: Optional[Path] = None,
         render: bool = False,
         audio_path: Optional[Path] = None,
+        mode: str = "",
+        items: Optional[list] = None,
+        render_settings: Optional[object] = None,
+        revision: str = "",
     ):
         self.id = job_id
         self.episode_id = episode_id
@@ -202,6 +233,13 @@ class Job:
         self.part_dir = Path(part_dir) if part_dir is not None else None
         self.render = render
         self.audio_path = Path(audio_path) if audio_path is not None else None
+        # Render jobs (kind="render") only.
+        self.mode = mode  # "preview" | "export"
+        self.items = items
+        self.render_settings = render_settings
+        self.revision = revision
+        self.result: Optional[dict] = None
+        self.progress: Optional[float] = None
 
         self.status = "queued"  # queued|running|done|failed|cancelled
         self.error: Optional[str] = None
@@ -260,7 +298,7 @@ class Job:
             return True
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "id": self.id,
             "episode_id": self.episode_id,
             "kind": self.kind,
@@ -279,6 +317,14 @@ class Job:
             "log_path": str(self.log_path) if self.log_path else None,
             "event_count": len(self._events),
         }
+        if self.kind == "render":
+            # Only on render jobs: adding keys to every job document would
+            # change the shape the dashboard's run/clips polling already reads.
+            data["mode"] = self.mode
+            data["progress"] = self.progress
+        if self.result is not None:
+            data["result"] = self.result
+        return data
 
 
 class JobManager:
@@ -350,26 +396,93 @@ class JobManager:
         self._queue.put(job_id)
         return job
 
+    def submit_render(
+        self,
+        episode_id: str,
+        part_id: str,
+        part_dir: Path,
+        config: AppConfig,
+        *,
+        mode: str,
+        items: Optional[list] = None,
+        render: Optional[object] = None,
+        revision: str,
+        out_dir: Path = Path("out"),
+        profile_config_path: Optional[Path] = None,
+        audio_path: Optional[Path] = None,
+    ) -> Job:
+        """Queue a preview or export render of one part on its own thread.
+
+        Deliberately *not* on the single pipeline queue: a render is the one
+        long job a human starts while sitting in the editor, and putting it
+        behind a running `run` (or in front of one) would make `Render
+        preview` mean "wait for the transcription of another episode". The
+        exclusions it does keep are the ones that share files: a `run` or
+        `clips` job for the same episode rewrites the part, and two renders of
+        the same part would fight over the same outputs.
+
+        `mode` is "preview" (renders into `previews/<job id>.wav`, touching
+        nothing else) or "export" (renders `<part>.edited.wav` and its receipt
+        through `run.render_part_export`). `items`/`render` are the editor's
+        draft for a preview; an export ignores them and renders the saved plan
+        `revision` names.
+        """
+        if mode not in ("preview", "export"):
+            raise ValueError(f"render mode must be 'preview' or 'export', got {mode!r}")
+        job_id = uuid.uuid4().hex[:12]
+        job = Job(
+            job_id, episode_id, kind="render", config=config, out_dir=out_dir,
+            part_id=part_id, part_dir=part_dir, audio_path=audio_path,
+            profile_config_path=profile_config_path,
+            mode=mode, items=items, render_settings=render, revision=revision,
+        )
+        with self._lock:
+            if episode_id in self._deleting:
+                raise EpisodeDeletingError(episode_id)
+            if episode_id in self._abandoned_episodes:
+                raise EpisodeBusyError(episode_id)
+            for existing in self._jobs.values():
+                if existing.episode_id != episode_id or existing.status not in ("queued", "running"):
+                    continue
+                if existing.kind != "render":
+                    raise EpisodeBusyError(episode_id)
+                if existing.part_id == part_id:
+                    raise RenderBusyError(part_id, existing.id)
+            self._jobs[job_id] = job
+        threading.Thread(target=self._run_render_job, args=(job,),
+                         name=f"dashboard-render-{job_id}", daemon=True).start()
+        return job
+
     def get(self, job_id: str) -> Optional[Job]:
         with self._lock:
             return self._jobs.get(job_id)
 
-    def _active_job_for_episode_locked(self, episode_id: str) -> Optional[Job]:
+    def _active_job_for_episode_locked(self, episode_id: str, *, include_render: bool = True) -> Optional[Job]:
         """Caller must hold self._lock."""
         for job in self._jobs.values():
-            if job.episode_id == episode_id and job.status in ("queued", "running"):
-                return job
+            if job.episode_id != episode_id or job.status not in ("queued", "running"):
+                continue
+            if not include_render and job.kind == "render":
+                continue
+            return job
         return None
 
     def active_job_for_episode(self, episode_id: str) -> Optional[Job]:
         with self._lock:
             return self._active_job_for_episode_locked(episode_id)
 
-    def _episode_busy_locked(self, episode_id: str) -> bool:
+    def _episode_busy_locked(self, episode_id: str, *, include_render: bool = True) -> bool:
         """Caller must hold self._lock. True if a job is queued/running for
         this episode, or if a timed-out job's abandoned thread might still
-        be writing its output (see `_abandoned_episodes`)."""
-        if self._active_job_for_episode_locked(episode_id) is not None:
+        be writing its output (see `_abandoned_episodes`).
+
+        `include_render=False` is the editor's view of "busy": a preview or
+        export render reads `plan.json` once, up front, and then only writes
+        files of its own, so it must not lock the human out of the editor for
+        the several minutes a 66-minute part takes. It still counts for
+        `run`/`clips`/delete, which do rewrite the part.
+        """
+        if self._active_job_for_episode_locked(episode_id, include_render=include_render) is not None:
             return True
         return episode_id in self._abandoned_episodes or episode_id in self._editing
 
@@ -377,7 +490,7 @@ class JobManager:
     def edit_episode(self, episode_id: str):
         """Reserve an episode against jobs, deletion and other editor writes."""
         with self._lock:
-            if episode_id in self._deleting or self._episode_busy_locked(episode_id):
+            if episode_id in self._deleting or self._episode_busy_locked(episode_id, include_render=False):
                 raise EpisodeBusyError(episode_id)
             self._editing.add(episode_id)
         try:
@@ -473,6 +586,51 @@ class JobManager:
         with self._lock:
             self._abandoned_episodes.discard(episode_id)
 
+    def _run_render_job(self, job: Job) -> None:
+        """Thread body for a render job: status, log tee, and terminal state.
+
+        A render never joins the pipeline queue, so it has none of
+        `_run_job_with_timeout`'s watchdog machinery -- it is cancellable for
+        real (`ffmpeg.kill_process_tree`), which is the thing the watchdog
+        exists to approximate for stages that are not.
+        """
+        _install_output_proxies()
+        project_root = Path(job.out_dir).parent
+        try:
+            job.status = "running"
+            job.started_at = time.time()
+            job.progress = 0.0
+            job.add_event("job_started")
+            job.log_path = Path(job.out_dir) / job.episode_id / f"dashboard-job-{job.id}.log"
+            job.log_path.parent.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}"
+            job.finish_if_active("failed", error=msg, event="job_failed", message=msg)
+            return
+        try:
+            with open(job.log_path, "w", encoding="utf-8") as logf:
+                tee_out, tee_err = _TeeWriter(logf, job), _TeeWriter(logf, job)
+                stdout_token = _stdout_writer.set(tee_out)
+                stderr_token = _stderr_writer.set(tee_err)
+                try:
+                    _run_render(job, project_root)
+                finally:
+                    _stdout_writer.reset(stdout_token)
+                    _stderr_writer.reset(stderr_token)
+        except ffmpeg_mod.FFmpegCancelled:
+            job.finish_if_active("cancelled", event="job_cancelled")
+        except (RenderError, ValueError) as exc:
+            job.finish_if_active("failed", error=str(exc), event="job_failed", message=str(exc))
+        except Exception as exc:  # pragma: no cover - defensive: never leave a job stuck "running"
+            msg = f"{type(exc).__name__}: {exc}"
+            job.finish_if_active("failed", error=msg, event="job_failed", message=msg)
+        else:
+            if job.cancel_requested and job.result is None:
+                job.finish_if_active("cancelled", event="job_cancelled")
+            else:
+                job.progress = 1.0
+                job.finish_if_active("done", event="job_finished")
+
     def _run_job(self, job: Job) -> None:
         # Pytest and some hosted runtimes swap the process streams between
         # lifecycle phases.  Re-check here, immediately before any job setup
@@ -533,6 +691,170 @@ class JobManager:
             job.finish_if_active("failed", error=msg, event="job_failed", message=msg)
         else:
             job.finish_if_active("done", event="job_finished")
+
+
+def _plan_revision(plan_path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(Path(plan_path).read_bytes()).hexdigest()
+
+
+def _render_candidate(job: Job) -> tuple[object, Path, Path]:
+    """The audited plan this render will produce, plus its plan/audio paths.
+
+    Re-read and re-checked here rather than trusted from the request: the
+    endpoint validated the same things synchronously (so the human gets a 409
+    or a 422 instead of a failed job), but a render can start seconds later and
+    the plan on disk is the only thing that decides what gets rendered.
+    """
+    part_dir = Path(job.part_dir)
+    plan_path = part_dir / "plan.json"
+    audio_path = Path(job.audio_path) if job.audio_path is not None else part_dir / f"{job.part_id}.clean.wav"
+    if not plan_path.is_file() or not audio_path.is_file():
+        raise RenderError("Run the episode first to prepare its audio and edit plan.")
+    # A preview of the editor's own draft does not render the saved plan -- it
+    # only borrows its source/profile/render defaults -- so a save that lands
+    # between the 202 and this read must not fail it; the editor is supposed
+    # to stay usable while a render runs. An export renders the saved plan,
+    # and renders the revision the human asked for or nothing.
+    if _plan_revision(plan_path) != job.revision and not (job.mode == "preview" and job.items is not None):
+        raise RenderError("The plan changed in another session; reload the editor and render again.")
+    plan = plan_mod.load_plan(plan_path)
+    if job.mode == "preview":
+        if job.items is not None:
+            if len({item.id for item in job.items}) != len(job.items):
+                raise RenderError("Edit identifiers must be unique.")
+            plan = plan.model_copy(update={"items": list(job.items)})
+        if job.render_settings is not None:
+            plan = plan.model_copy(update={"render": job.render_settings})
+    result = audit_mod.audit_plan(plan, audio_path)
+    if not result.ok:
+        raise RenderError("; ".join(result.errors))
+    return plan, plan_path, audio_path
+
+
+def _prune_previews(previews_dir: Path, keep: int = PREVIEW_RETENTION) -> list[Path]:
+    """Delete all but the newest `keep` preview WAVs; returns what went."""
+    try:
+        files = [entry for entry in previews_dir.glob("*.wav") if entry.is_file() and not entry.is_symlink()]
+    except OSError:  # pragma: no cover - defensive
+        return []
+    files.sort(key=lambda entry: (entry.stat().st_mtime_ns, entry.name), reverse=True)
+    removed = []
+    for stale in files[keep:]:
+        try:
+            stale.unlink()
+            removed.append(stale)
+        except OSError:  # pragma: no cover - a locked file must not fail the render
+            pass
+    return removed
+
+
+def _render_result(job: Job, output_path: Path, joins: list, project_root: Path) -> dict:
+    duration = 0.0
+    try:
+        info = ffmpeg_mod.run_ffprobe_json(output_path, job.config)
+        duration = float(info.get("format", {}).get("duration") or 0.0)
+    except Exception:  # pragma: no cover - a probe failure must not fail a finished render
+        duration = 0.0
+    try:
+        relative = str(Path(output_path).resolve().relative_to(Path(project_root).resolve()))
+    except (OSError, ValueError):
+        relative = str(output_path)
+    return {
+        "mode": job.mode,
+        "part": job.part_id,
+        "path": relative.replace("\\", "/"),
+        "url": media_mod.to_media_url(Path(project_root), Path(output_path)),
+        "duration_s": round(duration, 3),
+        "joins_flagged": len(splice_mod.listen_joins(joins)),
+    }
+
+
+def _run_render(job: Job, project_root: Path) -> None:
+    """Render a preview or an export for one part, reporting progress."""
+    plan, plan_path, audio_path = _render_candidate(job)
+    part_dir = Path(job.part_dir)
+    job.add_event("started", stage="render", part=job.part_id)
+    t0 = time.monotonic()
+
+    def on_progress(fraction: float) -> None:
+        job.progress = round(max(0.0, min(1.0, float(fraction))), 4)
+        job.add_event("progress", stage="render", part=job.part_id, progress=job.progress)
+
+    should_cancel = lambda: job.cancel_requested  # noqa: E731 - one-liner predicate
+
+    if job.mode == "preview":
+        previews = part_dir / "previews"
+        previews.mkdir(parents=True, exist_ok=True)
+        output_path = previews / f"{job.id}.wav"
+        try:
+            _rendered, joins = apply_mod.apply_plan_with_joins(
+                plan, audio_path, part_dir, job.config,
+                transcript=run_mod.part_transcript(part_dir),
+                progress=on_progress, should_cancel=should_cancel, out_path=output_path,
+            )
+        except BaseException:
+            output_path.unlink(missing_ok=True)
+            raise
+        _prune_previews(previews)
+    else:
+        # `render_part_export` renders to a scratch path and only moves it onto
+        # `<part>.edited.wav` when the render is complete, so a cancel leaves
+        # the previous good export (and the receipt describing it) intact; it
+        # deletes its own partial. Nothing to clean up here.
+        # `plan_sha256`: the receipt must name the revision this render read,
+        # not whatever the editor saved while ffmpeg was running.
+        output_path, joins = run_mod.render_part_export(
+            part_dir, plan, audio_path, job.config, plan_path=plan_path,
+            plan_sha256=job.revision,
+            progress=on_progress, should_cancel=should_cancel,
+        )
+        _record_export_cache(job, plan_path, audio_path)
+
+    # A cancel that lands after ffmpeg exited (the join measurement is not
+    # cancellable) must still report `cancelled`: leaving `job.result` unset
+    # is what the thread body reads as "the human got the stop they asked for".
+    if job.cancel_requested:
+        raise ffmpeg_mod.FFmpegCancelled("render cancelled")
+
+    job.result = _render_result(job, output_path, joins, project_root)
+    job.add_event("finished", stage="render", part=job.part_id, elapsed=time.monotonic() - t0)
+
+
+def _record_export_cache(job: Job, plan_path: Path, clean_wav: Path) -> None:
+    """Mark the `apply` stage cached, so a later `run` reuses this export.
+
+    Without this the pipeline would re-render the identical file the next time
+    the episode is run, which on a 66-minute part is several minutes of
+    nothing. Written through run.py's own helpers so the key, the profile
+    digest and the stage version can never drift from what `run_part` checks.
+
+    The key is hashed from `plan.json` on disk, but the editor stays writable
+    for the whole render (that is the point of rendering in a job), so a save
+    that lands mid-export would key this entry to a plan that was never
+    rendered -- and the next `run` would report `apply: cached` and ship the
+    stale WAV. When the plan on disk is no longer the revision this job
+    rendered, record nothing: a re-render costs minutes, a wrong export costs
+    an episode.
+    """
+    part_dir = Path(job.part_dir)
+    cache_path = part_dir / "stage_cache.json"
+    try:
+        if _plan_revision(plan_path) != job.revision:
+            return
+    except OSError:  # pragma: no cover - unreadable plan: nothing to key on
+        return
+    try:
+        cache = run_mod._load_cache(cache_path)
+        run_mod._record(
+            cache, "apply",
+            run_mod._hash_files(plan_path, clean_wav),
+            run_mod._profile_sha256(job.profile_config_path),
+        )
+        run_mod._save_cache(cache_path, cache)
+    except OSError:  # pragma: no cover - a cache write failure must not fail the export
+        pass
 
 
 def _run_clips_job(job: Job) -> None:

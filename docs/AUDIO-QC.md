@@ -50,6 +50,30 @@ editorially wrong, and a flagged join can be exactly what the human wanted.
 Joins are also not comparable across profiles -- `splice.config_hash` in the
 receipt identifies the policy the scores were measured under.
 
+## Mutes: what a `filler-mute` row does and does not say
+
+A muted span keeps its duration and replaces its audio with the room's own
+noise floor, so it appears in the joins list (`gap_source: "mute"`, kind suffix
+`-mute`) with no `output_time` and no score: there is no discontinuity to
+measure. Two limits are worth knowing before reading such a row as "room tone
+was substituted":
+
+- The noise floor is measured by scanning only the **first 120 seconds** of the
+  part (`splice.room_tone_level`). A part whose opening two minutes are
+  continuous speech offers no quiet window, and every mute in it falls back to
+  silencing the span in place -- correct in duration, but a dropout rather than
+  room tone. The row's text is the same either way, so a mute in a part with no
+  quiet opening should be listened to.
+- `gap_ms` on a mute row is the muted duration, not room tone inserted into a
+  join; nothing is inserted. The CLI joins table prints `-` there, and every
+  other consumer guards on `gap_source == "room_tone"`.
+
+A join that lands exactly on the edge of a muted span is butt-joined by the
+render (a mute preserves timing, so there is nothing to crossfade into). Those
+rows are rewritten to `crossfade_ms: 0`, `gap_ms: 0` and carry the rule
+`abuts a muted span: rendered as a butt join`, so the receipt describes the
+render rather than the policy.
+
 ## Unknown is not a pass
 
 - Silent audio can legitimately produce `-inf` loudness and peak values. The

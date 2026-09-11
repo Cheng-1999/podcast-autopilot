@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -15,6 +17,54 @@ from .config import AppConfig, resolve_ffmpeg_binaries
 
 class FFmpegError(RuntimeError):
     pass
+
+
+class FFmpegCancelled(FFmpegError):
+    """Raised when `should_cancel()` asked for the run to stop.
+
+    A subclass of FFmpegError so every existing `except FFmpegError` still
+    catches it, but distinguishable by the render job, which reports
+    `cancelled` (and deletes the partial output) rather than `failed`.
+    """
+
+
+# How often the cancel watchdog below asks `should_cancel()`. A render of a
+# 66-minute part emits progress lines continuously, but the reader loop can
+# still sit in `readline` for a while, so the kill decision lives on its own
+# thread rather than between two parsed lines.
+CANCEL_POLL_S = 0.1
+
+
+def kill_process_tree(proc: subprocess.Popen) -> None:
+    """Terminate `proc` and everything it spawned (`ai_adapters._stop`).
+
+    ffmpeg itself spawns no children, but it is started through a shell
+    wrapper on some installs, so the tree -- never a process *name* -- is what
+    gets killed. On POSIX this relies on the caller having started the process
+    in its own session (see `start_new_session` below); without one, killing
+    the group would reach this interpreter too, so the plain kill is used.
+    """
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+        pass
 
 
 def run_ffprobe_json(path: Path, config: AppConfig | None = None) -> dict:
@@ -119,9 +169,11 @@ def run_ffmpeg(
     *,
     duration: float | None = None,
     progress: Callable[[float], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> subprocess.CompletedProcess:
-    if progress is not None and duration is not None:
-        return run_ffmpeg_with_progress(args, duration=duration, progress=progress, config=config)
+    if (progress is not None or should_cancel is not None) and duration is not None:
+        return run_ffmpeg_with_progress(args, duration=duration, progress=progress, config=config,
+                                        should_cancel=should_cancel)
     ffmpeg, _ = resolve_ffmpeg_binaries(config)
     cmd = [str(ffmpeg), "-hide_banner", "-y", *args]
     result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -138,6 +190,7 @@ def run_ffmpeg_with_progress(
     stats_period: float | None = 0.001,
     min_interval: float = 0.1,
     min_delta: float = 0.02,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> subprocess.CompletedProcess:
     """Run ffmpeg via Popen with -progress pipe:1 -nostats, streaming fraction-complete (0..1).
 
@@ -146,7 +199,7 @@ def run_ffmpeg_with_progress(
     or when progress advances by min_delta (default 0.02 / 2%), with guaranteed final
     emission at 1.0. Process lifecycle is strictly guarded with cleanup on any exception.
     """
-    if progress is None or duration is None or duration <= 0:
+    if (progress is None and should_cancel is None) or duration is None or duration <= 0:
         return run_ffmpeg(args, config)
 
     # Estimate expected output bytes from audio bitrate to support fallback progress
@@ -177,7 +230,29 @@ def run_ffmpeg_with_progress(
         text=True,
         encoding="utf-8",
         errors="replace",
+        # Only when a cancel can arrive: `kill_process_tree` uses killpg on
+        # POSIX, which would reach this interpreter if ffmpeg shared its
+        # process group.
+        **({"start_new_session": True} if (should_cancel is not None and os.name != "nt") else {}),
     )
+
+    cancelled = threading.Event()
+    watchdog: threading.Thread | None = None
+    if should_cancel is not None:
+        def _watch_for_cancel() -> None:
+            while proc.poll() is None:
+                try:
+                    wants_stop = bool(should_cancel())
+                except Exception:  # pragma: no cover - a broken predicate must not wedge the render
+                    return
+                if wants_stop:
+                    cancelled.set()
+                    kill_process_tree(proc)
+                    return
+                time.sleep(CANCEL_POLL_S)
+
+        watchdog = threading.Thread(target=_watch_for_cancel, name="ffmpeg-cancel-watchdog", daemon=True)
+        watchdog.start()
 
     stderr_lines: list[str] = []
 
@@ -198,7 +273,7 @@ def run_ffmpeg_with_progress(
             for line in proc.stdout:
                 stdout_lines.append(line)
                 frac = parse_ffmpeg_progress_line(line, duration, expected_bytes=expected_bytes)
-                if frac is not None and frac != last_emitted_fraction:
+                if progress is not None and frac is not None and frac != last_emitted_fraction:
                     now = time.monotonic()
                     should_emit = (
                         last_emitted_fraction is None
@@ -231,14 +306,19 @@ def run_ffmpeg_with_progress(
             except Exception:
                 pass
         err_thread.join(timeout=5.0)
+        if watchdog is not None:
+            watchdog.join(timeout=5.0)
 
     stderr_text = "".join(stderr_lines)
     stdout_text = "".join(stdout_lines)
 
+    if cancelled.is_set():
+        raise FFmpegCancelled("ffmpeg was cancelled")
+
     if proc.returncode != 0:
         raise FFmpegError(f"ffmpeg failed: {' '.join(cmd)}\n{stderr_text}")
 
-    if last_emitted_fraction is None or last_emitted_fraction < 1.0:
+    if progress is not None and (last_emitted_fraction is None or last_emitted_fraction < 1.0):
         progress(1.0)
 
     return subprocess.CompletedProcess(

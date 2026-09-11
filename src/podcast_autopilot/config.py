@@ -45,6 +45,9 @@ class SpliceConfigError(ValueError):
 
 
 AUTOPILOT_MODES = ("off", "review", "assist", "full")
+# How autopilot enables a filler/repeat proposal: remove the span, or keep its
+# duration and replace its audio with room tone (see plan.PlanItem.mode).
+AUTOPILOT_FILLER_MODES = ("cut", "mute")
 SPLICE_BREATH_MODES = ("keep_one", "keep_left", "keep_right", "ignore")
 SPLICE_ROOM_TONE_MODES = ("auto", "off")
 
@@ -140,6 +143,10 @@ class AutopilotConfig:
     repeat_min_similarity: float = 0.85
     ai_max_cut_s: float = 20.0
     ai_require_unanimous: bool = True
+    # "cut" removes an auto-enabled filler/repeat; "mute" keeps its duration
+    # and substitutes room tone, which buys no time but never shifts a
+    # timestamp -- the safe default for a part that is already cut to length.
+    filler_mode: str = "cut"
 
 
 @dataclass
@@ -315,6 +322,11 @@ def _load_autopilot_config(data: object) -> AutopilotConfig:
         raise AutopilotConfigError(
             f"autopilot.ai_max_cut_s must be a positive finite number; got {ai_max_cut_s}"
         )
+    filler_mode = data.get("filler_mode", "cut")
+    if filler_mode not in AUTOPILOT_FILLER_MODES:
+        raise AutopilotConfigError(
+            f"autopilot.filler_mode must be one of {list(AUTOPILOT_FILLER_MODES)}; got {filler_mode!r}"
+        )
     return AutopilotConfig(
         mode=mode,
         filler_min_probability=_validate_unit_interval(
@@ -325,6 +337,7 @@ def _load_autopilot_config(data: object) -> AutopilotConfig:
         ),
         ai_max_cut_s=ai_max_cut_s,
         ai_require_unanimous=bool(data.get("ai_require_unanimous", True)),
+        filler_mode=filler_mode,
     )
 
 

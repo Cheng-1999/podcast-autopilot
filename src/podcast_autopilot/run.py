@@ -611,26 +611,10 @@ def run_part(
             _emit(progress, stage, report.stem, "started")
             t0 = time.monotonic()
             loaded_plan = plan_mod.load_plan(plan_path)
-            transcript_data = None
-            transcript_file = part_dir / "transcript.json"
-            if transcript_file.is_file():
-                try:
-                    transcript_data = transcribe_mod.load_transcript(transcript_file)
-                except (OSError, ValueError):
-                    # The word guard is an optimisation of the silence
-                    # detector, not a precondition: an unreadable transcript
-                    # degrades the splice to detector-only, it never fails
-                    # the render.
-                    transcript_data = None
-            nested_output, joins = apply_mod.apply_plan_with_joins(
-                loaded_plan, clean_wav, part_dir, config, transcript=transcript_data
-            )
-            if nested_output != edited_wav:
-                shutil.move(str(nested_output), str(edited_wav))
-                shutil.rmtree(nested_output.parent, ignore_errors=True)
-            receipts_mod.write_receipt(
-                loaded_plan, clean_wav, plan_path, edited_wav, part_dir, config,
-                joins=joins if joins else None,
+            render_part_export(
+                part_dir, loaded_plan, clean_wav, config,
+                plan_path=plan_path,
+                should_cancel=should_cancel,
             )
             _record(cache, stage, key, profile_sha)
             _save_cache(cache_path, cache)
@@ -640,6 +624,76 @@ def run_part(
 
     report.joins = _receipt_joins(receipt_path)
     return report
+
+
+def part_transcript(part_dir: Path) -> dict | None:
+    """The part's transcript, or None when there is not a readable one.
+
+    The splice word guard is an optimisation of the silence detector, not a
+    precondition: an unreadable transcript degrades the splice to
+    detector-only, it never fails the render.
+    """
+    transcript_file = Path(part_dir) / "transcript.json"
+    if not transcript_file.is_file():
+        return None
+    try:
+        return transcribe_mod.load_transcript(transcript_file)
+    except (OSError, ValueError):
+        return None
+
+
+def render_part_export(
+    part_dir: Path,
+    plan: plan_mod.EditPlan,
+    clean_wav: Path,
+    config: AppConfig,
+    *,
+    plan_path: Path | None = None,
+    plan_sha256: str | None = None,
+    progress: Optional[Callable[[float], None]] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
+) -> tuple[Path, list]:
+    """Render one part's export and write its receipt. Returns (wav, joins).
+
+    The single implementation of "what the `apply` stage does", called both by
+    `run_part` above and by the dashboard's async export job, so the file the
+    editor's `Export part` button produces is the same file -- and the same
+    receipt -- a pipeline run would produce. Everything about caching and
+    reporting stays with the caller; this function only renders.
+
+    The render lands on a scratch path under `<part>/<stem>/` and is only moved
+    onto `<part>.edited.wav` once it is complete, so a cancelled or failed
+    export leaves the previous good export -- the one `receipt.json` still
+    describes -- untouched. The partial and its directory are removed here,
+    where the path is known; a caller must never guess at it.
+    """
+    part_dir = Path(part_dir)
+    clean_wav = Path(clean_wav)
+    plan_path = Path(plan_path) if plan_path is not None else part_dir / "plan.json"
+    edited_wav = part_dir / f"{clean_wav.stem.removesuffix('.clean')}.edited.wav"
+    pending = part_dir / clean_wav.stem / f"{clean_wav.stem}.edited.wav"
+    try:
+        nested_output, joins = apply_mod.apply_plan_with_joins(
+            plan, clean_wav, part_dir, config,
+            transcript=part_transcript(part_dir),
+            progress=progress,
+            should_cancel=should_cancel,
+            out_path=pending,
+        )
+    except BaseException:
+        pending.unlink(missing_ok=True)
+        if pending.parent != part_dir:
+            shutil.rmtree(pending.parent, ignore_errors=True)
+        raise
+    if nested_output != edited_wav:
+        shutil.move(str(nested_output), str(edited_wav))
+        shutil.rmtree(nested_output.parent, ignore_errors=True)
+    receipts_mod.write_receipt(
+        plan, clean_wav, plan_path, edited_wav, part_dir, config,
+        joins=joins if joins else None,
+        plan_sha256=plan_sha256,
+    )
+    return edited_wav, joins
 
 
 def _receipt_joins(receipt_path: Path) -> list[dict]:

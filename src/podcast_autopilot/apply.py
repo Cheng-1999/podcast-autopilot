@@ -2,15 +2,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from . import splice as splice_mod
 from .audit import ALLOWED_CROSSFADE_CURVES
 from .config import AppConfig
 from .ffmpeg import run_ffmpeg
-from .plan import EditPlan, PlanItem
+from .plan import EditPlan, PlanItem, is_mute
 from .splice import Join
 
 FILLER_CROSSFADE_SECONDS = 0.015
+# Fade at each edge of a muted span, so the substituted room tone starts and
+# stops without a step in the waveform.
+MUTE_FADE_SECONDS = 0.005
 
 
 @dataclass
@@ -32,6 +36,12 @@ class _RenderSegment:
     curve: str | None = None
     gap_s: float = 0.0
     room_tone_start: float | None = None
+    # A muted span: `start`/`end` stay in source time so the segment keeps its
+    # duration, but its audio is replaced (room tone, or `volume=0`). Joins on
+    # either side are plain concats -- a crossfade would shorten the output and
+    # a mute is defined by *not* changing the timeline.
+    mute: bool = False
+    mute_tone_start: float | None = None
 
 
 def _carve_filler_cuts(
@@ -153,6 +163,10 @@ def _join_plan(segments: list[_RenderSegment], idx: int, crossfade_seconds: floa
     positions recorded on each Join cannot drift apart.
     """
     previous, segment = segments[idx - 1], segments[idx]
+    if segment.mute or previous.mute:
+        # Butt-join: a mute preserves timing exactly, and acrossfade removes
+        # `d_left` seconds from the output at every join it makes.
+        return 0.0, 0.0, 0.0, 0.0
     base_d = splice_mod.join_crossfade(segment, crossfade_seconds, FILLER_CROSSFADE_SECONDS)
     previous_duration = previous.end - previous.start
     duration = segment.end - segment.start
@@ -178,7 +192,108 @@ def _join_output_times(segments: list[_RenderSegment], crossfade_seconds: float)
     return positions
 
 
-def _build_filter_complex(segments: list[_RenderSegment], crossfade_seconds: float, curve: str = "tri") -> tuple[str, str]:
+def _mute_filters(segment: _RenderSegment, sample_rate: int | None) -> str:
+    """The chain that replaces one span with `end - start` seconds of room tone.
+
+    `aloop` repeats the measured quiet window until it is at least as long as
+    the span, which is then trimmed back to the exact span length -- the whole
+    point of a mute is that the output timeline is unchanged. Without a quiet
+    window (`mute_tone_start is None`, or no sample rate to size the loop with)
+    the span's own audio is kept and silenced with `volume=0`, which preserves
+    the duration by construction.
+    """
+    span = max(0.0, segment.end - segment.start)
+    fade = min(MUTE_FADE_SECONDS, span / 2.0)
+    tail = [
+        f"afade=t=in:st=0:d={fade:.4f}",
+        f"afade=t=out:st={max(0.0, span - fade):.4f}:d={fade:.4f}",
+    ] if fade > 0 else []
+    if segment.mute_tone_start is not None and sample_rate and sample_rate > 0:
+        tone_start = float(segment.mute_tone_start)
+        tone_end = tone_start + splice_mod.ROOM_TONE_S
+        size = max(1, int(round(splice_mod.ROOM_TONE_S * sample_rate)))
+        filters = [
+            f"atrim=start={tone_start:.6f}:end={tone_end:.6f}",
+            "asetpts=PTS-STARTPTS",
+            f"aloop=loop=-1:size={size}",
+            f"atrim=start=0:end={span:.6f}",
+            "asetpts=PTS-STARTPTS",
+        ]
+    else:
+        filters = [
+            f"atrim=start={segment.start:.6f}:end={segment.end:.6f}",
+            "asetpts=PTS-STARTPTS",
+            "volume=0",
+        ]
+    return ",".join([*filters, *tail])
+
+
+def _apply_mutes(
+    segments: list[_RenderSegment], mutes: list[PlanItem], tone_start: float | None
+) -> list[_RenderSegment]:
+    """Split each rendered segment around the muted spans it contains.
+
+    Runs after splice refinement, so a mute can never move a join boundary:
+    the pieces either side of a mute keep the source times the refinement
+    settled on, and only the muted piece's audio is substituted. A clip fade
+    stays on the outermost piece, exactly as `_carve_filler_cuts` placed it.
+    """
+    if not mutes:
+        return segments
+    ordered = sorted(mutes, key=lambda item: item.start)
+    result: list[_RenderSegment] = []
+    for segment in segments:
+        pieces: list[_RenderSegment] = []
+        cursor = segment.start
+        for mute in ordered:
+            start = max(cursor, float(mute.start))
+            end = min(segment.end, float(mute.end))
+            if end - start <= 1e-9 or start >= segment.end:
+                continue
+            if start > cursor:
+                pieces.append(_RenderSegment(cursor, start, gain_db=segment.gain_db))
+            pieces.append(_RenderSegment(start, end, mute=True, mute_tone_start=tone_start))
+            cursor = end
+        if not pieces:
+            result.append(segment)
+            continue
+        if segment.end - cursor > 1e-9:
+            pieces.append(_RenderSegment(cursor, segment.end, gain_db=segment.gain_db))
+        # The join *before* this segment, and the clip fades that belong to its
+        # outer edges, stay where the original segment put them.
+        first, last = pieces[0], pieces[-1]
+        if not first.mute:
+            first.fade_before = segment.fade_before
+            first.crossfade_s = segment.crossfade_s
+            first.curve = segment.curve
+            first.gap_s = segment.gap_s
+            first.room_tone_start = segment.room_tone_start
+            first.fade_in_s = segment.fade_in_s
+        if not last.mute:
+            last.fade_out_s = segment.fade_out_s
+        result.extend(pieces)
+    return result
+
+
+def _output_duration(segments: list[_RenderSegment], crossfade_seconds: float) -> float:
+    """Length of the file `_build_filter_complex` will produce, in seconds.
+
+    ffmpeg reports progress as elapsed output time, so a render job needs this
+    to turn it into a fraction; it is the same arithmetic `_join_output_times`
+    walks, kept here rather than duplicated in the job runner.
+    """
+    if not segments:
+        return 0.0
+    total = segments[0].end - segments[0].start
+    for idx in range(1, len(segments)):
+        _base_d, d_left, d_right, gap = _join_plan(segments, idx, crossfade_seconds)
+        total += gap - d_left
+        total += (segments[idx].end - segments[idx].start) - d_right
+    return max(0.0, total)
+
+
+def _build_filter_complex(segments: list[_RenderSegment], crossfade_seconds: float, curve: str = "tri",
+                          sample_rate: int | None = None) -> tuple[str, str]:
     # `curve` is interpolated straight into -filter_complex. audit_plan rejects
     # an unknown curve, but apply_plan is also reachable from paths that never
     # audited (a hand-edited plan.json), so the boundary refuses it too rather
@@ -192,6 +307,10 @@ def _build_filter_complex(segments: list[_RenderSegment], crossfade_seconds: flo
     labels: list[str] = []
     for idx, seg in enumerate(segments):
         label = f"seg{idx}"
+        if seg.mute:
+            parts.append(f"[0:a]{_mute_filters(seg, sample_rate)}[{label}]")
+            labels.append(label)
+            continue
         filters = [f"atrim=start={seg.start:.6f}:end={seg.end:.6f}", "asetpts=PTS-STARTPTS"]
         if seg.gain_db is not None and abs(seg.gain_db) > 1e-4:
             filters.append(f"volume={seg.gain_db:.2f}dB")
@@ -264,6 +383,9 @@ def apply_plan_with_joins(
     *,
     transcript: dict | None = None,
     measure: bool = True,
+    progress: Callable[[float], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    out_path: Path | None = None,
 ) -> tuple[Path, list[Join]]:
     """`apply_plan`, plus the splice engine's report for every join it rendered.
 
@@ -272,14 +394,36 @@ def apply_plan_with_joins(
     predates it -- this renders byte-identically to the original `apply_plan`.
     `measure` runs the post-render join QC (rule 8) and fills in each join's
     score and flags.
+
+    `progress` receives a 0..1 fraction of the render (analysis, then ffmpeg,
+    then measurement) and `should_cancel` is polled while ffmpeg runs; when it
+    turns true the process tree is killed and `ffmpeg.FFmpegCancelled` is
+    raised, leaving the caller to remove whatever partial file exists.
+    `out_path` overrides the `<out_dir>/<stem>/<stem>.edited.wav` destination
+    so a preview render can never land on the export.
     """
     audio_path = Path(audio_path)
     stem = audio_path.stem
-    target_dir = Path(out_dir) / stem
-    target_dir.mkdir(parents=True, exist_ok=True)
-    output_path = target_dir / f"{stem}.edited.wav"
+    if out_path is not None:
+        output_path = Path(out_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        target_dir = Path(out_dir) / stem
+        target_dir.mkdir(parents=True, exist_ok=True)
+        output_path = target_dir / f"{stem}.edited.wav"
 
-    cuts = sorted((item for item in plan.items if item.enabled and item.kind == "cut"), key=lambda it: it.start)
+    def report(fraction: float) -> None:
+        if progress is not None:
+            progress(max(0.0, min(1.0, fraction)))
+
+    # A muted span leaves its audio in place (replaced, not removed), so it
+    # must not carve a keep item, must not join anything, and must not appear
+    # in the cut complement below.
+    mutes = [item for item in plan.items
+             if item.enabled and item.kind in ("cut", "filler", "repeat") and is_mute(item)]
+
+    cuts = sorted((item for item in plan.items
+                   if item.enabled and item.kind == "cut" and not is_mute(item)), key=lambda it: it.start)
     if cuts:
         spans: list[tuple[float, float]] = []
         cursor = 0.0
@@ -303,7 +447,8 @@ def apply_plan_with_joins(
         if keep_items:
             keep_items = sorted([*keep_items, *(
                 item.model_copy(update={"kind": "keep", "enabled": True})
-                for item in plan.items if item.kind == "cut" and not item.enabled
+                for item in plan.items
+                if item.kind == "cut" and (not item.enabled or is_mute(item))
             )], key=lambda it: it.start)
         if not keep_items:
             keep_items = [PlanItem(id="derived-0", kind="keep", start=0.0, end=plan.source.duration)]
@@ -327,8 +472,8 @@ def apply_plan_with_joins(
     # to the containing keep span) rather than baked into each filler's
     # start/end up front, so a filler whose padded cut would extend past a
     # keep boundary is still recognized as contained and carved, not dropped.
-    filler_items = [item for item in plan.items if item.kind == "filler"]
-    repeat_items = [item for item in plan.items if item.kind == "repeat"]
+    filler_items = [item for item in plan.items if item.kind == "filler" and not is_mute(item)]
+    repeat_items = [item for item in plan.items if item.kind == "repeat" and not is_mute(item)]
     padding_start = getattr(config, "filler_carve_padding_start_s", 0.0) if config else 0.0
     padding_end = getattr(config, "filler_carve_padding_end_s", 0.0) if config else 0.0
     segments = _carve_filler_cuts(
@@ -348,6 +493,7 @@ def apply_plan_with_joins(
     joins: list[Join] = []
     splice_cfg = splice_mod.splice_config(config)
     splice_silence_db: float | None = None
+    report(0.02)
     if splice_cfg is not None and splice_cfg.enabled:
         # Resolved once for the source: a relative `silence_db` otherwise costs
         # one loudness pass here and another on the rendered file, and the
@@ -355,8 +501,9 @@ def apply_plan_with_joins(
         # refinement did.
         splice_silence_db, _ = splice_mod.silence_threshold(splice_cfg, audio_path, config)
         joins = splice_mod.analyze_joins(plan, audio_path, transcript, config)
-        if joins:
-            segments = splice_mod.refine_segments(segments, joins)
+        spliced = [join for join in joins if join.gap_source != "mute"]
+        if spliced:
+            segments = splice_mod.refine_segments(segments, spliced)
             if not segments:
                 raise ValueError("plan has no audio left to render after splice refinement")
 
@@ -364,9 +511,26 @@ def apply_plan_with_joins(
         if not any(segment.start <= region.start and segment.end >= region.end for segment in segments):
             raise ValueError(f"Protected audio {region.id} would be removed, including configured cut padding")
 
+    sample_rate = int(getattr(plan.source, "sr", 0) or 0) or None
+    if mutes:
+        # The tone is measured once per render, never per mute, and only when
+        # the plan actually has one: a plan without mutes must render exactly
+        # as it did before mute mode existed.
+        tone_threshold = splice_silence_db
+        if tone_threshold is None:
+            tone_threshold, _note = splice_mod.silence_threshold(
+                splice_cfg or splice_mod.SpliceConfig(), audio_path, config
+            )
+        tone = splice_mod.room_tone_level(audio_path, config, sample_rate=sample_rate,
+                                          max_level_db=tone_threshold)
+        segments = _apply_mutes(segments, mutes, tone[0] if tone is not None else None)
+        if not segments:
+            raise ValueError("plan has no audio left to render after mute substitution")
+
     configured_d = plan.render.crossfade_ms / 1000.0
     curve = getattr(plan.render, "crossfade_curve", "tri") or "tri"
-    filter_complex, out_label = _build_filter_complex(segments, configured_d, curve=curve)
+    filter_complex, out_label = _build_filter_complex(segments, configured_d, curve=curve,
+                                                      sample_rate=sample_rate)
 
     args = [
         "-i", str(audio_path),
@@ -374,12 +538,23 @@ def apply_plan_with_joins(
         "-map", f"[{out_label}]",
         str(output_path),
     ]
-    run_ffmpeg(args, config)
+    report(0.05)
+    if progress is None and should_cancel is None:
+        run_ffmpeg(args, config)
+    else:
+        run_ffmpeg(
+            args, config,
+            duration=_output_duration(segments, configured_d),
+            progress=(lambda fraction: report(0.05 + 0.9 * fraction)) if progress is not None else None,
+            should_cancel=should_cancel,
+        )
+    report(0.95)
 
     if joins:
-        _record_output_times(segments, joins, configured_d)
+        _record_output_times(segments, [join for join in joins if join.gap_source != "mute"], configured_d)
         if measure:
             splice_mod.measure_joins(output_path, joins, config, silence_db=splice_silence_db)
+    report(1.0)
     return output_path, joins
 
 
@@ -389,6 +564,12 @@ def _record_output_times(segments: list[_RenderSegment], joins: list[Join], cros
     A cut at the very start or end of a part leaves one segment edge and no
     join in the output; those joins keep `output_time = None` and are simply
     not measured.
+
+    A join that abuts a muted span is butt-joined by `_join_plan` (a mute
+    preserves timing exactly, so no crossfade and no inserted room tone), and
+    the row is corrected to say so: otherwise the receipt, the QC Joins list
+    and the `X-Splice-*` headers would advertise a crossfade and a gap that
+    the render did not produce.
     """
     positions = _join_output_times(segments, crossfade_seconds)
     for idx, time in positions.items():
@@ -400,3 +581,9 @@ def _record_output_times(segments: list[_RenderSegment], joins: list[Join], cros
         )
         if match is not None and abs(match.refined[1] - boundary) <= 1e-3:
             match.output_time = time
+            if segments[idx].mute or segments[idx - 1].mute:
+                match.crossfade_ms = 0.0
+                if match.gap_source == "room_tone":
+                    match.gap_source = "none"
+                match.gap_ms = 0.0
+                match.rules.append("abuts a muted span: rendered as a butt join")

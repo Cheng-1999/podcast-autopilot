@@ -6,9 +6,14 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .plan import EditPlan
+from .plan import EditPlan, is_mute
 
 ALLOWED_KINDS = {"keep", "cut", "fade", "filler", "repeat", "clip", "protect"}
+# Kinds a human can remove, and therefore the only kinds that may carry a
+# render `mode`. A "mute" keeps the span's duration and replaces its audio
+# with room tone, so it never shortens the output.
+REMOVABLE_KINDS = ("cut", "filler", "repeat")
+ALLOWED_ITEM_MODES = {"cut", "mute"}
 ALLOWED_CROSSFADE_CURVES = {"tri", "qsin", "esin", "log", "hsin"}
 # Per-item splice overrides (plan.SpliceOverride). The ceilings are sanity
 # bounds, not policy: a 10 s "gap" or a 2 s crossfade at one join is a typo,
@@ -43,6 +48,9 @@ class AuditResult:
     errors: list[str] = field(default_factory=list)
     total_keep_duration: float = 0.0
     total_cut_duration: float = 0.0
+    # Enabled mute spans: audio replaced with room tone, duration untouched.
+    # Reported separately because it is never part of total_cut_duration.
+    total_muted_duration: float = 0.0
     coverage_ratio: float = 0.0
 
 
@@ -139,6 +147,11 @@ def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = 
         # near-silent instead of merely softened at its edges.
         fade_in = item.fade_in_s if item.fade_in_s is not None and math.isfinite(item.fade_in_s) and item.fade_in_s > 0 else 0.0
         fade_out = item.fade_out_s if item.fade_out_s is not None and math.isfinite(item.fade_out_s) and item.fade_out_s > 0 else 0.0
+        mode = getattr(item, "mode", "cut")
+        if mode not in ALLOWED_ITEM_MODES:
+            errors.append(f"item {item.id}: unknown mode '{mode}', allowed: {sorted(ALLOWED_ITEM_MODES)}")
+        elif mode != "cut" and item.kind not in REMOVABLE_KINDS:
+            errors.append(f"item {item.id}: mode '{mode}' is only valid on {list(REMOVABLE_KINDS)} items, not '{item.kind}'")
         override = getattr(item, "splice", None)
         if override is not None:
             if override.breath is not None and override.breath not in ALLOWED_BREATH_MODES:
@@ -212,7 +225,13 @@ def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = 
     # An enabled filler or repeat is rendered as a cut by apply.py, so it must
     # count toward the removal budget exactly like a "cut" item; otherwise a
     # plan could pass audit and still remove more audio than max_removed_fraction.
-    total_cut = sum(it.end - it.start for it in enabled_items if it.kind in ("cut", "filler", "repeat"))
+    # A mute leaves the span's duration in the output, so it buys no time and
+    # must not be charged against the removal budget; it gets its own cap
+    # below instead.
+    total_cut = sum(it.end - it.start for it in enabled_items
+                    if it.kind in REMOVABLE_KINDS and not is_mute(it))
+    total_muted = sum(it.end - it.start for it in enabled_items
+                      if it.kind in REMOVABLE_KINDS and is_mute(it))
     enabled_keeps = [it for it in enabled_items if it.kind == "keep"]
     if enabled_keeps:
         # Disabled partition cuts restore the gaps carved out of explicit keeps.
@@ -220,7 +239,17 @@ def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = 
     total_keep -= sum(
         f.end - f.start
         for f in enabled_items
-        if f.kind in NESTED_PROPOSAL_KINDS and any(k.start <= f.start and f.end <= k.end for k in enabled_keeps)
+        if f.kind in NESTED_PROPOSAL_KINDS and not is_mute(f)
+        and any(k.start <= f.start and f.end <= k.end for k in enabled_keeps)
+    )
+    # A muted `cut` keeps its audio in the output, but the editor carved the
+    # enclosing keep around it when the cut was made, so the span sits in
+    # neither total_keep nor total_cut and coverage would report it as gone.
+    total_keep += sum(
+        it.end - it.start
+        for it in enabled_items
+        if it.kind == "cut" and is_mute(it)
+        and not any(k.start <= it.start and it.end <= k.end for k in enabled_keeps)
     )
     max_fraction = plan.profile.max_removed_fraction
     if not math.isfinite(max_fraction) or max_fraction < 0 or max_fraction > 1:
@@ -230,6 +259,13 @@ def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = 
             ok=False,
             errors=[f"enabled cuts remove {total_cut / duration:.1%} of source; limit is < {max_fraction:.1%}"],
         )
+    # Separate ceiling, separate wording: muting half an episode removes no
+    # time at all, so the removal message above would read as a lie.
+    if total_muted > 0 and total_muted / duration >= max_fraction:
+        return AuditResult(
+            ok=False,
+            errors=[f"enabled mutes silence {total_muted / duration:.1%} of source; limit is < {max_fraction:.1%}"],
+        )
     coverage_ratio = total_keep / duration if duration > 0 else 0.0
 
     return AuditResult(
@@ -237,5 +273,6 @@ def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = 
         errors=[],
         total_keep_duration=total_keep,
         total_cut_duration=total_cut,
+        total_muted_duration=total_muted,
         coverage_ratio=coverage_ratio,
     )

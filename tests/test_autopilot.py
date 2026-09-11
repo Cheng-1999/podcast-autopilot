@@ -391,8 +391,10 @@ def test_record_shape_and_ordering(part):
     assert record["schema"] == "podcast-autopilot.autopilot/v1"
     assert record["created"] == "2026-09-10T12:00:00+00:00"
     assert record["source_sha256"] == plan.source.sha256
-    assert record["policy"] == {"mode": "assist", "filler_min_probability": 0.85, "repeat_min_similarity": 0.85,
-                                "ai_max_cut_s": 20.0, "ai_require_unanimous": True}
+    assert record["policy"] == {"mode": "assist", "filler_mode": "cut", "filler_min_probability": 0.85,
+                                "repeat_min_similarity": 0.85, "ai_max_cut_s": 20.0,
+                                "ai_require_unanimous": True}
+    assert all(decision["mode"] == "cut" for decision in record["decisions"])
     assert [(d["item_id"], d["tier"]) for d in record["decisions"]] == [
         ("filler-0002", "auto"), ("filler-0001", "auto"), ("repeat-0001", "review"), ("filler-0003", "rejected"),
     ]

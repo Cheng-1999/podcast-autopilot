@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
@@ -28,6 +28,7 @@ from ..ffmpeg import run_ffmpeg
 from ..plan import EditPlan, PlanItem, RenderSettings, plan_document, save_plan_with_history, strip_optional_item_fields
 from ..transcribe import load_transcript
 from .edit_guard import exclusive_edit
+from .jobs import EpisodeBusyError, EpisodeDeletingError, RenderBusyError
 from .media import _is_safe_segment
 from .routes import (
     _part_dir_or_404,
@@ -70,6 +71,10 @@ class EditorialRequest(BaseModel):
     revision: str
     profile: str = "default"
     style: Literal["minimal", "natural", "tight"] = ai_editorial_mod.DEFAULT_STYLE
+
+
+class ExportRequest(BaseModel):
+    revision: str
 
 
 class DeclinedRequest(BaseModel):
@@ -505,12 +510,58 @@ def get_editorial_run(episode_id: str, part_id: str, run_id: str, request: Reque
         raise HTTPException(422, "Editorial run is invalid or unreadable") from None
 
 
+def _submit_render(request: Request, episode_id: str, part_id: str, plan_path: Path, audio: Path,
+                   plan: EditPlan, config, *, mode: str, revision: str, items=None, render=None):
+    """Start a render job for this part, mapping every refusal to a status.
+
+    A render does not take the episode edit lock (see
+    `JobManager._episode_busy_locked`), so the human keeps editing while a
+    66-minute part renders; what it still cannot share is the episode with a
+    `run`/`clips` job, or the part with another render.
+    """
+    root = request.app.state.project_root
+    try:
+        job = request.app.state.job_manager.submit_render(
+            episode_id=episode_id,
+            part_id=part_id,
+            part_dir=plan_path.parent,
+            config=config,
+            mode=mode,
+            items=items,
+            render=render,
+            revision=revision,
+            out_dir=Path(root) / "out",
+            profile_config_path=_resolve_profile_config_path(plan.profile.name, base_dir=root),
+            audio_path=audio,
+        )
+    except RenderBusyError as exc:
+        raise HTTPException(409, f"This part is already rendering (job {exc.job_id}); cancel it or wait.") from None
+    except EpisodeDeletingError:
+        raise HTTPException(409, "cannot start a render: episode is being deleted") from None
+    except EpisodeBusyError:
+        raise HTTPException(409, "a job is already running for this episode") from None
+    return JSONResponse({"job_id": job.id, "job": job.to_dict()}, status_code=202)
+
+
 @router.post("/preview")
 @exclusive_edit
 def preview_editor(episode_id: str, part_id: str, body: Draft, request: Request):
+    """Render the draft. `Prefer: respond-async` returns a job, not a blob.
+
+    The synchronous form stays for the CLI-ish callers and the existing tests:
+    it renders inside the request and streams the WAV back, which is fine for
+    a two-minute part and unusable for a 66-minute one. With the header the
+    same audit runs up front -- so a stale revision is still a 409 and a bad
+    draft still a 422, before any work starts -- and the render moves to a
+    cancellable job whose output the browser plays over Range.
+    """
     path, audio = _paths(request, episode_id, part_id)
     plan = _candidate(path, audio, body)
     config = _profile_config(request, plan.profile.name)
+    if "respond-async" in request.headers.get("prefer", "").lower():
+        return _submit_render(request, episode_id, part_id, path, audio, plan, config,
+                              mode="preview", revision=body.revision,
+                              items=list(body.items), render=body.render)
     temporary = tempfile.TemporaryDirectory(prefix="podcast-preview-")
     try:
         rendered = apply_plan(plan, audio, Path(temporary.name), config)
@@ -522,6 +573,29 @@ def preview_editor(episode_id: str, part_id: str, body: Draft, request: Request)
         headers={"Cache-Control": "no-store"},
         background=BackgroundTask(temporary.cleanup),
     )
+
+
+@router.post("/export")
+@exclusive_edit
+def export_editor(episode_id: str, part_id: str, body: ExportRequest, request: Request):
+    """Render `<part>.edited.wav` and its receipt from the *saved* plan.
+
+    Deliberately not the draft: an export is the file the assemble stage and
+    every QC check read, so it must correspond to something on disk with a
+    revision. An unsaved draft is a 409 telling the human to save first, and a
+    saved plan that no longer audits is a 422 rather than a render that would
+    fail minutes later.
+    """
+    path, audio = _paths(request, episode_id, part_id)
+    plan, revision = _read(path)
+    if body.revision != revision:
+        raise HTTPException(409, "Save the plan before exporting; this draft does not match the saved revision.")
+    result = audit_plan(plan, audio)
+    if not result.ok:
+        raise HTTPException(422, result.errors)
+    config = _profile_config(request, plan.profile.name)
+    return _submit_render(request, episode_id, part_id, path, audio, plan, config,
+                          mode="export", revision=revision)
 
 
 def _preview_join(plan: EditPlan, audio: Path, plan_path: Path, config, body: "SplicePreviewRequest", start: float, end: float):

@@ -97,11 +97,15 @@ def test_mark_list_is_capped_at_two_hundred():
 def test_oversize_summary_and_bad_structure_are_dropped_but_the_run_survives():
     parsed = editorial.parse_editorial({
         "summary": "x" * 501,
-        "structure": [{"start": 0.0, "end": 99.0, "title": "too long"}, "nope"],
+        # An out-of-range structure span is clamped, not dropped (C2): it
+        # describes the same section of the episode, and dropping it used to
+        # lose the outline's ending. An inverted one is still a drop.
+        "structure": [{"start": 0.0, "end": 99.0, "title": "too long"},
+                      {"start": 5.0, "end": 1.0, "title": "inverted"}, "nope"],
         "marks": [{"kind": "cut", "start": 1.0, "end": 2.0, "reason": "keep me"}],
     }, 10.0)
     assert parsed.summary == ""
-    assert parsed.structure == []
+    assert parsed.structure == [{"start": 0.0, "end": 10.0, "title": "too long", "rules": ["clamped"]}]
     assert len(parsed.dropped) == 3
     assert len(parsed.marks) == 1
 
@@ -186,7 +190,9 @@ def test_tighten_with_no_long_enough_silence_is_dropped_with_a_reason():
     marks = _marks({"kind": "tighten", "start": 2.0, "end": 6.0, "reason": "slow", "target_ms": 600})
     converted = editorial.convert_marks(marks, [(2.0, 2.4)])
     assert converted.candidates == []
-    assert "no silence longer than target_ms" in converted.dropped[0]["reason"]
+    # The reason names the pause that was actually measured (C2), so a drop
+    # cannot read as "the model invented a pause" when the detector found one.
+    assert converted.dropped[0]["reason"] == "longest pause 0.40 s < target 0.60 s"
 
 
 def test_tighten_is_dropped_when_the_silence_detector_is_unavailable():
