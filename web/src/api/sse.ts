@@ -61,6 +61,15 @@ export const ALL_PART_STAGES = [
 
 export const ALL_PIPELINE_STAGES = [...ALL_PART_STAGES, "assemble"] as const;
 
+/** Stages a render job reports. They are not pipeline stages: a render never
+ * appears as a stage-grid column and is never skippable, but the reducer
+ * records it like any other stage and `findActiveStage` reports it, which is
+ * how the status bar shows a preview or export in flight. */
+export const RENDER_STAGES = ["render"] as const;
+
+/** Every stage name a job can send, pipeline and render alike. */
+export const ALL_JOB_STAGES = [...ALL_PIPELINE_STAGES, ...RENDER_STAGES] as const;
+
 export interface ActiveStageInfo {
   stage: string;
   progress?: number | null;

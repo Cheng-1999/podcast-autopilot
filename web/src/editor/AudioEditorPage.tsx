@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { fetchAiSuggestStatus, fetchEpisode, fetchPeaks, fetchTranscript, mediaUrl, parseReapplyOptions, runEpisode } from "../api/client";
 import { useLocale } from "../i18n";
 import { registerNavigationGuard } from "../lib/navigationGuard";
 import { formatTimeTenths } from "../lib/format";
-import { loadEditor, saveEditor, renderPreview, loadSavedVersion, backupProjectDraft, auditionSplice, type EditorSnapshot } from "./api";
+import { loadEditor, saveEditor, loadSavedVersion, backupProjectDraft, auditionSplice, type EditorSnapshot } from "./api";
+import { cutlistUrl, startExportJob, startPreviewJob, useRenderJob } from "./renderJobs";
 import { SavedVersions } from "./SavedVersions";
 import { AIReviewHistory } from "./AIReviewHistory";
 import { ChannelMonitor, type MonitorMode } from "./channelMonitor";
-import { change, crossfadeCurveOf, isDirty, undo, redo, cutSelection, enableMany, protectSelection, toggleEdit, updateItem, type History, type Selection } from "./draft";
+import { acceptRows, change, crossfadeCurveOf, isDirty, undo, redo, cutSelection, protectSelection, toggleEdit, updateItem, type History, type Selection } from "./draft";
 import { Timeline } from "./Timeline";
 import { Overview } from "./Overview";
 import { EditorTranscript } from "./EditorTranscript";
@@ -19,6 +20,7 @@ import { deliverChapters, editorialQueryKey, fetchEditorial, marksOfKind, sectio
 import { QCPanel } from "./QCPanel";
 import { JoinStrip } from "./JoinStrip";
 import { draftKey, parseDraft, canRestore, type StoredDraft } from "./recovery";
+import { REMOVABLE_KINDS, type PlanItemMode } from "../api/types";
 import "./editor.css";
 
 export function AudioEditorPage() {
@@ -85,7 +87,22 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
   const [projectBackup, setProjectBackup] = useState<"pending" | "saved" | "failed" | "">("");
   const [projectBackupItems, setProjectBackupItems] = useState("");
   const [projectBackupError, setProjectBackupError] = useState("");
-  const [preview, setPreview] = useState<{ url: string; items: string } | null>(null);
+  // `blob` separates the old synchronous render (an object URL this tab owns
+  // and must revoke) from a job's media URL (owned by the server).
+  const [preview, setPreview] = useState<{ url: string; items: string; blob: boolean } | null>(null);
+  // The moment the export landed, not a formatted string: the line is formatted
+  // at render, so switching the UI language re-reads the same instant instead of
+  // re-running the export-done side effects against the current clock.
+  const [exportInfo, setExportInfo] = useState<{ at: Date; flagged: number } | null>(null);
+  // Bumped after an export so the QC tab re-reads the joins it just wrote.
+  const [qcRefresh, setQcRefresh] = useState(0);
+  const job = useRenderJob();
+  const queryClient = useQueryClient();
+  // The draft a running preview job was submitted for: the stale check has to
+  // compare against that, not against whatever the draft is when it lands.
+  const previewItems = useRef("");
+  /** The finished job whose completion has already been acted on. */
+  const handledJob = useRef<string | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [preRoll, setPreRoll] = useState<number>(1.5);
   const [postRoll, setPostRoll] = useState<number>(1.5);
@@ -197,7 +214,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
       setStorageFailed(false);
     } catch { setStorageFailed(true); }
   }, [snapshot, history.present, crossfadeCurve, dirty, backupPending, id, part, storageAttempt]);
-  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
+  useEffect(() => () => { if (preview?.blob) URL.revokeObjectURL(preview.url); }, [preview]);
   useEffect(() => {
     const check = () => !busy && (!dirty || window.confirm(t("review.leaveConfirm")));
     setGuard(check); registerNavigationGuard(check);
@@ -206,6 +223,22 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     return () => { registerNavigationGuard(null); setGuard(() => true); window.removeEventListener("beforeunload", unload); };
   }, [dirty, busy, t, setGuard]);
   useEffect(() => { if (stale) editedAudio.current?.pause(); }, [stale]);
+  // A finished job is the only thing that moves the player or the QC tab: a
+  // preview loads its media URL, an export refreshes what reads the receipt.
+  useEffect(() => {
+    if (job.status !== "done" || !job.result || !job.jobId) return;
+    // Once per job: a re-render with the same finished job must not re-stamp
+    // the export time, throw away a QC measurement or refetch anything.
+    if (handledJob.current === job.jobId) return;
+    handledJob.current = job.jobId;
+    if (job.mode === "preview") setPreview({ url: job.result.url, items: previewItems.current, blob: false });
+    else {
+      setExportInfo({ at: new Date(), flagged: job.result.joins_flagged ?? 0 });
+      setQcRefresh(value => value + 1);
+      void queryClient.invalidateQueries({ queryKey: ["episode", id] });
+      void queryClient.invalidateQueries({ queryKey: ["joins", id, part] });
+    }
+  }, [job.status, job.mode, job.result, job.jobId, id, part, queryClient]);
   function selectTab(next: Tab) {
     setTab(next);
     // Per-viewer convenience only: a browser that refuses storage still switches.
@@ -358,14 +391,34 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     } catch (err) { setError((err as Error).message); }
     finally { if (mounted.current) setBusy(false); }
   }
+  /** One button, two servers: a server that takes `Prefer: respond-async`
+   * answers 202 and the job carries the render; an older one answers 200 with
+   * the WAV and the browser keeps the blob as before. */
   async function render() {
-    if (!snapshot || busy) return;
-    setBusy(true); setRendering(true); setError(""); audio.current?.pause(); editedAudio.current?.pause(); auditionAudio.current?.pause();
+    if (!snapshot || busy || job.active) return;
+    // The export line describes a file this preview is not: it goes with the
+    // preview it preceded, not with the next one.
+    setBusy(true); setRendering(true); setError(""); setExportInfo(null);
+    audio.current?.pause(); editedAudio.current?.pause(); auditionAudio.current?.pause();
+    previewItems.current = itemsKey;
     try {
-      const blob = await renderPreview(id, part, snapshot.revision, history.present, renderConf());
-      if (mounted.current) setPreview({ url: URL.createObjectURL(blob), items: itemsKey });
+      const started = await startPreviewJob(id, part, snapshot.revision, history.present, renderConf());
+      if (!mounted.current) return;
+      if (started.blob) setPreview({ url: URL.createObjectURL(started.blob), items: itemsKey, blob: true });
+      else job.start(started.jobId, "preview");
     } catch (err) { if (mounted.current) setError((err as Error).message); }
     finally { if (mounted.current) { setBusy(false); setRendering(false); } }
+  }
+  /** Renders `<part>.edited.wav` and its receipt from the saved plan. It never
+   * sends the draft: a dirty editor has nothing to export yet. */
+  async function exportPart() {
+    if (!snapshot || busy || dirty || job.active) return;
+    setBusy(true); setError(""); setExportInfo(null); selectTab("preview");
+    try {
+      const jobId = await startExportJob(id, part, snapshot.revision);
+      if (mounted.current) job.start(jobId, "export");
+    } catch (err) { if (mounted.current) setError((err as Error).message); }
+    finally { if (mounted.current) setBusy(false); }
   }
   function acceptSuggestion(suggestion: { start: number; end: number; reason: string }): boolean {
     try {
@@ -400,7 +453,10 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
         {dirty && backupStatus && <span className="editor-backup" role={backupStatus === "failed" ? "alert" : "status"}>{t(`editor.projectBackup.${backupStatus}`)}{backupStatus === "failed" && ` ${projectBackupError}`}</span>}
         {dirty && backupStatus === "failed" && <button className="dense-btn" onClick={() => setStorageAttempt(value => value + 1)}>{t("editor.retryBackup")}</button>}
         <button className="dense-btn" disabled={busy || !snapshot || !dirty} onClick={() => void save()}>{t("common.save")}</button>
-        <button data-tour="review-reapply" className="dense-btn primary" disabled={busy || backupPending || !snapshot} onClick={() => void save(true)}>{t("editor.saveApply")}</button>
+        <button className="dense-btn" title={t("editor.exportPartHint")} disabled={busy || backupPending || !snapshot || dirty || job.active} onClick={() => void exportPart()}>{t("editor.exportPart")}</button>
+        {/* A running render excludes a pipeline run on the server, so the
+            button that would start one is disabled rather than answered 409. */}
+        <button data-tour="review-reapply" className="dense-btn primary" disabled={busy || backupPending || !snapshot || job.active} onClick={() => void save(true)}>{t("editor.saveApply")}</button>
         <button className="dense-btn" disabled={busy} onClick={() => { if ((!dirty && !backupPending) || window.confirm(t("review.leaveConfirm"))) void reload(false); }}>{t("editor.reload")}</button>
       </div>
     </header>
@@ -541,6 +597,23 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
                 setSaved(false);
               }} />
             </label>
+            {/* Cut removes the span; mute keeps its length and replaces the
+                audio with room tone. One undo step either way. */}
+            {REMOVABLE_KINDS.includes(matchedItem.kind as (typeof REMOVABLE_KINDS)[number]) && (
+              <span className="editor-mode" role="group" aria-label={t("editor.mode.label")} title={t("editor.mode.hint")}>
+                <span className="label-caps">{t("editor.mode.label")}</span>
+                {(["cut", "mute"] as PlanItemMode[]).map(mode => (
+                  <button key={mode} type="button" className={`dense-btn${(matchedItem.mode ?? "cut") === mode ? " primary" : ""}`}
+                    aria-pressed={(matchedItem.mode ?? "cut") === mode} disabled={busy || backupPending}
+                    onClick={() => {
+                      // "cut" is the default: it is cleared, not stored, so a
+                      // round trip back leaves the plan exactly as it was.
+                      setHistory(change(history, updateItem(history.present, matchedItem.id, { mode: mode === "mute" ? "mute" : undefined })));
+                      setSaved(false);
+                    }}>{t(`editor.mode.${mode}`)}</button>
+                ))}
+              </span>
+            )}
             {/* What the splice engine will do to this cut, and the three ways
                 to overrule it. Undefined clears the override without leaving a
                 null behind in the plan. */}
@@ -580,12 +653,26 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
               setPreview(null); setSaved(false); setError("");
             }}
             onSelect={(range, itemId) => focusRange(range, itemId)}
-            onToggle={itemId => {
-              try { setHistory(current => change(current, toggleEdit(current.present, itemId))); setSaved(false); setError(""); }
+            onToggle={(itemId, mode) => {
+              try {
+                // Accepting from the queue writes the row's mode with the same
+                // change, so one undo takes both back.
+                const toggled = toggleEdit(history.present, itemId);
+                const next = mode ? updateItem(toggled, itemId, { mode: mode === "mute" ? "mute" : undefined }) : toggled;
+                setHistory(current => change(current, next)); setSaved(false); setError("");
+              }
               catch { setError(t("editor.protectedError")); }
             }}
-            onAcceptMany={itemIds => {
-              try { setHistory(current => change(current, enableMany(current.present, itemIds))); setSaved(false); setError(""); }
+            onAcceptMany={rows => {
+              try {
+                // Same rule as the single-row accept above: enabling the item
+                // and writing its removal mode are one change, so one undo
+                // takes the whole bulk accept back. Computed from the closure
+                // for the same reason as onToggle: acceptRows throws on
+                // protected audio and the catch has to see it.
+                const next = acceptRows(history.present, rows);
+                setHistory(current => change(current, next)); setSaved(false); setError("");
+              }
               catch { setError(t("editor.protectedError")); }
             }}
             onAudition={(mode, itemId) => void handleAudition(mode, itemId)}
@@ -599,6 +686,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
                 <span>{item.reason || item.kind}</span>
                 {item.gain_db !== undefined && item.gain_db !== null && <span className="mono editor-gain">{item.gain_db > 0 ? `+${item.gain_db}` : item.gain_db} dB</span>}
               </button>
+              {item.mode === "mute" && <span className="editor-badge" title={t("editor.mode.hint")}>{t("editor.mode.badge")}</span>}
               {item.kind === "cut" && (
                 <div className="editor-ab">
                   <button className="dense-btn" title={t("editor.auditionCut")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("cut", item.id)}>A</button>
@@ -630,16 +718,44 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
           }} />)}
           {/* Check export measures the saved export on disk, so only a real
               export enables it: a browser preview is never that file. */}
-          {panel("qc", <QCPanel id={id} part={part} disabled={busy || backupPending} editedAvailable={exported}
+          {panel("qc", <QCPanel id={id} part={part} disabled={busy || backupPending} editedAvailable={exported} refreshKey={qcRefresh}
             auditionable={itemId => history.present.some(item => item.id === itemId)}
             onSelect={(range, itemId) => focusRange(range, itemId)}
             onAudition={(mode, itemId) => void handleAudition(mode, itemId)} />)}
           {panel("preview", <section className="editor-preview">
             <div><h2>{t("editor.preview")}</h2><p>{t("editor.previewHint")}</p></div>
-            <button className="dense-btn primary" disabled={busy} onClick={() => void render()}>{rendering ? t("editor.rendering") : t("editor.render")}</button>
+            <div className="editor-toolbar">
+              <button className="dense-btn primary" disabled={busy || job.active} onClick={() => void render()}>{rendering || (job.active && job.mode === "preview") ? t("editor.rendering") : t("editor.render")}</button>
+              {job.active && <button className="dense-btn" onClick={() => job.cancel()}>{t("editor.job.cancel")}</button>}
+            </div>
+            {/* Only the state word is a live region: a 66-minute render would
+                otherwise re-announce the whole row on every progress frame,
+                and the progressbar already carries the percent for AT. */}
+            {job.active && <div className="render-job">
+              <span className="label-caps">{t(job.mode === "export" ? "editor.job.export" : "editor.job.preview")}</span>
+              <span className="render-bar" role="progressbar" aria-label={t("editor.job.progress")}
+                aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((job.progress ?? 0) * 100)}>
+                <i style={{ width: `${Math.round((job.progress ?? 0) * 100)}%` }} />
+              </span>
+              <span className="mono">{t("editor.job.percent", { percent: Math.round((job.progress ?? 0) * 100) })}</span>
+              <span role="status">{t(job.status === "queued" ? "editor.job.queued" : "editor.job.running")}</span>
+            </div>}
+            {/* An idle hook that still carries an error is a job the editor gave
+                up on (a refused cancel, or polls that kept failing). */}
+            {(job.status === "failed" || (job.status === "idle" && job.error)) &&
+              <p role="alert">{job.error || t("editor.job.failed")}</p>}
+            {job.status === "cancelled" && <p role="status">{t("editor.job.cancelled")}</p>}
+            {exportInfo && <p className="mono" role="status">{t("editor.exportDone", { time: exportInfo.at.toLocaleTimeString(locale), flagged: exportInfo.flagged })}</p>}
             {stale && <p role="status">{t("editor.stale")}</p>}
             {preview && !stale && <><audio ref={editedAudio} controls src={preview.url} onPlay={() => audio.current?.pause()} />
               <a className="dense-btn" href={preview.url} download={`${part}-edited.wav`}>{t("editor.download")}</a></>}
+            {/* The cut list is generated by the server from the saved plan:
+                plain links, no blob and nothing rendered here. */}
+            <div className="editor-toolbar">
+              <span className="label-caps">{t("editor.cutlist")}</span>
+              <a className="dense-btn" href={cutlistUrl(id, part, "json")} download={`${part}.cutlist.json`}>{t("editor.cutlistJson")}</a>
+              <a className="dense-btn" href={cutlistUrl(id, part, "edl")} download={`${part}.cutlist.edl`}>{t("editor.cutlistEdl")}</a>
+            </div>
           </section>)}
         </div>
       </div>

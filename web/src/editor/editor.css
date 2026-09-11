@@ -64,6 +64,9 @@
 .tx-word:hover { background: var(--surface-hover); }
 .tx-active { background: var(--surface-active); color: var(--text-primary); }
 .tx-cut { color: var(--semantic-red); text-decoration: line-through; }
+/* Muted words keep their place on the clock: grey, struck through, never the
+   red of audio that will be gone. */
+.tx-mute { color: var(--text-muted); text-decoration: line-through; }
 .tx-proposal { color: var(--semantic-amber); text-decoration: underline dotted; text-underline-offset: 3px; }
 .tx-protect { background: color-mix(in srgb, var(--semantic-amber) 18%, transparent); }
 .tx-empty { text-align: center; padding: 16px; }
@@ -111,3 +114,18 @@
   background: var(--surface-elevated);
   border: var(--border-subtle);
 }
+
+/* Render jobs: one thin bar, the percent in tabular figures, and the state in
+   words. Nothing animates; the width is the whole report. */
+.render-job { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: var(--font-size-xs); color: var(--text-muted); }
+.render-bar { display: block; flex: 1 1 120px; max-width: 220px; height: 3px; background: var(--surface-elevated); }
+.render-bar i { display: block; height: 100%; background: var(--semantic-blue); }
+.render-job .mono { font-variant-numeric: tabular-nums; color: var(--text-primary); }
+.editor-preview .mono { font-variant-numeric: tabular-nums; }
+
+/* Cut or mute: two buttons, the active one carrying the accent. A segmented
+   control, not a dropdown, because the choice is one bit. */
+.editor-mode { display: inline-flex; align-items: center; gap: 6px; }
+.editor-mode .dense-btn { min-width: 48px; }
+/* MUTE on an edit row: the span stays, its audio does not. */
+.editor-badge { font-size: var(--font-size-xs); letter-spacing: .06em; color: var(--text-muted); border: var(--border-subtle); padding: 0 4px; }

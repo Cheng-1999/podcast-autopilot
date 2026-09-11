@@ -156,7 +156,8 @@ The editor is one compact workspace instead of a vertical stack of panels:
 The inspector tabs are **Queue** (autopilot decisions), **Edits** (the cut and
 proposal list), **AI** (AI suggestions and AI review history), **Versions**
 (saved versions and project draft backups), **QC** (audio measurement) and
-**Preview** (render, play and download the edited WAV). They are real ARIA tabs
+**Preview** (render, play and download the edited WAV, and the cut list). They
+are real ARIA tabs
 with `aria-selected`; the active tab is remembered per browser tab in
 `sessionStorage` under `autopilot.editor.tab` and defaults to Queue. Below
 760px the grid stacks into one column and the tab strip wraps; there is no
@@ -219,17 +220,73 @@ segment is one span and everything below still works at segment resolution.
    draft written before render settings joined the draft identity restores with
    the saved plan's own curve.
 5. **Preview tab, Render edited preview** renders the entire part with the
-   production renderer, including its crossfades and profile settings. The
-   preview player uses edited time; the waveform and transcript always use source
-   time. Changing the draft marks the preview out of date until you render again.
-   **Download edited WAV** downloads that part preview, not the assembled episode.
+   production renderer, including its crossfades and profile settings, as a
+   background job. The preview player uses edited time; the waveform and
+   transcript always use source time. Changing the draft marks the preview out
+   of date until you render again. **Download edited WAV** downloads that part
+   preview, not the assembled episode. See Preview and export jobs below.
 6. **Save** validates and atomically replaces the plan. **Save & apply** also
-   queues the existing pipeline to update the episode export.
+   queues the existing pipeline to update the episode export. **Export part**
+   renders only this part's edited WAV and its receipt.
 
 Shortcuts: Space plays/pauses the source; Ctrl/Cmd+Z undoes; Ctrl/Cmd+Shift+Z
 redoes; Delete cuts the selection; `[` and `]` set the selection start and end
 to the playhead; Shift+A and Shift+B audition the cut and the original splice.
 Text, number and select fields keep their normal keyboard behaviour.
+
+## Preview and export jobs
+
+**Render edited preview** submits the draft with `Prefer: respond-async` and the
+server answers with a job id; the browser follows that job over the existing
+event stream and falls back to polling `GET /jobs/{id}` when the stream drops.
+While it runs the Preview tab shows a thin progress bar, the percent in tabular
+figures, and **Cancel render**, which ends the job and writes nothing. A finished
+preview is loaded into the player from its own media URL, so nothing is held as
+a blob in the browser and the file can be played with Range requests. A server
+that does not understand the async header still answers with the WAV in the
+response; that path is unchanged and the same button handles both.
+
+**Export part** in the header renders `<part>.edited.wav` and its receipt from
+the saved plan. It never sends the draft, so it is enabled only when a plan is
+loaded and there is nothing unsaved; save first. It reports progress in the same
+place as a preview, and it can be cancelled the same way. When it finishes, the
+QC tab drops the measurement it had taken of the previous file and re-reads the
+joins the export just wrote, the episode record is refreshed so **Check export**
+becomes available, and a status line names the time the export finished and how
+many joins were flagged. A failed or cancelled job is announced in the Preview
+tab, never silently.
+
+Cancelling is a real stop, not a hidden one: the job ends, the partial file is
+removed by the server, and the editor returns to the state it was in. A cancel
+the server refuses, and a job whose status reads keep failing, both end the wait
+and say why instead of leaving the progress bar up: **Render edited preview**,
+**Export part** and **Save & apply** come back without a page reload.
+
+## Removal mode: cut or mute
+
+Cuts, filler proposals and repeat proposals carry a removal mode. **Cut** removes
+the span and joins what is left. **Mute** keeps the span's duration and replaces
+its audio with room tone, so nothing downstream moves in time: chapter points,
+clip timings and anything else measured against this part stay where they were.
+Select a removable item and use the **Cut / Mute** toggle in the inspector row;
+it is one undoable change and counts as unsaved like any other edit. A muted item
+shows a `MUTE` badge in the Edits list and its words are grey and struck through
+in the transcript rather than red. Queue rows carry the same choice as a compact
+select beside **Accept**, defaulting to what the autopilot decision recorded, so
+accepting a proposal as a mute is one click. **Accept all auto** sends each row's
+mode with it, so a bulk accept is the same decision as accepting the rows one by
+one, and one undo takes the whole batch back.
+
+## Cut list export
+
+The Preview tab offers **Download cut list (JSON)** and **Download cut list
+(EDL)** beside the WAV download. Both are plain links to the server, which builds
+the list from the saved plan, so what they contain is the saved decisions, not
+the unsaved draft. JSON carries the requested and refined boundaries per removal;
+the EDL is CMX3600 at 25 fps with the cut ids in its comments. Muted spans are
+listed as mutes, never as removals. The links are always live and always
+describe the last save: with an unsaved draft on screen they are one save behind
+it, and nothing in the UI says so yet.
 
 ## Autopilot queue (Queue tab)
 
@@ -380,8 +437,9 @@ same amber dot when the join was flagged.
   from legacy plan endpoints. Separate CLI processes do not share this lock;
   avoid running the CLI against an episode while editing it in the dashboard.
 - Existing audit rules still apply, including the profile's removal limit.
-- Preview files are temporary and removed after the response is sent. The browser
-  holds the preview as a blob until replaced or the editor closes.
+- Preview renders are job output on the server, kept as the newest few per part
+  and served through the media endpoint. The browser holds no blob for them; the
+  synchronous fallback path still returns a blob that this tab owns and revokes.
 
 ## API
 
@@ -454,9 +512,9 @@ Priority order:
 1. Persist full undo history and add backup retention/management controls.
    Project draft snapshots and saved-version browsing are implemented, but
    browser Back/Forward is not intercepted by the router.
-2. Make previews asynchronous, cancellable and limited to the selected splice.
-   Current whole-part rendering and browser blob downloads can be expensive for
-   long recordings; they use an HTTP request rather than the job-progress UI.
+2. Limit a preview to the selected splice. Whole-part preview and export now run
+   as cancellable jobs with progress, but there is still no way to ask for only
+   the span being worked on.
 3. Remove unused legacy Review implementation after migrating its remaining unit
    coverage. It is no longer a reachable application screen.
 4. Add per-region gain/fades and processing bypass/A–B controls. The existing

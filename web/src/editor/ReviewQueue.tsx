@@ -1,10 +1,12 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { PlanItem } from "../api/types";
+import type { PlanItem, PlanItemMode } from "../api/types";
+import { REMOVABLE_KINDS } from "../api/types";
 import type { AutopilotDecision, AutopilotRecord, AutopilotRunResult, AutopilotTier } from "./autopilotApi";
 import { declinedKey, fetchAutopilot, isQueueCandidate, patchDeclined, runAutopilot } from "./autopilotApi";
 import { fetchLastJoins, joinFlagTitle, joinsByCutId } from "./splicesApi";
 import { editorialBadge, severityOf, type EditorialChapter } from "./editorialApi";
+import type { QueueAccept } from "./draft";
 import { EditorialBlock, SeverityTicks } from "./EditorialBlock";
 import { useLocale } from "../i18n";
 import { formatDecimal, formatTimeTenths } from "../lib/format";
@@ -15,8 +17,12 @@ export interface ReviewQueueProps {
   disabled: boolean; dirty: boolean; aiReady: boolean;
   onRun: (result: AutopilotRunResult) => void;
   onSelect: (range: { start: number; end: number }, itemId?: string) => void;
-  onToggle: (itemId: string) => void;
-  onAcceptMany: (itemIds: string[]) => void;
+  /** Accept one row. `mode` carries the row's Cut/Mute choice; callers written
+   * before mute existed still work, and an omitted mode changes nothing. */
+  onToggle: (itemId: string, mode?: PlanItemMode) => void;
+  /** Accept every pending auto row. Each row carries the same Cut/Mute choice
+   * the single-row Accept would send, so bulk accept is not a weaker accept. */
+  onAcceptMany: (rows: QueueAccept[]) => void;
   onAudition: (mode: "cut" | "original", itemId: string) => void;
   /** Enable a keep mark as a protected region on the draft, undoably. */
   onProtect: (range: { start: number; end: number }) => void;
@@ -44,6 +50,12 @@ interface QueueRow {
   origin: string | null;
   /** Severity 1-3 of the editorial mark behind it, when it has one. */
   severity: number | null;
+}
+
+/** Only a removable kind takes a Cut/Mute mode; one list, read in both the row
+ * and the bulk accept. */
+function isRemovable(kind: string): boolean {
+  return REMOVABLE_KINDS.includes(kind as (typeof REMOVABLE_KINDS)[number]);
 }
 
 /** Same rule as the backend: explicit confidence, else parsed from the proposal reason. */
@@ -80,6 +92,9 @@ export function ReviewQueue(props: ReviewQueueProps) {
   const [runError, setRunError] = useState<string | null>(null);
   const [declineError, setDeclineError] = useState<string | null>(null);
   const [showSkipped, setShowSkipped] = useState(false);
+  // Per-row Cut/Mute choice, kept until the row is accepted. The default comes
+  // from the decision, then from the item, then from "cut".
+  const [modes, setModes] = useState<Record<string, PlanItemMode>>({});
   const storageKey = `autopilot.queue.skipped:${id}:${part}`;
   const [localDeclined, setLocalDeclined] = useState<string[]>(() => readSkipped(storageKey));
   const [storageFailed, setStorageFailed] = useState(false);
@@ -139,9 +154,9 @@ export function ReviewQueue(props: ReviewQueueProps) {
     [record, localDeclined],
   );
   const visible = showSkipped ? rows : rows.filter(row => !declined.has(row.key));
-  const pendingAuto = rows
+  const pendingAuto: QueueAccept[] = rows
     .filter(row => row.tier === "auto" && row.item && !row.item.enabled && !declined.has(row.key))
-    .map(row => row.item!.id);
+    .map(row => ({ id: row.item!.id, mode: isRemovable(row.item!.kind) ? modeOf(row) : undefined }));
 
   async function handleRun() {
     // The run replaces the plan on disk, not only the draft, so it always asks.
@@ -180,6 +195,10 @@ export function ReviewQueue(props: ReviewQueueProps) {
       const detail = error instanceof Error ? error.message : String(error);
       setDeclineError(`${t("editor.queue.declineFailed")} ${detail}`);
     }
+  }
+
+  function modeOf(row: QueueRow): PlanItemMode {
+    return modes[row.key] ?? row.decision?.mode ?? row.item?.mode ?? "cut";
   }
 
   function kindLabel(kind: string): string {
@@ -339,9 +358,24 @@ export function ReviewQueue(props: ReviewQueueProps) {
                             {item.enabled ? (
                               <span className="queue-state">{t("editor.queue.accepted")}</span>
                             ) : (
-                              <button className="dense-btn primary" disabled={disabled} onClick={() => props.onToggle(item.id)}>
-                                {t("editor.queue.accept")}
-                              </button>
+                              <>
+                                {isRemovable(item.kind) && (
+                                  <select
+                                    className="queue-mode"
+                                    aria-label={t("editor.mode.select")}
+                                    title={t("editor.mode.hint")}
+                                    value={modeOf(row)}
+                                    disabled={disabled}
+                                    onChange={event => setModes(current => ({ ...current, [row.key]: event.target.value as PlanItemMode }))}
+                                  >
+                                    <option value="cut">{t("editor.mode.cut")}</option>
+                                    <option value="mute">{t("editor.mode.mute")}</option>
+                                  </select>
+                                )}
+                                <button className="dense-btn primary" disabled={disabled} onClick={() => props.onToggle(item.id, isRemovable(item.kind) ? modeOf(row) : undefined)}>
+                                  {t("editor.queue.accept")}
+                                </button>
+                              </>
                             )}
                           </>
                         )}

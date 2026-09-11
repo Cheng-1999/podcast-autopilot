@@ -13,6 +13,9 @@ export interface QCPanelProps {
    * work. The joins come from the last receipt and outlive the cuts that made
    * them: a deleted cut would 404/422 into the editor's error banner. */
   auditionable: (itemId: string) => boolean;
+  /** Bumped by the page after an export job: the joins and the freshness of
+   * the measured file both come from the receipt that job just wrote. */
+  refreshKey?: number;
   onSelect: (range: { start: number; end: number }, itemId?: string) => void;
   onAudition: (mode: "cut" | "original", itemId: string) => void;
 }
@@ -30,7 +33,7 @@ interface MetricRow {
 
 const MISMATCH = ["output", "plan", "source"] as const;
 
-export function QCPanel({ id, part, disabled, editedAvailable, auditionable, onSelect, onAudition }: QCPanelProps) {
+export function QCPanel({ id, part, disabled, editedAvailable, refreshKey = 0, auditionable, onSelect, onAudition }: QCPanelProps) {
   const { t, locale } = useLocale();
   const [variant, setVariant] = useState<QcVariant | null>(null);
   const [report, setReport] = useState<QcReport | null>(null);
@@ -48,8 +51,12 @@ export function QCPanel({ id, part, disabled, editedAvailable, auditionable, onS
     void fetchLastJoins(id, part)
       .then(result => { if (!cancelled) setJoins(result?.joins ?? []); })
       .catch(failure => { if (!cancelled) setJoinsError(failure instanceof Error ? failure.message : String(failure)); });
+    // A finished export replaces the file the last measurement described, so
+    // that report is retired with the joins it was read beside.
+    setReport(null);
+    setVariant(null);
     return () => { cancelled = true; };
-  }, [id, part]);
+  }, [id, part, refreshKey]);
 
   async function check(next: QcVariant) {
     setLoading(true);

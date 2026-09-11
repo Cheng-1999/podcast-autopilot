@@ -1,4 +1,4 @@
-import type { PlanItem } from "../api/types";
+import type { PlanItem, PlanItemMode } from "../api/types";
 
 export interface Selection { start: number; end: number }
 export interface History { past: PlanItem[][]; present: PlanItem[]; future: PlanItem[][] }
@@ -51,13 +51,23 @@ export function toggleEdit(items: PlanItem[], id: string): PlanItem[] {
   return items.map(row => row.id === id ? { ...row, enabled: !row.enabled } : row);
 }
 
-/** Enable every listed item in one step so the queue's "Accept all auto" is a
- * single undo. Items already enabled or missing are left untouched; a conflict
- * with protected audio throws exactly as toggleEdit does. */
-export function enableMany(items: PlanItem[], ids: string[]): PlanItem[] {
-  return ids.reduce((current, id) => {
-    const item = current.find(row => row.id === id);
-    return item && !item.enabled ? toggleEdit(current, id) : current;
+/** One accepted queue row: the plan item to enable and the removal mode the
+ * row's select (or the autopilot decision behind it) chose. */
+export interface QueueAccept { id: string; mode?: PlanItemMode }
+
+/** Accept every listed row in one step so the queue's "Accept all auto" is a
+ * single undo: each item is enabled *and* carries its row's removal mode, which
+ * is what the single-row Accept does too. Items already enabled keep their
+ * enabled state but still take the mode; missing ids are left untouched; a
+ * conflict with protected audio throws exactly as toggleEdit does.
+ * "cut" is the default and is cleared rather than stored, so a plan that was
+ * never muted stays byte-identical to the saved one. */
+export function acceptRows(items: PlanItem[], rows: QueueAccept[]): PlanItem[] {
+  return rows.reduce((current, row) => {
+    const item = current.find(entry => entry.id === row.id);
+    if (!item) return current;
+    const enabled = item.enabled ? current : toggleEdit(current, row.id);
+    return row.mode ? updateItem(enabled, row.id, { mode: row.mode === "mute" ? "mute" : undefined }) : enabled;
   }, items);
 }
 

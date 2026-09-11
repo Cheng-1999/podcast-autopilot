@@ -327,7 +327,9 @@
      Safe only here — hiding the cell in the grid would shift every track. */
   .editor-queue .queue-mark:empty { display: none; }
   .editor-queue .queue-reason { flex: 1 1 100%; white-space: normal; }
-  .editor-queue .queue-actions { flex: 1 1 100%; justify-content: flex-start; }
+  /* Four children now (audition A/B, a mode select and Accept): let them wrap
+     rather than overflow when a translated option label runs long. */
+  .editor-queue .queue-actions { flex: 1 1 100%; justify-content: flex-start; flex-wrap: wrap; }
   .editor-queue .queue-conf { width: auto; flex: 1 1 120px; }
 }
 
@@ -419,4 +421,15 @@
 .editor-queue .queue-badge.kind.tighten {
   color: var(--semantic-blue);
   border-color: color-mix(in srgb, var(--semantic-blue) 55%, transparent);
+}
+
+/* Cut or mute for one queue row: it sits inside the actions cell, so the grid
+   keeps its column count. */
+.editor-queue .queue-mode {
+  height: 22px;
+  padding: 0 2px;
+  font-size: var(--font-size-xs);
+  background: var(--surface-bg);
+  border: var(--border-subtle);
+  color: var(--text-primary);
 }

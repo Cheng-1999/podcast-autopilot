@@ -5,7 +5,9 @@ export interface SavedVersion { revision: string; archived_at: string; compatibl
 
 const endpoint = (episode: string, part: string) => `/api/episodes/${encodeURIComponent(episode)}/parts/${encodeURIComponent(part)}/editor`;
 
-async function checked(response: Response) {
+/** One error rule for every editor request: a JSON `detail` (string or
+ * validation list) reads as itself, anything else as the raw body. */
+export async function checked(response: Response) {
   if (!response.ok) {
     const raw = await response.text();
     let message = raw;

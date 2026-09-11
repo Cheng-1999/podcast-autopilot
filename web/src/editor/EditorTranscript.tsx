@@ -94,8 +94,13 @@ function decorates(item: PlanItem): boolean {
  * disabled proposal is only a suggestion. */
 export function markFor(start: number, end: number, items: PlanItem[]): UnitMark {
   const covers = (item: PlanItem) => coversUnit(item, start, end);
-  const cut = items.find(item => item.enabled && decorates(item) && covers(item));
-  if (cut) return { className: "tx-cut", itemId: cut.id };
+  // Removed audio outranks muted audio: when both cover these words the words
+  // are gone, whichever one the plan happens to list first.
+  const covering = items.filter(item => item.enabled && decorates(item) && covers(item));
+  const cut = covering.find(item => item.mode !== "mute") ?? covering[0];
+  // A muted span keeps its words in place and its time on the clock: grey, not
+  // the red of audio that will be gone.
+  if (cut) return { className: cut.mode === "mute" ? "tx-mute" : "tx-cut", itemId: cut.id };
   const protect = items.find(item => item.enabled && item.kind === "protect" && covers(item));
   if (protect) return { className: "tx-protect", itemId: protect.id };
   const proposal = items.find(item => !item.enabled && decorates(item) && covers(item));

@@ -31,6 +31,9 @@ const items: PlanItem[] = [
   { id: "repeat-1", kind: "repeat", start: 20, end: 22.5, reason: "repeat:0.83 duplicate opening", enabled: false },
   { id: "ai-0001", kind: "cut", start: 30, end: 40, reason: "AI: long tangent", enabled: false },
   { id: "cut-pause", kind: "cut", start: 50, end: 51.2, reason: "pause 1.20s", enabled: false },
+  // A protect proposal: it has a plan item and an Accept button, but it is not
+  // a removal, so no Cut/Mute select belongs on its row.
+  { id: "protect-1", kind: "protect", start: 45, end: 48, reason: "editorial keep", enabled: false },
   { id: "keep-1", kind: "keep", start: 0, end: 60, reason: "keep", enabled: true },
 ];
 
@@ -51,6 +54,7 @@ const record: AutopilotRecord = {
       ],
     },
     { item_id: "repeat-1", kind: "repeat", start: 20, end: 22.5, reason: "repeat:0.83 duplicate opening", confidence: 0.83, tier: "rejected", rules: ["protected"], consensus: null, reviews: [] },
+    { item_id: "protect-1", kind: "protect", start: 45, end: 48, reason: "editorial keep", confidence: 0.7, tier: "review", rules: ["editorial keep"], consensus: null, reviews: [] },
   ],
   summary: { auto: 1, review: 1, rejected: 1, seconds_auto: 0.31, seconds_review: 10, removed_fraction: 0.042, limit_fraction: 0.25 },
 };
@@ -143,7 +147,8 @@ describe("ReviewQueue", () => {
     const rejected = container.querySelector('[data-tier="rejected"]')!;
     expect(auto.textContent).toContain("editor.queue.tier.auto");
     expect(auto.textContent).toContain("editor.queue.groupCount[count=1]");
-    expect(review.textContent).toContain("editor.queue.groupCount[count=1]");
+    // The AI cut and the editorial protect proposal: both wait for a human.
+    expect(review.textContent).toContain("editor.queue.groupCount[count=2]");
     expect(rejected.textContent).toContain("editor.queue.groupCount[count=1]");
     expect(row("filler-1")).not.toBeNull();
     expect(row("cut-pause")).toBeNull();
@@ -250,11 +255,62 @@ describe("ReviewQueue", () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toBe("qc backend down");
   });
 
-  it("accepts one row through onToggle", async () => {
+  it("accepts one row through onToggle, carrying the row's removal mode", async () => {
     const { onToggle } = await renderQueue();
     const accept = Array.from(row("filler-1")!.querySelectorAll("button")).find(b => b.textContent === "editor.queue.accept")!;
     await act(async () => { accept.click(); });
-    expect(onToggle).toHaveBeenCalledWith("filler-1");
+    expect(onToggle).toHaveBeenCalledWith("filler-1", "cut");
+  });
+
+  it("accepts a row as a mute when its mode select says so", async () => {
+    const { onToggle } = await renderQueue();
+    const select = row("filler-1")!.querySelector<HTMLSelectElement>("select.queue-mode")!;
+    expect(select.value).toBe("cut");
+    await act(async () => {
+      select.value = "mute";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const accept = Array.from(row("filler-1")!.querySelectorAll("button")).find(b => b.textContent === "editor.queue.accept")!;
+    await act(async () => { accept.click(); });
+    expect(onToggle).toHaveBeenCalledWith("filler-1", "mute");
+  });
+
+  it("defaults a row's mode to the mode the autopilot decision recorded", async () => {
+    // The decision carries the mode; the plan item carries none. Drop
+    // `row.decision?.mode` from modeOf and this row falls back to "cut".
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue({
+      ...record,
+      decisions: record.decisions.map(decision =>
+        decision.item_id === "filler-1" ? { ...decision, mode: "mute" as const } : decision),
+    });
+    await renderQueue();
+    expect(items.find(item => item.id === "filler-1")?.mode).toBeUndefined();
+    expect(row("filler-1")!.querySelector<HTMLSelectElement>("select.queue-mode")!.value).toBe("mute");
+  });
+
+  it("falls back to the plan item's mode when the decision recorded none", async () => {
+    await renderQueue({
+      items: items.map(item => item.id === "filler-1" ? { ...item, mode: "mute" as const } : item),
+    });
+    expect(record.decisions.find(decision => decision.item_id === "filler-1")?.mode).toBeUndefined();
+    expect(row("filler-1")!.querySelector<HTMLSelectElement>("select.queue-mode")!.value).toBe("mute");
+  });
+
+  it("offers no mode select on a row that is not a removal", async () => {
+    await renderQueue();
+    // protect-1 is a real plan item with a real Accept button: only the
+    // removable-kind guard keeps the select off it.
+    expect(row("protect-1")!.querySelector("select.queue-mode")).toBeNull();
+    expect(Array.from(row("protect-1")!.querySelectorAll("button")).some(b => b.textContent === "editor.queue.accept")).toBe(true);
+    // A candidate with no plan item has nothing to accept and no select either.
+    expect(row("ai:30-40")?.querySelector("select.queue-mode") ?? null).toBeNull();
+  });
+
+  it("accepts a non-removable row with no mode at all", async () => {
+    const { onToggle } = await renderQueue();
+    const accept = Array.from(row("protect-1")!.querySelectorAll("button")).find(b => b.textContent === "editor.queue.accept")!;
+    await act(async () => { accept.click(); });
+    expect(onToggle).toHaveBeenCalledWith("protect-1", undefined);
   });
 
   it("shows accepted state for enabled items instead of an accept button", async () => {
@@ -266,7 +322,30 @@ describe("ReviewQueue", () => {
   it("accepts every disabled auto-tier item in one step", async () => {
     const { onAcceptMany } = await renderQueue();
     await act(async () => { buttons("editor.queue.acceptAll")[0].click(); });
-    expect(onAcceptMany).toHaveBeenCalledWith(["filler-1"]);
+    expect(onAcceptMany).toHaveBeenCalledWith([{ id: "filler-1", mode: "cut" }]);
+  });
+
+  it("carries each row's removal mode into accept all", async () => {
+    const { onAcceptMany } = await renderQueue();
+    const select = row("filler-1")!.querySelector<HTMLSelectElement>("select.queue-mode")!;
+    await act(async () => {
+      select.value = "mute";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => { buttons("editor.queue.acceptAll")[0].click(); });
+    // Accept all is not a weaker Accept: the row's Cut/Mute choice rides along.
+    expect(onAcceptMany).toHaveBeenLastCalledWith([{ id: "filler-1", mode: "mute" }]);
+  });
+
+  it("carries the decision's mode into accept all when the row was left alone", async () => {
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue({
+      ...record,
+      decisions: record.decisions.map(decision =>
+        decision.item_id === "filler-1" ? { ...decision, mode: "mute" as const } : decision),
+    });
+    const { onAcceptMany } = await renderQueue();
+    await act(async () => { buttons("editor.queue.acceptAll")[0].click(); });
+    expect(onAcceptMany).toHaveBeenLastCalledWith([{ id: "filler-1", mode: "mute" }]);
   });
 
   it("accepts all pending auto rows but never one the user skipped", async () => {
@@ -282,12 +361,12 @@ describe("ReviewQueue", () => {
     const { onAcceptMany } = await renderQueue();
     await act(async () => { buttons("editor.queue.acceptAll")[0].click(); });
     // Both auto rows, in confidence order, not just the first one.
-    expect(onAcceptMany).toHaveBeenLastCalledWith(["filler-1", "repeat-1"]);
+    expect(onAcceptMany).toHaveBeenLastCalledWith([{ id: "filler-1", mode: "cut" }, { id: "repeat-1", mode: "cut" }]);
     await act(async () => { skipButton("repeat-1").click(); });
     await settle();
     expect(row("repeat-1")).toBeNull();
     await act(async () => { buttons("editor.queue.acceptAll")[0].click(); });
-    expect(onAcceptMany).toHaveBeenLastCalledWith(["filler-1"]);
+    expect(onAcceptMany).toHaveBeenLastCalledWith([{ id: "filler-1", mode: "cut" }]);
   });
 
   it("does not render a tier group with no rows", async () => {

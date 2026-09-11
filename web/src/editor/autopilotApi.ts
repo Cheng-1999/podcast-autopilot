@@ -1,4 +1,4 @@
-import type { PlanItem, PlanResponse } from "../api/types";
+import type { PlanItem, PlanItemMode, PlanResponse } from "../api/types";
 
 export type AutopilotTier = "auto" | "review" | "rejected";
 export type AutopilotMode = "off" | "review" | "assist" | "full";
@@ -26,6 +26,8 @@ export interface AutopilotDecision {
   origin?: string | null;
   /** Severity 1-3 of the editorial mark behind the candidate. */
   severity?: number | null;
+  /** Removal mode the run decided on; absent records read as "cut". */
+  mode?: PlanItemMode | null;
 }
 
 export interface AutopilotSummary {

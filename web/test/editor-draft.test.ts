@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { change, crossfadeCurveOf, cutSelection, enableMany, isDirty, protectSelection, toggleEdit, undo, redo, updateItem } from "../src/editor/draft";
+import { acceptRows, change, crossfadeCurveOf, cutSelection, isDirty, protectSelection, toggleEdit, undo, redo, updateItem } from "../src/editor/draft";
 import type { PlanItem } from "../src/api/types";
 
 const keep: PlanItem = { id: "keep", kind: "keep", start: 0, end: 60, enabled: true, reason: "" };
@@ -59,7 +59,7 @@ describe("editor draft", () => {
       { ...keep, id: "filler-2", kind: "filler", start: 3, end: 4, enabled: false, reason: "filler:ah p=0.88" },
       { ...keep, id: "filler-3", kind: "filler", start: 5, end: 6, enabled: true, reason: "filler:so p=0.90" },
     ];
-    const enabled = enableMany(items, ["filler-1", "filler-2", "filler-3", "missing"]);
+    const enabled = acceptRows(items, [{ id: "filler-1" }, { id: "filler-2" }, { id: "filler-3" }, { id: "missing" }]);
     expect(enabled.map(item => item.enabled)).toEqual([true, true, true]);
     expect(items.map(item => item.enabled)).toEqual([false, false, true]);
     const history = change({ past: [], present: items, future: [] }, enabled);
@@ -67,12 +67,32 @@ describe("editor draft", () => {
     expect(undo(history).present).toEqual(items);
   });
 
+  it("carries each accepted row's removal mode into the same undoable step", () => {
+    const items: PlanItem[] = [
+      { ...keep, id: "filler-1", kind: "filler", start: 1, end: 2, enabled: false, reason: "filler:um p=0.91" },
+      { ...keep, id: "repeat-1", kind: "repeat", start: 3, end: 4, enabled: false, reason: "repeat:0.83" },
+      { ...keep, id: "filler-2", kind: "filler", start: 5, end: 6, enabled: false, mode: "mute", reason: "filler:so p=0.90" },
+    ];
+    // Exactly what Accept all sends: one row muted, one cut, one clearing a
+    // mode the plan already carried.
+    const accepted = acceptRows(items, [
+      { id: "filler-1", mode: "mute" }, { id: "repeat-1", mode: "cut" }, { id: "filler-2", mode: "cut" },
+    ]);
+    expect(accepted.map(item => [item.enabled, item.mode])).toEqual([[true, "mute"], [true, undefined], [true, undefined]]);
+    // One change, one undo: the modes go back with the enabled flags.
+    const history = change({ past: [], present: items, future: [] }, accepted);
+    expect(history.past).toHaveLength(1);
+    expect(undo(history).present).toEqual(items);
+    // A row with no mode leaves the item's own mode alone.
+    expect(acceptRows(items, [{ id: "filler-2" }])[2].mode).toBe("mute");
+  });
+
   it("refuses to bulk-enable a proposal that overlaps protected audio", () => {
     const items: PlanItem[] = [
       { ...keep, id: "protect-1", kind: "protect", start: 0, end: 10, enabled: true, reason: "Protected audio" },
       { ...keep, id: "filler-1", kind: "filler", start: 1, end: 2, enabled: false, reason: "filler:um p=0.91" },
     ];
-    expect(() => enableMany(items, ["filler-1"])).toThrow("protected");
+    expect(() => acceptRows(items, [{ id: "filler-1", mode: "mute" }])).toThrow("protected");
   });
 
   it("updates item properties such as clip gain and fades", () => {
@@ -82,6 +102,23 @@ describe("editor draft", () => {
     expect(updated[0].fade_in_s).toBe(0.1);
     expect(original[0].gain_db).toBeUndefined();
   });
+  it("records a mute mode as one undoable, dirty change and clears it on the way back", () => {
+    const item: PlanItem = { ...keep, id: "filler-1", kind: "filler", start: 1, end: 2, enabled: true, reason: "filler:um p=0.91" };
+    const snapshot = { plan: { items: [item], render: {} } };
+    // Exactly what the inspector's Cut/Mute toggle does: updateItem inside change().
+    const muted = updateItem([item], "filler-1", { mode: "mute" });
+    expect(muted[0].mode).toBe("mute");
+    expect(isDirty(snapshot, muted, { crossfadeCurve: "tri" })).toBe(true);
+    const history = change({ past: [], present: [item], future: [] }, muted);
+    expect(undo(history).present).toEqual([item]);
+    expect(redo(undo(history)).present).toEqual(muted);
+    // "cut" is the default, so going back clears the field instead of storing
+    // it: the plan is byte-identical to the one that was saved.
+    const back = updateItem(muted, "filler-1", { mode: undefined });
+    expect(back[0].mode).toBeUndefined();
+    expect(isDirty(snapshot, back, { crossfadeCurve: "tri" })).toBe(false);
+  });
+
   it("reads the crossfade curve from a plan's render block, defaulting to tri", () => {
     expect(crossfadeCurveOf({ crossfade_curve: "qsin" })).toBe("qsin");
     expect(crossfadeCurveOf({ crossfade_ms: 12 })).toBe("tri");

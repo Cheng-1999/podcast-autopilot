@@ -82,6 +82,19 @@ export interface JobEventPayload {
   ts?: number;
 }
 
+/** What a finished render job produced. Absent on every other job kind and
+ * on a job that has not finished. */
+export interface RenderJobResult {
+  mode: "preview" | "export";
+  part: string;
+  /** Project-relative path of the rendered file. */
+  path: string;
+  /** Media URL the browser can play with Range requests. */
+  url: string;
+  duration_s?: number | null;
+  joins_flagged?: number | null;
+}
+
 export interface JobStateResponse {
   id: string;
   episode_id: string;
@@ -91,6 +104,9 @@ export interface JobStateResponse {
   skip: string[];
   status: "queued" | "running" | "done" | "failed" | "cancelled";
   error: string | null;
+  /** "render" for preview/export jobs; absent on older servers. */
+  kind?: string | null;
+  result?: RenderJobResult | null;
   created_at: number;
   started_at: number | null;
   finished_at: number | null;
@@ -107,6 +123,12 @@ export interface RunRequestBody {
 }
 
 export type PlanItemKind = "keep" | "cut" | "fade" | "filler" | "repeat" | "clip";
+
+/** Removal modes: a cut removes time, a mute keeps it and silences it. */
+export type PlanItemMode = "cut" | "mute";
+
+/** Item kinds that can be cut or muted. */
+export const REMOVABLE_KINDS = ["cut", "filler", "repeat"] as const;
 
 /** Per-item override of the splice engine's join policy. Every field is
  * optional: an absent field keeps the profile's rule for that join. */
@@ -133,6 +155,9 @@ export interface PlanItem {
   origin?: string | null;
   /** Severity 1-3 carried over from an editorial mark. */
   severity?: number | null;
+  /** How a removable item is applied: "cut" drops the span, "mute" keeps its
+   * duration and replaces the audio with room tone. Absent means "cut". */
+  mode?: PlanItemMode | null;
 }
 
 export interface PlanSource {

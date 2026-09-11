@@ -201,11 +201,16 @@ it("shows damaged state for unreadable run record", async () => {
   await act(async () => {
     details.dispatchEvent(new Event("toggle"));
   });
-  await act(async () => {
-    await Promise.resolve();
-  });
+  // The run record is fetched when the details open: wait for the row rather
+  // than for a fixed number of microtasks, which loses the race on a loaded
+  // machine and made this test flaky.
+  const damagedButton = () => Array.from(container.querySelectorAll("button")).find(b => b.textContent === "editor.runUnreadable");
+  const deadline = Date.now() + 3000;
+  while (!damagedButton() && Date.now() < deadline) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+  }
 
-  const button = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "editor.runUnreadable");
+  const button = damagedButton();
   expect(button).toBeDefined();
   expect(button?.disabled).toBe(true);
 });

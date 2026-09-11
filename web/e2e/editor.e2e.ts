@@ -456,8 +456,12 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
   await page.locator('[data-item="filler-0001"]').getByRole("button", { name: "Undecline", exact: true }).click();
   await expect.poll(() => declined).toEqual([]);
   await expect(page.getByRole("button", { name: "Accept all auto", exact: true })).toBeEnabled();
+  // Accept all is not a weaker Accept: the row's Cut/Mute choice rides along,
+  // so the accepted item carries its MUTE badge in the Edits list.
+  await page.locator('[data-item="filler-0001"]').getByLabel("Removal mode").selectOption("mute");
   await page.getByRole("button", { name: "Accept all auto", exact: true }).click();
   await expect(page.locator('[data-item="filler-0001"]')).toContainText("Accepted");
+  await expect(page.locator(".editor-items .editor-badge")).toHaveText("MUTE");
   await page.locator('[data-item="ai-0001"]').getByRole("button", { name: "Accept", exact: true }).click();
   await expect(page.locator('[data-item="ai-0001"]')).toContainText("Accepted");
   await expect(page.locator(".editor-status")).toContainText("Unsaved");
@@ -625,5 +629,128 @@ test("the transcript, the window and the marks all follow the same timeline", as
   await page.getByRole("button", { name: "Play", exact: true }).click();
   await expect.poll(() => page.getByLabel("Timeline position", { exact: true }).inputValue().then(Number), { timeout: 15000 }).toBeGreaterThan(40);
   await page.getByRole("button", { name: "Pause", exact: true }).click();
+  expect(browserErrors).toEqual([]);
+});
+
+test("preview and export render as cancellable jobs, and the cut list downloads", async ({ page }) => {
+  const browserErrors: string[] = [];
+  page.on("pageerror", error => browserErrors.push(error.message));
+  await page.addInitScript(() => { localStorage.setItem("autopilot.locale", "en"); localStorage.setItem("autopilot.tour.status", "dismissed"); });
+  let revision = "r1";
+  let items = [{ id: "keep", kind: "keep", start: 0, end: 60, reason: "identity", enabled: true }];
+  let previewCalls = 0;
+  // Job state the test drives: the browser learns the new status from the SSE
+  // stream or, as here, from the next poll of GET /jobs/{id}.
+  const jobs: Record<string, { status: string; result?: unknown; error?: string }> = {
+    "job-1": { status: "running" },
+    "job-2": { status: "running", result: { mode: "preview", part: "voice", path: "out/job-2.wav", url: "/api/media/jobs-test/parts/voice/previews/job-2.wav", duration_s: 58, joins_flagged: 0 } },
+    "job-export": { status: "running", result: { mode: "export", part: "voice", path: "out/voice.edited.wav", url: "/api/media/jobs-test/parts/voice/voice.edited.wav", duration_s: 58, joins_flagged: 2 } },
+  };
+  const plan = () => ({ schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels: 1 }, profile: { name: "default" }, items });
+  const episode = { id: "jobs-test", title: "Rendering without waiting", episode: 1, parts: ["voice.wav"], parts_detail: [{ stem: "voice" }], status: "done", reapply_command: null };
+  // Counted, not just answered: the export-completion effect invalidates this
+  // query, so the count says whether that effect ran a second time.
+  let episodeCalls = 0;
+  await page.route("**/api/**", async route => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    if (path.endsWith("/health")) return route.fulfill({ json: { ffmpeg_ok: true, whisper_models: {}, free_disk_bytes: 10000000000, lan_ip: "127.0.0.1" } });
+    if (path === "/api/episodes") return route.fulfill({ json: [episode] });
+    if (path === "/api/episodes/jobs-test") { episodeCalls += 1; return route.fulfill({ json: episode }); }
+    if (path === "/api/ai-suggest/status") return route.fulfill({ json: { profile: "default", profile_config_found: true, configured: true, executable_available: true, reasons: [] } });
+    if (path.endsWith("/peaks")) return route.fulfill({ json: { peaks: Array.from({ length: 600 }, (_, i) => [-6000 - (i % 13) * 900, 5000 + (i % 19) * 850]), buckets: 600 } });
+    if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [{ id: 1, start: 0, end: 60, text: "A part that takes an hour to render." }] } });
+    // The event stream: one progress report, then a long retry so the mock is
+    // not reconnected while the test reads the bar.
+    if (path.endsWith("/events")) {
+      const jobId = path.split("/")[3];
+      return route.fulfill({
+        contentType: "text/event-stream",
+        body: `retry: 60000\n\ndata: ${JSON.stringify({ seq: 1, event: "job_started" })}\n\ndata: ${JSON.stringify({ seq: 2, event: "progress", stage: "render", part: "voice", progress: 0.42, job: jobId })}\n\n`,
+      });
+    }
+    if (path.endsWith("/cancel")) {
+      const jobId = path.split("/")[3];
+      jobs[jobId].status = "cancelled";
+      return route.fulfill({ json: { id: jobId, episode_id: "jobs-test", status: "cancelled", error: null, kind: "render" } });
+    }
+    if (/\/api\/jobs\/[^/]+$/.test(path)) {
+      const jobId = path.split("/")[3];
+      const job = jobs[jobId];
+      return route.fulfill({ json: { id: jobId, episode_id: "jobs-test", kind: "render", status: job.status, error: job.error ?? null, result: job.status === "done" ? job.result : null } });
+    }
+    if (path.endsWith("/editor/preview")) {
+      previewCalls += 1;
+      expect(route.request().headers()["prefer"]).toBe("respond-async");
+      return route.fulfill({ status: 202, json: { job_id: previewCalls === 1 ? "job-1" : "job-2" } });
+    }
+    if (path.endsWith("/editor/export")) {
+      expect(route.request().postDataJSON().revision).toBe(revision);
+      return route.fulfill({ status: 202, json: { job_id: "job-export" } });
+    }
+    if (path.endsWith("/editor/draft-backups")) return route.fulfill({ json: { revision: "b".repeat(64) } });
+    if (path.endsWith("/editor")) {
+      if (route.request().method() === "PUT") { items = route.request().postDataJSON().items; revision += "x"; }
+      return route.fulfill({ json: { plan: plan(), revision } });
+    }
+    if (path.includes("/media/")) return route.fulfill({ contentType: "audio/wav", body: wav(3) });
+    return route.fulfill({ status: 404, body: "not found" });
+  });
+  await page.goto("/episodes/jobs-test/editor");
+  await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: /^Preview$/i }).click();
+
+  // A render is a job now: progress while it runs, and a Cancel that ends it
+  // without writing anything.
+  await page.getByRole("button", { name: "Render edited preview", exact: true }).click();
+  const bar = page.getByRole("progressbar", { name: "Render progress" });
+  await expect(bar).toBeVisible();
+  await expect(bar).toHaveAttribute("aria-valuenow", "42");
+  await expect(page.locator(".render-job")).toContainText("Preview render");
+  await page.getByRole("button", { name: "Cancel render", exact: true }).click();
+  await expect(page.getByText("Render cancelled. Nothing was written.", { exact: true })).toBeVisible();
+  await expect(bar).toHaveCount(0);
+  expect(jobs["job-1"].status).toBe("cancelled");
+
+  // The second render finishes: the player is pointed at the job's own media
+  // URL, with no blob in the browser.
+  await page.getByRole("button", { name: "Render edited preview", exact: true }).click();
+  await expect(bar).toBeVisible();
+  jobs["job-2"].status = "done";
+  await expect(page.locator(".editor-preview audio")).toHaveAttribute("src", "/api/media/jobs-test/parts/voice/previews/job-2.wav");
+  await expect(page.getByRole("link", { name: "Download edited WAV" })).toBeVisible();
+  await expect(bar).toHaveCount(0);
+
+  // Export renders the saved plan, so an unsaved draft has nothing to export.
+  const exportButton = page.getByRole("button", { name: "Export part", exact: true });
+  await expect(exportButton).toBeEnabled();
+  await page.getByLabel("Start (seconds)").fill("10");
+  await page.getByLabel("End (seconds)").fill("15");
+  await page.getByRole("button", { name: "Cut selection", exact: true }).click();
+  await expect(exportButton).toBeDisabled();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(exportButton).toBeEnabled();
+  await exportButton.click();
+  await expect(bar).toBeVisible();
+  await expect(page.locator(".render-job")).toContainText("Export render");
+  jobs["job-export"].status = "done";
+  await expect(page.getByText(/^Export finished at .* 2 joins flagged$/)).toBeVisible();
+
+  // Switching the UI language re-renders the line; it does not re-run the
+  // export. The reported instant survives the round trip and nothing refetches.
+  const exportLine = page.locator(".editor-preview p.mono");
+  const reported = await exportLine.textContent();
+  const callsAfterExport = episodeCalls;
+  await page.locator("#language-select").selectOption("zh-TW");
+  await expect(exportLine).toContainText("標記接點 2 處");
+  await page.locator("#language-select").selectOption("en");
+  await expect(exportLine).toHaveText(reported!);
+  expect(episodeCalls).toBe(callsAfterExport);
+
+  // The cut list is a plain download from the API, in both formats.
+  const jsonList = page.getByRole("link", { name: "Download cut list (JSON)" });
+  await expect(jsonList).toHaveAttribute("href", "/api/episodes/jobs-test/parts/voice/cutlist?format=json");
+  await expect(jsonList).toHaveAttribute("download", "voice.cutlist.json");
+  await expect(page.getByRole("link", { name: "Download cut list (EDL)" })).toHaveAttribute("href", "/api/episodes/jobs-test/parts/voice/cutlist?format=edl");
   expect(browserErrors).toEqual([]);
 });

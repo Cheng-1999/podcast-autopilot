@@ -2,7 +2,11 @@ import { describe, it, expect } from "vitest";
 import {
   runStateReducer,
   findActiveStage,
+  ALL_JOB_STAGES,
+  ALL_PART_STAGES,
+  ALL_PIPELINE_STAGES,
   INITIAL_RUN_STATE,
+  RENDER_STAGES,
   type RunState,
 } from "../src/api/sse";
 
@@ -151,6 +155,20 @@ describe("runStateReducer", () => {
     });
     expect(state.stages["part1"]["render"].status).toBe("ran");
     expect(state.stages["part1"]["render"].progress).toBeUndefined();
+  });
+
+  it("names render as a job stage without adding it to the pipeline", () => {
+    // The status bar reads any running stage; the stage grid and the skip list
+    // are built from the pipeline lists, which a render must not join.
+    expect(RENDER_STAGES).toContain("render");
+    expect(ALL_JOB_STAGES).toContain("render");
+    expect(ALL_PART_STAGES as readonly string[]).not.toContain("render");
+    expect(ALL_PIPELINE_STAGES as readonly string[]).not.toContain("render");
+    const state = runStateReducer(INITIAL_RUN_STATE, {
+      type: "SSE_EVENT",
+      payload: { seq: 1, event: "progress", stage: "render", part: "part1", progress: 0.25 },
+    });
+    expect(findActiveStage(state.stages)).toEqual({ stage: "render", progress: 0.25, current: null, total: null });
   });
 
   it("findActiveStage returns the most recently updated running stage", () => {

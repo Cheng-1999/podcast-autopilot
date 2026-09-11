@@ -75,6 +75,34 @@ describe("transcript units", () => {
     expect(markFor(0, 0.5, disabled)).toEqual({ className: "tx-proposal", itemId: "cut-1" });
   });
 
+  it("marks a muted span grey rather than cut: the words keep their time", () => {
+    const muted = items.map(item => item.id === "cut-1" ? { ...item, mode: "mute" as const } : item);
+    expect(markFor(0, 0.5, muted)).toEqual({ className: "tx-mute", itemId: "cut-1" });
+    // Mode only matters once the removal is enabled.
+    const proposed = muted.map(item => item.id === "cut-1" ? { ...item, enabled: false } : item);
+    expect(markFor(0, 0.5, proposed)).toEqual({ className: "tx-proposal", itemId: "cut-1" });
+  });
+
+  it("paints words red when a cut and a mute both cover them", () => {
+    // Order in the plan must not decide this: audio a cut removes is gone,
+    // whatever a mute listed before it says about the same words.
+    const muteFirst: PlanItem[] = [
+      { id: "mute-1", kind: "filler", start: 0, end: 0.5, reason: "filler:um p=0.91", enabled: true, mode: "mute" },
+      ...items,
+    ];
+    expect(markFor(0, 0.5, muteFirst)).toEqual({ className: "tx-cut", itemId: "cut-1" });
+    // With no cut over them the same words stay grey.
+    expect(markFor(0, 0.5, muteFirst.filter(item => item.id !== "cut-1"))).toEqual({ className: "tx-mute", itemId: "mute-1" });
+  });
+
+  it("renders .tx-mute on the muted words of the transcript", () => {
+    const muted = items.map(item => item.id === "cut-1" ? { ...item, mode: "mute" as const } : item);
+    render(<EditorTranscript segments={segments} items={muted} currentTime={0} disabled={false}
+      onSeek={() => {}} onSelect={() => {}} onSelectItem={() => {}} />);
+    expect(container.querySelectorAll(".tx-mute")).toHaveLength(2);
+    expect(container.querySelectorAll(".tx-cut")).toHaveLength(0);
+  });
+
   it("spans a selection between two units in either drag direction", () => {
     const units = flattenUnits(segments);
     expect(rangeBetween(units, 1, 5)).toEqual({ start: 0.5, end: 3.8 });
