@@ -30,6 +30,10 @@ When `web/dist` exists, all other non-API routes serve static assets with an SPA
   - [`POST /api/episodes/{id}/parts/{part}/plan/cuts`](#post-apiepisodesidpartspartplancuts)
   - [`POST /api/episodes/{id}/parts/{part}/plan/ai-suggest`](#post-apiepisodesidpartspartplanai-suggest)
   - [`GET /api/ai-suggest/status`](#get-apiai-suggeststatus)
+  - [`POST /api/episodes/{id}/parts/{part}/editor/editorial`](#post-apiepisodesidpartsparteditoreditorial)
+  - [`GET /api/episodes/{id}/parts/{part}/editor/editorial`](#get-apiepisodesidpartsparteditoreditorial)
+  - [`GET /api/episodes/{id}/parts/{part}/editor/editorial/runs`](#get-apiepisodesidpartsparteditoreditorialruns)
+  - [`GET /api/episodes/{id}/parts/{part}/editor/editorial/runs/{run_id}`](#get-apiepisodesidpartsparteditoreditorialrunsrun_id)
   - [`POST /api/episodes/{id}/parts/{part}/editor/autopilot`](#post-apiepisodesidpartsparteditorautopilot)
   - [`GET /api/episodes/{id}/parts/{part}/editor/autopilot`](#get-apiepisodesidpartsparteditorautopilot)
   - [`PATCH /api/episodes/{id}/parts/{part}/editor/autopilot/declined`](#patch-apiepisodesidpartsparteditorautopilotdeclined)
@@ -692,8 +696,13 @@ as a conflict. Validated with the same `audit_mod.audit_plan` gate as `PUT .../p
 Asks a locally installed AI CLI (configured via `ai_suggest.command` in the profile, e.g. `["claude", "-p"]`) to
 review the part's transcript and propose additional cuts -- redundant retakes, off-topic tangents -- the same
 categories a human would look for manually. Every candidate is validated with `audit_mod.audit_plan` against the
-*current* `plan.json` and returned for review; **nothing is written to disk by this endpoint**. Accept a suggestion
-by calling `POST .../plan/cuts` with its `start`/`end`/`reason`.
+*current* `plan.json` and returned for review; **`plan.json` is never written by this endpoint**. Accept a
+suggestion by calling `POST .../plan/cuts` with its `start`/`end`/`reason`.
+
+The candidates are archived under `ai-suggestions/<fingerprint>.json`, which the Queue and `autopilot` read. This
+run replaces the previous quick pass's entries there and nothing else: candidates published by the editorial pass
+(`origin: "editorial"`) survive, because only another paid editorial run could produce them again. Each archived
+candidate carries its own `provenance` block naming the run that proposed it.
 
 #### Request Body
 
@@ -754,6 +763,112 @@ string) or anything about authentication -- a passing `executable_available` is 
 
 ---
 
+### `POST /api/episodes/{id}/parts/{part}/editor/editorial`
+
+Runs the **editorial pass**: the configured proposer reads the part's whole transcript once and returns a typed
+mark list (`cut`, `tighten`, `keep`, `chapter`, `flag`) plus a summary and a structure outline. Takes the episode
+edit lock and checks `revision` first, because the derived candidates are audited against the plan on disk.
+**`plan.json` is never written by this endpoint**, on success or on failure: `cut`/`tighten` marks become
+audited, reviewed candidates in the part's AI-suggestion archive (the same file the Queue and `autopilot`
+already read), `keep` marks become *disabled* `protect` proposals, and chapters/flags/structure are stored for a
+human to act on. Nothing is applied automatically.
+
+The proposer is `ai_suggest.command` (an argv list) or, when that is unset, the built-in adapter named by
+`ai_suggest.proposer` (`claude` | `codex` | `antigravity`); `command` wins when both are set. Configured
+reviewers vote on the derived candidates exactly as they do for `plan/ai-suggest`.
+
+#### Request Body
+
+```json
+{ "revision": "<sha256 of the current plan.json>", "profile": "default", "style": "natural" }
+```
+
+`style` is `minimal` (only clear mistakes and retakes), `natural` (default; also tangents, long pauses and
+redundant restatements) or `tight` (aggressive trimming for a shorter show).
+
+#### Response (200 OK)
+
+```json
+{
+  "run_id": "<sha256 of this run record>",
+  "ok": true,
+  "schema": "podcast-autopilot.editorial-run/v1",
+  "style": "natural",
+  "summary": "Two people talk about careers in science and technology.",
+  "structure": [{"start": 0.0, "end": 312.5, "title": "Intro and guest"}],
+  "marks": [
+    {"kind": "cut", "start": 1302.15, "end": 1308.01, "reason": "abandoned sentence", "severity": 2,
+     "rules": ["start snapped -0.120s to a word edge"]},
+    {"kind": "tighten", "start": 2210.0, "end": 2214.8, "reason": "4.8 s pause", "severity": 1,
+     "target_ms": 600, "rules": ["unsnapped"]}
+  ],
+  "chapters": [{"start": 312.5, "title": "Careers in S&T", "reason": "topic changes to careers"}],
+  "flags": [{"start": 2400.0, "end": 2406.0, "reason": "claims a 40% figure; verify", "severity": 1}],
+  "protect": [{"id": "protect-ed-0003", "kind": "protect", "start": 1800.2, "end": 1846.0,
+               "reason": "the strongest story", "enabled": false, "severity": 3}],
+  "candidates": [
+    {"start": 1302.15, "end": 1308.01, "reason": "abandoned sentence", "origin": "editorial",
+     "severity": 2, "mark_kind": "cut", "valid": true, "errors": [],
+     "consensus": "approved", "reviews": [{"provider": "claude", "decision": "approve", "reason": "..."}]}
+  ],
+  "dropped": [{"mark": {"kind": "cut", "start": 99999}, "reason": "span is outside [0, 3600.000]"}],
+  "source_hash": "<sha256 of the part's clean audio>",
+  "provenance": {"schema": "podcast-autopilot.ai-run/v1", "style": "natural", "evidence": "transcript-only",
+                 "proposer": {"mode": "command", "provider": null, "model": null, "identity_verified": false}}
+}
+```
+
+Validation is fail closed and never loses a run: a mark with a non-finite or out-of-range time, an unknown
+`kind`, a severity outside 1-3, a `tighten` without a positive `target_ms`, or any string over 500 characters is
+dropped into `dropped` with a reason, and at most 200 marks are kept. A dropped mark is stored as a normalised
+copy -- known keys only, strings capped at 500 characters, a non-finite number as `null` -- so the record stays
+within the documented caps and can always be archived. The reply itself is refused (`502`) if it contains a
+`NaN` / `Infinity` / `-Infinity` literal: `json.loads` accepts them, JSON does not define them and no record can
+hold them. Every surviving boundary is snapped to the nearest transcript word edge within 0.5 s (starts to word
+starts, ends to word ends), never onto an edge outside `[0, duration]`; a mark with no edge in reach keeps its
+times and carries the rule `unsnapped`. A `tighten` mark becomes cuts that remove **only** the excess of each
+silent run beyond `target_ms` -- silence is detected at `splice.silence_db`, down to the shortest run that could
+still yield a cut, not with the pause detector's own policy -- and a span with no silence that long is dropped
+with a reason.
+
+`cut` and `tighten` candidates are also published into the shared `ai-suggestions` archive the Queue and
+`autopilot` read. That archive is **merged, never replaced**: the editorial pass adds to whatever the quick
+`POST .../plan/ai-suggest` pass already proposed for the same fingerprint, and a quick pass replaces only its own
+previous output (entries with no `origin`), so neither producer can delete the other's candidates. Each archived
+candidate carries its own `provenance` block naming the run that proposed it; the record-level `provenance`
+describes only the run that wrote last.
+
+#### Error Responses
+- `400 Bad Request`: no proposer is configured for the profile (`ai_suggest.command` and `ai_suggest.proposer`
+  both unset), or the profile's `ai_suggest` / `autopilot` / `splice` block is malformed.
+- `404 Not Found`: `plan.json`, `transcript.json` or the part's clean audio is missing.
+- `409 Conflict`: `revision` is stale, or the audio/transcript/plan changed while inference was running.
+- `502 Bad Gateway`: the proposer was not found, timed out, exited non-zero, or did not reply with a JSON object
+  (a `NaN` / `Infinity` / `-Infinity` literal anywhere in the reply counts as not a JSON object).
+
+`plan.json` is byte-identical before and after every one of these.
+
+---
+
+### `GET /api/episodes/{id}/parts/{part}/editor/editorial`
+
+The latest editorial run for the current (source audio, transcript, profile) fingerprint, or `404` when there is
+none. Read-only and does **not** take the edit lock. Query parameter `profile` (default `"default"`).
+Re-transcribing the part hides the previous family rather than mixing it with marks made about other words.
+
+### `GET /api/episodes/{id}/parts/{part}/editor/editorial/runs`
+
+Immutable run history for that fingerprint, newest first, paginated at 20 (`?offset=`, `?profile=`). Each row is
+`{"id", "readable", "provenance", "style", "mark_count", "candidate_count"}`; a record whose content hash no
+longer matches its filename is listed with `"readable": false` rather than hidden.
+
+### `GET /api/episodes/{id}/parts/{part}/editor/editorial/runs/{run_id}`
+
+One archived run, verified against the sha256 that names it. `404` when the id is unknown for the current
+fingerprint, `422` when the record is damaged or the id is not a 64-character hex digest.
+
+---
+
 ### `POST /api/episodes/{id}/parts/{part}/editor/autopilot`
 
 Tiers every proposal in the part's plan into `auto` / `review` / `rejected` under the profile's `autopilot:`
@@ -787,7 +902,8 @@ and the reviewer CLIs through the same helper the Review page uses.
     "decisions": [
       {"item_id": "filler-0003", "kind": "filler", "start": 12.31, "end": 12.62,
        "reason": "filler:嗯 p=0.91", "confidence": 0.91, "tier": "auto",
-       "rules": ["confidence 0.91 >= 0.85"], "consensus": null, "reviews": []}
+       "rules": ["confidence 0.91 >= 0.85"], "consensus": null, "reviews": [],
+       "origin": null, "severity": null}
     ],
     "declined": ["filler-0007"],
     "summary": {"auto": 1, "review": 0, "rejected": 0, "seconds_auto": 0.31,
@@ -798,6 +914,12 @@ and the reviewer CLIs through the same helper the Review page uses.
 
 `item_id` is `null` for a candidate the engine refused before it reached the plan (it overlapped protected
 audio or an existing cut); such a decision is identified by its `start`/`end` range.
+
+`origin` is `"editorial"` for a candidate that came from the editorial pass (`null` otherwise) and `severity` is
+that mark's 1-3 rating. Both are reported so the Queue can label the row; neither is an input to any tiering
+rule -- a model-supplied severity must never widen what a machine may enable on its own. Editorial candidates
+are otherwise tiered exactly like `ai-suggest` ones: `assist` keeps them in the human queue, and `full` enables
+one only when the reviewers unanimously approved it with actual votes.
 
 #### Error Responses
 - `400 Bad Request`: `autopilot.mode` is `off` for the profile, the profile's `autopilot`/`ai_suggest` block is

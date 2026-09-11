@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tempfile
 import re
@@ -16,6 +17,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+from .. import ai_editorial as ai_editorial_mod
 from .. import autopilot as autopilot_mod
 from .. import splice as splice_mod
 from ..apply import apply_plan
@@ -27,7 +29,14 @@ from ..plan import EditPlan, PlanItem, RenderSettings, plan_document, save_plan_
 from ..transcribe import load_transcript
 from .edit_guard import exclusive_edit
 from .media import _is_safe_segment
-from .routes import _part_dir_or_404, _ref_or_404, _require_valid_profile_name, generate_ai_suggestions
+from .routes import (
+    _part_dir_or_404,
+    _ref_or_404,
+    _require_valid_profile_name,
+    generate_ai_suggestions,
+    run_editorial_pass,
+)
+from .suggestion_runs import read_run
 
 router = APIRouter(prefix="/api/episodes/{episode_id}/parts/{part_id}/editor")
 
@@ -55,6 +64,12 @@ class AutopilotRequest(BaseModel):
     revision: str
     profile: str = "default"
     run_ai: bool = False
+
+
+class EditorialRequest(BaseModel):
+    revision: str
+    profile: str = "default"
+    style: Literal["minimal", "natural", "tight"] = ai_editorial_mod.DEFAULT_STYLE
 
 
 class DeclinedRequest(BaseModel):
@@ -389,6 +404,105 @@ def patch_autopilot_declined(episode_id: str, part_id: str, body: DeclinedReques
     except OSError:
         raise HTTPException(500, "The declined list could not be written") from None
     return record
+
+
+# --- editorial pass ---------------------------------------------------------
+
+
+def _editorial_latest(request: Request, episode_id: str, part_id: str, profile: str) -> Path:
+    """The latest-run pointer for this part, profile and transcript.
+
+    Reading it needs `transcript.json` (it is part of the fingerprint), so a
+    part that was never transcribed has no editorial history by definition
+    rather than by error.
+    """
+    _require_valid_profile_name(profile)
+    path, _audio = _paths(request, episode_id, part_id)
+    plan, _revision = _read(path)
+    try:
+        return ai_editorial_mod.editorial_archive_path(path.parent, profile, plan.source.sha256)
+    except OSError:
+        raise HTTPException(404, "No editorial run for this part yet") from None
+
+
+@router.post("/editorial")
+@exclusive_edit
+def run_editorial(episode_id: str, part_id: str, body: EditorialRequest, request: Request):
+    """Ask the configured proposer to read the whole part and mark it up.
+
+    Under the episode edit lock and behind the same revision check as every
+    other editor write, because the candidates it derives are audited against
+    the plan on disk. Nothing is applied: `cut`/`tighten` marks become
+    reviewed candidates in the existing archive, `keep` marks become disabled
+    protect proposals, and chapters/flags/structure are stored for a human.
+    `plan.json` is never written here, on success or on failure.
+    """
+    path, audio = _paths(request, episode_id, part_id)
+    _plan, revision = _read(path)
+    if body.revision != revision:
+        raise HTTPException(409, "The plan changed in another session. Reload before running the editorial pass; nothing was saved.")
+    _require_valid_profile_name(body.profile)
+    config = _profile_config(request, body.profile)
+    transcript_path = path.parent / "transcript.json"
+    if not transcript_path.is_file():
+        raise HTTPException(404, "transcript.json not found; run the pipeline first")
+    return run_editorial_pass(path.parent, body.profile, body.style, config, path, transcript_path, audio)
+
+
+@router.get("/editorial")
+def get_editorial(episode_id: str, part_id: str, request: Request, profile: str = "default"):
+    """The latest editorial run for the current inputs, or 404.
+
+    Read-only and deliberately not `@exclusive_edit`, like `GET /autopilot`:
+    the Queue tab fetches it on mount and must not take the episode lock.
+    """
+    latest = _editorial_latest(request, episode_id, part_id, profile)
+    if not latest.is_file() or latest.is_symlink():
+        raise HTTPException(404, "No editorial run for this part yet")
+    try:
+        return json.loads(latest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise HTTPException(422, "The saved editorial run is invalid or unreadable") from None
+
+
+@router.get("/editorial/runs")
+def list_editorial_runs(episode_id: str, part_id: str, request: Request,
+                        profile: str = "default", offset: int = Query(0, ge=0)):
+    """Immutable run history for the current input fingerprint, newest first."""
+    latest = _editorial_latest(request, episode_id, part_id, profile)
+    directory = latest.parent / "runs" / latest.stem
+    if latest.parent.is_symlink() or directory.parent.is_symlink() or directory.is_symlink():
+        raise HTTPException(500, "Editorial archive links are not supported")
+    try:
+        paths = sorted(directory.glob("*.json"), key=lambda entry: entry.stat().st_mtime_ns, reverse=True)
+    except OSError:
+        return {"runs": [], "total": 0, "offset": offset}
+    rows = []
+    for entry in paths[offset:offset + 20]:
+        try:
+            record = read_run(directory, entry.stem, ai_editorial_mod.RUN_KEY)
+            rows.append({"id": entry.stem, "readable": True,
+                         "provenance": record.get("provenance"),
+                         "style": record.get("style"),
+                         "mark_count": len(record["marks"]),
+                         "candidate_count": len(record.get("candidates") or [])})
+        except (OSError, ValueError):
+            rows.append({"id": entry.stem, "readable": False})
+    return {"runs": rows, "total": len(paths), "offset": offset}
+
+
+@router.get("/editorial/runs/{run_id}")
+def get_editorial_run(episode_id: str, part_id: str, run_id: str, request: Request, profile: str = "default"):
+    """One archived run, verified against the content hash that names it."""
+    latest = _editorial_latest(request, episode_id, part_id, profile)
+    if latest.parent.is_symlink() or (latest.parent / "runs").is_symlink():
+        raise HTTPException(500, "Editorial archive links are not supported")
+    try:
+        return read_run(latest.parent / "runs" / latest.stem, run_id, ai_editorial_mod.RUN_KEY)
+    except FileNotFoundError:
+        raise HTTPException(404, "Editorial run not found for current source, transcript and profile") from None
+    except (OSError, ValueError):
+        raise HTTPException(422, "Editorial run is invalid or unreadable") from None
 
 
 @router.post("/preview")

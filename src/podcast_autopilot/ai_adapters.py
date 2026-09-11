@@ -92,15 +92,31 @@ def run_bounded(command: list[str], prompt: str, timeout_s: float, cwd: Path) ->
                 _stop(proc)
 
 
-def decode_response(provider: str, output: str) -> list:
+def _reject_constant(literal: str) -> float:
+    """`NaN` / `Infinity` / `-Infinity`: accepted by `json.loads`, undefined by
+    JSON and unstorable here (`suggestion_runs.serialize` uses allow_nan=False).
+    Refusing them at the boundary keeps one bad number from aborting a save."""
+    raise ValueError(f"non-JSON constant {literal}")
+
+
+def decode_response(provider: str, output: str, expect: type = list) -> list | dict:
+    """Unwrap a provider envelope and parse the answer text as JSON.
+
+    `expect` is the JSON type the caller's contract requires -- `list` for the
+    suggestion/review array, `dict` for the editorial object. Anything else is
+    a contract violation and fails closed with the same opaque message as a
+    broken envelope: model output, CLI errors, transcript fragments and
+    credentials must never reach the caller.
+    """
     try:
         if provider == "claude":
-            envelope = json.loads(output)
+            envelope = json.loads(output, parse_constant=_reject_constant)
             if envelope.get("is_error") is not False or envelope.get("type") != "result":
                 raise ValueError()
             text = envelope["result"]
         else:
-            events = [json.loads(line) for line in output.splitlines() if line.strip()]
+            events = [json.loads(line, parse_constant=_reject_constant)
+                      for line in output.splitlines() if line.strip()]
             if provider == "codex":
                 if any(e.get("type") in ("error", "turn.failed") for e in events):
                     raise ValueError()
@@ -116,8 +132,8 @@ def decode_response(provider: str, output: str) -> list:
                 text = results[0]["response"]
             else:
                 raise ValueError()
-        result = json.loads(text)
-        if not isinstance(result, list):
+        result = json.loads(text, parse_constant=_reject_constant)
+        if not isinstance(result, expect):
             raise ValueError()
         return result
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -125,11 +141,11 @@ def decode_response(provider: str, output: str) -> list:
         raise AISuggestError("AI adapter returned an unsuccessful or invalid structured response") from None
 
 
-def run_adapter(provider: str, prompt: str, timeout_s: float) -> list:
+def run_adapter(provider: str, prompt: str, timeout_s: float, expect: type = list) -> list | dict:
     command = adapter_command(provider)
     if provider == "antigravity":
         prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
     # No repository instructions/media are implicitly supplied as workspace context.
     with tempfile.TemporaryDirectory(prefix="podcast-ai-", ignore_cleanup_errors=True) as directory:
         output = run_bounded(command, prompt, timeout_s, Path(directory))
-    return decode_response(provider, output)
+    return decode_response(provider, output, expect)

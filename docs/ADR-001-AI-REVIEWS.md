@@ -117,3 +117,53 @@ Reference: the [W3C provenance overview](https://www.w3.org/TR/prov-overview/)
 separates data, producing activity and responsible agents. This lightweight
 record follows that distinction, not the full PROV serialization standard.
 It provides accidental-corruption detection, not signed tamper-proof auditing.
+
+## Editorial pass (2026-09-11)
+
+The proposer contract gained a second, larger shape. `ai_suggest` asks for a JSON *array* of cut spans;
+the editorial pass (`src/podcast_autopilot/ai_editorial.py`) asks one provider to read the whole transcript
+and answer with a JSON *object*: `summary`, `structure`, and up to 200 typed `marks`
+(`cut`, `tighten`, `keep`, `chapter`, `flag`). The same bounded executors run it -- `ai_adapters.run_bounded`
+for a configured `ai_suggest.command`, `run_adapter` for a built-in `ai_suggest.proposer`
+(`claude` | `codex` | `antigravity`); `command` wins when both are set. `decode_response` now takes the JSON
+type the caller's contract requires, so an array answer to the editorial question fails closed with the same
+opaque message as a broken envelope. All provider caveats above are unchanged: the labels are configuration
+claims, not verified vendor identity; prompt text asking for no tools is not enforcement; judgments are
+transcript-only and advisory.
+
+Validation is fail closed but never loses a run. A mark with a non-finite or out-of-range time, an unknown
+kind, a severity outside 1-3, a `tighten` without a positive `target_ms`, or any string over 500 characters is
+dropped with a recorded reason; only a reply that is not a JSON object at all raises, because that means no
+editorial pass happened and reporting an empty result would read to a human as "nothing to do here". A
+`NaN` / `Infinity` / `-Infinity` literal counts as such a reply: `json.loads` accepts the extension, no record
+can hold the value (`allow_nan=False`), and one of them anywhere in the answer would otherwise cost the whole
+run at save time. A dropped mark is stored as a normalised copy -- known keys only, strings capped, non-finite
+numbers as `null` -- because it is the one value in a record that never passed validation. Boundaries snap to
+the nearest transcript word edge within 0.5 s, never onto an edge outside the part, or keep their times and say
+`unsnapped`.
+
+The trust boundary is unchanged. `cut` marks and the silence-trimming cuts derived from `tighten` marks become
+candidates in exactly the existing suggestion shape plus `origin: "editorial"` and the mark's `severity`, so
+the audit gate, the three-reviewer pass, the Queue, the run history and `autopilot` consume them with no new
+code path -- and neither new field is an input to a tiering rule. Publication into that shared archive is a
+merge: the two producers (quick `ai-suggest`, editorial) each replace only their own previous output, so
+neither can delete candidates the other paid for and a human may already be working through. Because one
+record-level provenance block can only describe whichever run wrote last, every archived candidate also
+carries its own -- "who produced this claim" is the question this ADR exists to answer. `keep` marks become *disabled* `protect`
+proposals; autopilot ignores protect items, so enabling one stays a human act. Chapters, flags, structure and
+the summary are stored and displayed only; this pass never writes an episode manifest, and `plan.json` is
+byte-identical before and after every editorial run, successful or not.
+
+Runs are archived like reviewer runs: `editorial/runs/<input-fingerprint>/<content-sha256>.json` with a latest
+pointer, the same 1,000-record / 256 MiB / 4 MiB caps, the same content-hash verification on read, and the same
+(source audio, profile, transcript) fingerprint -- shared with the suggestion archive via
+`autopilot.input_fingerprint`, so both go stale for exactly the same reasons. Provenance records the proposer
+mode and provider label, the style, UTC start/completion, the plan revision and the input fingerprint; model
+identity remains explicitly unknown.
+
+Cost is the reason there is no new pipeline stage: the pass is on demand only, from
+`POST .../editor/editorial` or `python -m podcast_autopilot editorial <episode.yaml>`.
+`python -m podcast_autopilot ai-check <provider> --editorial` round-trips three invented sentences through the
+editorial contract and fails if the validator had to drop anything; like the existing check it spends provider
+quota, proves a protocol round trip only, and sends no podcast data. Tests drive local Python fixture scripts,
+never a paid provider.

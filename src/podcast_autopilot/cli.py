@@ -22,31 +22,60 @@ from . import run as run_mod
 from . import splice as splice_mod
 from . import transcribe as transcribe_mod
 from . import voice_chain as voice_chain_mod
-from .config import AISuggestConfigError, AppConfig, AutopilotConfigError, load_config
+from .config import AISuggestConfigError, AppConfig, AutopilotConfigError, SpliceConfigError, load_config
 from .ffmpeg import generate_synthetic_audio
 from .pauses import write_pause_plan
 
 app = typer.Typer(add_completion=False, help="podcast-autopilot: CPU-only podcast post-production autopilot")
 
 
+# Three invented lines, not podcast data: `ai-check --editorial` has to prove a
+# provider can answer the editorial contract without sending anyone's episode.
+SYNTHETIC_EDITORIAL_SEGMENTS = [
+    {"start": 0.0, "end": 4.0, "text": "This is a synthetic protocol check, not a real recording."},
+    {"start": 4.0, "end": 8.0, "text": "Nothing here is worth cutting; it exists only to test the reply format."},
+    {"start": 8.0, "end": 12.0, "text": "Answer with the editorial JSON object and empty lists."},
+]
+SYNTHETIC_EDITORIAL_DURATION_S = 12.0
+
+
 @app.command("ai-check")
 def ai_check(
     provider: str = typer.Argument(..., help="claude, codex, or antigravity"),
     timeout: float = typer.Option(45.0, min=1, max=300, help="Per-process timeout in seconds"),
+    editorial: bool = typer.Option(False, "--editorial", help="Check the editorial object contract instead of the cut-array one"),
 ) -> None:
     """Run a synthetic CLI protocol check (uses provider quota; no podcast data)."""
+    from . import ai_editorial as ai_editorial_mod
     from .ai_adapters import adapter_command, run_adapter
     from .ai_suggest import AISuggestError
 
     try:
         adapter_command(provider)  # Reject unknown names before launching anything.
-        response = run_adapter(provider, "Synthetic protocol check. Do not use tools. Return ONLY an empty JSON array.", timeout)
-        if response != []:
-            raise AISuggestError("AI adapter did not follow the synthetic response contract")
+        if editorial:
+            prompt = ai_editorial_mod.build_prompt(
+                {"title": "Synthetic protocol check", "part": "synthetic", "language": "en"},
+                SYNTHETIC_EDITORIAL_SEGMENTS,
+                SYNTHETIC_EDITORIAL_DURATION_S,
+                "minimal",
+                {"max_removed_fraction": 0.25, "protected": []},
+            )
+            payload = run_adapter(provider, prompt, timeout, expect=dict)
+            # Anything the validator had to drop means the contract was not
+            # followed, which is exactly what this check exists to detect.
+            parsed = ai_editorial_mod.parse_editorial(payload, SYNTHETIC_EDITORIAL_DURATION_S)
+            if parsed.dropped:
+                raise AISuggestError("AI adapter did not follow the editorial response contract")
+        else:
+            response = run_adapter(provider, "Synthetic protocol check. Do not use tools. Return ONLY an empty JSON array.", timeout)
+            if response != []:
+                raise AISuggestError("AI adapter did not follow the synthetic response contract")
     except AISuggestError as exc:
         typer.echo(json.dumps({"ok": False, "provider": provider, "error": str(exc)}))
         raise typer.Exit(1)
-    typer.echo(json.dumps({"ok": True, "provider": provider, "scope": "synthetic protocol only; not audio quality or sandbox certification"}))
+    typer.echo(json.dumps({"ok": True, "provider": provider,
+                           "contract": "editorial" if editorial else "cuts",
+                           "scope": "synthetic protocol only; not audio quality or sandbox certification"}))
 
 
 @app.command("benchmark")
@@ -608,6 +637,82 @@ def autopilot(
         typer.echo(json.dumps({"part": stem, "ok": True, "mode": result.record["mode"],
                                "record": str(record_path), "summary": result.record["summary"]},
                               ensure_ascii=False))
+    if failed:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def editorial(
+    episode_yaml: Path = typer.Argument(..., exists=True, readable=True),
+    profile: str = typer.Option("default", "--profile"),
+    part: Optional[str] = typer.Option(None, "--part", help="Only this part stem; default is every part"),
+    style: str = typer.Option("natural", "--style", help="minimal | natural | tight"),
+    out_dir: Path = typer.Option(Path("out"), "--out-dir"),
+    config_path: Optional[Path] = typer.Option(None, "--config"),
+) -> None:
+    """Ask the configured proposer for an editorial read of each part.
+
+    On-demand and never part of `run`: it costs an inference call. Marks are
+    validated fail closed, cut/tighten marks become audited candidates in the
+    part's AI archive (where the Queue and `autopilot` already look for them),
+    and everything else is stored for a human. `plan.json` is never written.
+    Prints one JSON summary per part; exits 1 if any part failed.
+    """
+    from . import ai_editorial as ai_editorial_mod
+
+    if style not in ai_editorial_mod.STYLES:
+        typer.echo(f"EDITORIAL FAILED: --style must be one of {ai_editorial_mod.STYLES}", err=True)
+        raise typer.Exit(code=1)
+    profile_config_path = config_path if config_path is not None else _resolve_profile_config_path(profile)
+    try:
+        config = _load_app_config(profile_config_path)
+    except (AISuggestConfigError, AutopilotConfigError, SpliceConfigError) as exc:
+        typer.echo(f"EDITORIAL FAILED: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if ai_editorial_mod.resolve_proposer(config) is None:
+        typer.echo(
+            f"EDITORIAL FAILED: no editorial proposer is configured for profile {profile!r}; "
+            "set ai_suggest.command or ai_suggest.proposer",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    manifest = assemble_mod.load_manifest(episode_yaml)
+    parts_dir = Path(out_dir) / Path(episode_yaml).stem / "parts"
+    stems = [Path(entry).stem for entry in manifest.parts]
+    if part is not None:
+        if part not in stems:
+            typer.echo(f"EDITORIAL FAILED: no part {part!r} in {episode_yaml} (parts: {stems})", err=True)
+            raise typer.Exit(code=1)
+        stems = [part]
+
+    # Lazy for the same reason as `_fresh_ai_suggestions`: server.routes imports
+    # this module, and the CLI must stay importable without FastAPI loaded.
+    from .server.routes import run_editorial_pass
+
+    failed = False
+    for stem in stems:
+        part_dir = parts_dir / stem
+        plan_path = part_dir / "plan.json"
+        clean_wav = part_dir / f"{stem}.clean.wav"
+        transcript_path = part_dir / "transcript.json"
+        try:
+            for required in (plan_path, clean_wav, transcript_path):
+                if not required.is_file():
+                    raise RuntimeError(f"run the pipeline first; {required} is missing")
+            result = run_editorial_pass(part_dir, profile, style, config, plan_path, transcript_path, clean_wav)
+        except Exception as exc:  # noqa: BLE001 - one bad part must not hide the others
+            failed = True
+            detail = getattr(exc, "detail", None) or str(exc)
+            typer.echo(json.dumps({"part": stem, "ok": False, "error": str(detail)}, ensure_ascii=False))
+            continue
+        typer.echo(json.dumps({
+            "part": stem, "ok": True, "run_id": result["run_id"], "style": result["style"],
+            "summary": result["summary"],
+            "counts": {"marks": len(result["marks"]), "candidates": len(result["candidates"]),
+                       "chapters": len(result["chapters"]), "flags": len(result["flags"]),
+                       "protect": len(result["protect"]), "dropped": len(result["dropped"])},
+        }, ensure_ascii=False))
     if failed:
         raise typer.Exit(code=1)
 

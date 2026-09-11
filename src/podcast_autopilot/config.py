@@ -74,6 +74,10 @@ class AppConfig:
     # None (the default) disables the feature entirely -- nothing is ever invoked or sent
     # anywhere unless a profile opts in explicitly. See ai_suggest.py.
     ai_suggest_command: list[str] | None = None
+    # A built-in adapter ("claude" | "codex" | "antigravity") for the editorial
+    # pass, used when no `command` is configured. `command` wins when both are
+    # set: an explicit argv list is the more specific statement of intent.
+    ai_suggest_proposer: str | None = None
     ai_suggest_timeout_s: float = 120.0
     ai_suggest_reviewers: dict[str, list[str] | str] = field(default_factory=dict)
     autopilot: "AutopilotConfig" = None  # type: ignore[assignment]
@@ -215,6 +219,25 @@ def _validate_ai_suggest_command(command: object) -> list[str] | None:
     return validated
 
 
+AI_PROVIDERS = ("claude", "codex", "antigravity")
+
+
+def _validate_ai_suggest_proposer(value: object) -> str | None:
+    """`None` (unset) leaves the editorial pass without a built-in proposer.
+
+    Only the three fixed adapter labels are accepted; an unknown value would
+    otherwise reach `ai_adapters.adapter_command` at run time and fail there,
+    long after the profile could have been corrected.
+    """
+    if value is None:
+        return None
+    if value not in AI_PROVIDERS:
+        raise AISuggestConfigError(
+            f"ai_suggest.proposer must be one of {AI_PROVIDERS} or unset"
+        )
+    return str(value)
+
+
 def _validate_ai_suggest_timeout(value: object) -> float:
     try:
         timeout = float(value)
@@ -346,6 +369,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     if not isinstance(ai_suggest, dict):
         raise AISuggestConfigError(f"ai_suggest must be a mapping; got a {type(ai_suggest).__name__}")
     ai_suggest_command = _validate_ai_suggest_command(ai_suggest.get("command"))
+    ai_suggest_proposer = _validate_ai_suggest_proposer(ai_suggest.get("proposer"))
     ai_suggest_timeout_s = _validate_ai_suggest_timeout(ai_suggest.get("timeout_s", 120.0))
     reviewers = ai_suggest.get("reviewers", {})
     if not isinstance(reviewers, dict) or any(name not in ("claude", "codex", "antigravity") for name in reviewers):
@@ -378,6 +402,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         repeat_min_chars=int(repeats.get("min_chars", 6)),
         denoise_engine=engine,
         ai_suggest_command=ai_suggest_command,
+        ai_suggest_proposer=ai_suggest_proposer,
         ai_suggest_timeout_s=ai_suggest_timeout_s,
         ai_suggest_reviewers=validated_reviewers,
         autopilot=autopilot,

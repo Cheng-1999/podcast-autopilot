@@ -108,6 +108,19 @@ clips:
 # existing audio settings when adding this block. The API request's profile
 # selects <name> (omitted profile means default); other profiles stay disabled.
 
+# Editorial pass (on demand only -- it costs an inference call). The same
+# `ai_suggest` block configures it: `command` above is used when set, otherwise
+# `proposer` names a built-in adapter. Run it from the editor's Queue tab or
+# `python -m podcast_autopilot editorial <episode.yaml> [--style minimal|natural|tight]`,
+# and check a provider first with `ai-check <provider> --editorial`.
+# The provider reads the whole transcript once and answers with one JSON object
+# of typed marks; cut/tighten marks become the same audited, reviewed candidates
+# ai_suggest produces (plus origin/severity), keep marks become *disabled*
+# protect proposals, and chapters/flags/summary are stored for a human. Nothing
+# is ever applied automatically and plan.json is never written by the pass.
+# ai_suggest:
+#   proposer: claude   # claude | codex | antigravity; ignored when `command` is set
+
 # Autopilot: which proposals the machine may enable on its own (see
 # autopilot.py, `python -m podcast_autopilot autopilot`, and the Queue tab in
 # the editor). Every mode still passes the same audit gate, never touches an

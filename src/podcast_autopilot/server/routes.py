@@ -23,7 +23,9 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from .. import ai_editorial as ai_editorial_mod
 from .. import ai_suggest as ai_suggest_mod
+from .. import pauses as pauses_mod
 from ..ai_review import review_candidates
 from .. import assemble as assemble_mod
 from .. import autopilot as autopilot_mod
@@ -47,7 +49,7 @@ from . import episodes as episodes_mod
 from . import media as media_mod
 from .jobs import EpisodeBusyError, EpisodeDeletingError, Job, JobManager
 from .edit_guard import exclusive_edit
-from .suggestion_runs import read_run, save_result
+from .suggestion_runs import read_run, result_digest, save_result
 
 ALLOWED_UPLOAD_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a"}
 
@@ -588,6 +590,33 @@ def saved_ai_suggestions(episode_id: str, part_id: str, request: Request, profil
         raise HTTPException(500, "Could not read saved AI suggestions")
 
 
+def _audit_candidates(plan, clean_wav: Path, candidates: list[dict]) -> list[dict]:
+    """Run every candidate through `audit_plan` against the current plan.
+
+    One candidate at a time and each against the *saved* plan, never against a
+    plan already carrying the previous candidate: the human accepts these one
+    by one, so "valid" has to mean "valid on its own". Extra keys a caller put
+    on the candidate (the editorial pass adds `origin`, `severity` and
+    `mark_kind`) are carried through untouched, which is what keeps the
+    archived shape a superset of the one the Queue and autopilot already read.
+    """
+    validated: list[dict] = []
+    for candidate in candidates:
+        start, end = float(candidate["start"]), float(candidate["end"])
+        reason = str(candidate.get("reason") or "ai-suggested")
+        carved = _carve_manual_cut(plan.items, start, end)
+        candidate_item = plan_mod.PlanItem(
+            id=_next_manual_cut_id(plan.items), kind="cut", start=start, end=end, reason=reason, enabled=True
+        )
+        candidate_plan = plan.model_copy(
+            update={"items": sorted([*carved, candidate_item], key=lambda it: it.start)}
+        )
+        audit = audit_mod.audit_plan(candidate_plan, clean_wav)
+        validated.append({**candidate, "start": start, "end": end, "reason": reason,
+                          "valid": audit.ok, "errors": [] if audit.ok else audit.errors})
+    return validated
+
+
 def generate_ai_suggestions(part_dir: Path, profile: str, config, plan_path: Path,
                             transcript_path: Path, clean_wav: Path) -> dict:
     """Run the configured proposer + reviewers for one part and archive the result.
@@ -610,48 +639,44 @@ def generate_ai_suggestions(part_dir: Path, profile: str, config, plan_path: Pat
     except ai_suggest_mod.AISuggestError as exc:
         raise HTTPException(502, str(exc))
 
-    suggestions: list[dict] = []
-    for s in raw_suggestions:
-        if not (s.end > s.start) or s.start < 0 or s.end > plan.source.duration:
-            continue
-        carved = _carve_manual_cut(plan.items, s.start, s.end)
-        candidate_item = plan_mod.PlanItem(
-            id=_next_manual_cut_id(plan.items), kind="cut", start=s.start, end=s.end, reason=s.reason, enabled=True
-        )
-        candidate_plan = plan.model_copy(
-            update={"items": sorted([*carved, candidate_item], key=lambda it: it.start)}
-        )
-        audit = audit_mod.audit_plan(candidate_plan, clean_wav)
-        suggestions.append(
-            {
-                "start": s.start,
-                "end": s.end,
-                "reason": s.reason,
-                "valid": audit.ok,
-                "errors": [] if audit.ok else audit.errors,
-            }
-        )
+    suggestions = _audit_candidates(plan, clean_wav, [
+        {"start": s.start, "end": s.end, "reason": s.reason}
+        for s in raw_suggestions
+        if s.end > s.start and s.start >= 0 and s.end <= plan.source.duration
+    ])
     suggestions = review_candidates(transcript.get("segments", []), suggestions, config.ai_suggest_reviewers, config.ai_suggest_timeout_s)
     if (_suggestion_archive(part_dir, profile)[0] != archive_path
             or hashlib.sha256(plan_path.read_bytes()).hexdigest() != plan_revision):
         raise HTTPException(409, "Audio, transcript or edit plan changed; request suggestions again")
+    provenance = {
+        "schema": "podcast-autopilot.ai-run/v1",
+        "started_at": started_at,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "profile": profile,
+        "input_fingerprint": archive_path.stem,
+        "plan_revision": plan_revision,
+        "evidence": "transcript-only",
+        "proposer": {"mode": "command", "model": None, "identity_verified": False},
+        "reviewers": [{"provider": provider,
+                       "mode": "builtin" if command == "builtin" else "command",
+                       "model": None, "identity_verified": False}
+                      for provider, command in sorted(config.ai_suggest_reviewers.items())],
+    }
+    # Stamped per candidate as well as on the record: the shared archive holds
+    # both families of proposals and only the run that wrote last can be
+    # described by the record-level block.
+    suggestions = [{**suggestion, "provenance": provenance} for suggestion in suggestions]
     result = {"ok": True, "suggestions": suggestions, "source_hash": source_hash,
-              "provenance": {
-                  "schema": "podcast-autopilot.ai-run/v1",
-                  "started_at": started_at,
-                  "completed_at": datetime.now(timezone.utc).isoformat(),
-                  "profile": profile,
-                  "input_fingerprint": archive_path.stem,
-                  "plan_revision": plan_revision,
-                  "evidence": "transcript-only",
-                  "proposer": {"mode": "command", "model": None, "identity_verified": False},
-                  "reviewers": [{"provider": provider,
-                                 "mode": "builtin" if command == "builtin" else "command",
-                                 "model": None, "identity_verified": False}
-                                for provider, command in sorted(config.ai_suggest_reviewers.items())],
-              }}
+              "provenance": provenance}
     try:
-        save_result(archive_path, result)
+        # Merged, not replaced: a plain `save_result` here would delete every
+        # editorial candidate archived for this same fingerprint, which the
+        # Queue and autopilot read and which no other code path republishes.
+        # This run supersedes only the previous quick pass (`origin` unset, or
+        # "ai-suggest"), never another producer's work.
+        _save_merged_suggestions(archive_path, source_hash, suggestions, provenance,
+                                 keep=lambda entry: entry.get("origin") not in (None, "ai-suggest"),
+                                 dedupe_within_run=False)
     except OSError:
         raise HTTPException(500, "Could not save AI suggestions; try again")
     except ValueError as exc:
@@ -740,6 +765,203 @@ def get_ai_run(episode_id: str, part_id: str, run_id: str, request: Request, pro
         raise HTTPException(404, "AI run not found for current source, transcript and profile")
     except (OSError, ValueError):
         raise HTTPException(422, "AI run is invalid or unreadable")
+
+
+def _editorial_provenance(profile: str, proposer: tuple[str, object], style: str,
+                          started_at: str, fingerprint: str, plan_revision: str, config) -> dict:
+    """Who was asked, when, and about which exact inputs.
+
+    Identical in shape to the ai-run provenance block: the provider label is a
+    configuration claim, never verified vendor identity, and the model is
+    unknown -- a CLI does not tell us which weights answered.
+    """
+    mode, target = proposer
+    return {
+        "schema": "podcast-autopilot.ai-run/v1",
+        "started_at": started_at,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "profile": profile,
+        "style": style,
+        "input_fingerprint": fingerprint,
+        "plan_revision": plan_revision,
+        "evidence": "transcript-only",
+        "proposer": {"mode": mode, "provider": target if mode == "builtin" else None,
+                     "model": None, "identity_verified": False},
+        "reviewers": [{"provider": provider,
+                       "mode": "builtin" if command == "builtin" else "command",
+                       "model": None, "identity_verified": False}
+                      for provider, command in sorted(config.ai_suggest_reviewers.items())],
+    }
+
+
+def _span_key(candidate: dict) -> tuple[float, float] | None:
+    try:
+        return (round(float(candidate["start"]), 3), round(float(candidate["end"]), 3))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _archived_suggestions(suggestion_path: Path) -> list[dict]:
+    """The candidates already in a shared archive; none if it cannot be read."""
+    if not suggestion_path.is_file():
+        return []
+    try:
+        record = json.loads(suggestion_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if isinstance(record, dict) and isinstance(record.get("suggestions"), list):
+        return [s for s in record["suggestions"] if isinstance(s, dict)]
+    return []
+
+
+def _save_merged_suggestions(suggestion_path: Path, source_hash: str, candidates: list[dict],
+                             provenance: dict, *, keep, dedupe_within_run: bool = True) -> None:
+    """Write candidates into the archive the Queue and autopilot read, merged.
+
+    Two producers share one archive per (source, transcript, profile)
+    fingerprint -- the quick `ai-suggest` pass and the editorial pass -- and
+    neither may delete the other's work: every archived candidate cost a real
+    inference call and a human may already be working through it. `keep` says
+    which archived entries this run supersedes, so a producer replaces its own
+    output and nothing else. A candidate whose span is already archived is
+    skipped rather than duplicated -- two identical cuts cannot both reach a
+    valid plan anyway. `dedupe_within_run` says whether the same holds inside
+    one run's own output: the quick pass deliberately reports two overlapping
+    proposals separately and lets the human accept one, so it says no.
+
+    Provenance is stamped per candidate as well as on the record: the
+    record-level block can only describe the run that wrote last, so without
+    the per-candidate copy the other family would read as having been proposed
+    by that run, in its style -- exactly the "who produced this claim" question
+    ADR-001 exists to answer.
+    """
+    archived = [entry for entry in _archived_suggestions(suggestion_path) if keep(entry)]
+    seen = {key for key in (_span_key(s) for s in archived) if key is not None}
+    merged = list(archived)
+    for candidate in candidates:
+        key = _span_key(candidate)
+        if key is not None and key in seen:
+            continue
+        if key is not None and dedupe_within_run:
+            seen.add(key)
+        merged.append(candidate if "provenance" in candidate else {**candidate, "provenance": provenance})
+    save_result(suggestion_path, {"ok": True, "suggestions": merged,
+                                  "source_hash": source_hash, "provenance": provenance})
+
+
+def _editorial_silence_config(config, marks: list[dict]):
+    """`detect_silences` tuned to what a `tighten` mark actually asks for.
+
+    The spec says "the silent runs inside the span (silence detector at
+    `splice.silence_db`)", not the pause detector's own policy. `pauses.noise`
+    defaults to a *relative* `0LU`, which costs a second full-file loudnorm
+    probe inside the edit lock, and `pauses.min_duration` (0.6 s by default) is
+    longer than many pauses a tighten mark wants shortened, so those marks
+    could never match anything and were always dropped as "no silence longer
+    than target_ms". An absolute dBFS threshold and a minimum set to the
+    shortest run that could still yield a cut fix both.
+    """
+    from dataclasses import replace
+
+    targets = [float(mark["target_ms"]) / 1000.0
+               for mark in marks if mark["kind"] == "tighten" and mark.get("target_ms")]
+    # Below target + MIN_TIGHTEN_CUT_S a run cannot produce a cut at all.
+    minimum = min(targets) + ai_editorial_mod.MIN_TIGHTEN_CUT_S if targets else 0.05
+    tuned = replace(config.pauses, noise=f"{config.splice.silence_db:g}dB", min_duration=minimum)
+    return replace(config, pauses=tuned)
+
+
+def run_editorial_pass(part_dir: Path, profile: str, style: str, config, plan_path: Path,
+                       transcript_path: Path, clean_wav: Path) -> dict:
+    """The editorial pass for one part: ask, validate, convert, review, archive.
+
+    The same shape as `generate_ai_suggestions` and for the same reason -- the
+    endpoint and the `editorial` CLI command must not drift into two policies.
+    Nothing here writes `plan.json`: `cut`/`tighten` marks are published as
+    candidates through the existing archive and every other mark is stored for
+    a human to act on.
+    """
+    started_at = datetime.now(timezone.utc).isoformat()
+    proposer = ai_editorial_mod.resolve_proposer(config)
+    if proposer is None:
+        raise HTTPException(400, "no editorial proposer is configured for this profile; "
+                                 "set ai_suggest.command or ai_suggest.proposer")
+    style = ai_editorial_mod.normalize_style(style)
+    plan_revision = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    plan = plan_mod.load_plan(plan_path)
+    suggestion_path, source_hash = _suggestion_archive(part_dir, profile)
+    editorial_path = ai_editorial_mod.editorial_archive_path(part_dir, profile, plan.source.sha256)
+    transcript = json.loads(transcript_path.read_text(encoding="utf-8"))
+    segments = transcript.get("segments") if isinstance(transcript, dict) else None
+    segments = [s for s in segments if isinstance(s, dict)] if isinstance(segments, list) else []
+    prompt = ai_editorial_mod.build_prompt(
+        {"title": Path(plan.source.path).stem, "part": Path(part_dir).name,
+         "language": transcript.get("language") if isinstance(transcript, dict) else None},
+        segments,
+        plan.source.duration,
+        style,
+        {"max_removed_fraction": plan.profile.max_removed_fraction,
+         "protected": [[item.start, item.end] for item in plan.items
+                       if item.kind == "protect" and item.enabled]},
+    )
+    try:
+        payload = ai_editorial_mod.run_editorial(proposer, prompt, config.ai_suggest_timeout_s)
+        parsed = ai_editorial_mod.parse_editorial(payload, plan.source.duration)
+    except ai_suggest_mod.AISuggestError as exc:
+        raise HTTPException(502, str(exc))
+
+    marks = ai_editorial_mod.snap_marks(parsed.marks, ai_editorial_mod.transcript_word_edges(transcript),
+                                        duration=plan.source.duration)
+    silences: list[tuple[float, float]] = []
+    unavailable = None
+    if any(mark["kind"] == "tighten" for mark in marks):
+        try:
+            silences = pauses_mod.detect_silences(clean_wav, _editorial_silence_config(config, marks))
+        except (OSError, ValueError, RuntimeError):
+            # A tighten mark needs the silence detector; without it the mark is
+            # dropped with a recorded reason rather than guessed at.
+            unavailable = "silence detection is unavailable for this part"
+    converted = ai_editorial_mod.convert_marks(marks, silences, tighten_unavailable=unavailable)
+    candidates = _audit_candidates(plan, clean_wav, converted.candidates)
+    candidates = review_candidates(segments, candidates, config.ai_suggest_reviewers,
+                                   config.ai_suggest_timeout_s)
+
+    if (_suggestion_archive(part_dir, profile)[0] != suggestion_path
+            or hashlib.sha256(plan_path.read_bytes()).hexdigest() != plan_revision):
+        raise HTTPException(409, "Audio, transcript or edit plan changed; run the editorial pass again")
+
+    provenance = _editorial_provenance(profile, proposer, style, started_at,
+                                       editorial_path.stem, plan_revision, config)
+    record = {
+        "ok": True,
+        "schema": ai_editorial_mod.SCHEMA_ID,
+        "style": style,
+        "summary": parsed.summary,
+        "structure": parsed.structure,
+        "marks": marks,
+        "chapters": converted.chapters,
+        "flags": converted.flags,
+        "protect": converted.protect,
+        "candidates": candidates,
+        "dropped": [*parsed.dropped, *converted.dropped],
+        "source_hash": source_hash,
+        "provenance": provenance,
+    }
+    try:
+        # Inside the try: the digest serializes the whole record with
+        # allow_nan=False, so a number the parser could not reject must fail as
+        # a controlled 500 rather than escape the handler unhandled.
+        run_id = result_digest(record)
+        save_result(editorial_path, record, ai_editorial_mod.RUN_KEY)
+        # The editorial pass supersedes nothing: it is additive to whatever the
+        # quick pass already proposed for this same fingerprint.
+        _save_merged_suggestions(suggestion_path, source_hash, candidates, provenance,
+                                 keep=lambda entry: True)
+    except OSError:
+        raise HTTPException(500, "Could not save the editorial run; try again")
+    except ValueError as exc:
+        raise HTTPException(500, str(exc))
+    return {"run_id": run_id, **record}
 
 
 @router.get("/ai-suggest/status")

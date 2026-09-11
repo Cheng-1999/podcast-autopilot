@@ -43,6 +43,9 @@ RECORD_NAME = "autopilot.json"
 # Sort order of `decisions`, and the tiers the summary counts.
 TIERS = ("auto", "review", "rejected")
 
+# Provenance labels a suggestion may claim. Anything else reads as absent.
+ORIGINS = ("ai-suggest", "editorial")
+
 # Two spans whose boundaries agree this closely are the same edit (the spec's
 # "matches an existing cut item within 1 ms").
 MATCH_TOLERANCE_S = 0.001
@@ -116,6 +119,12 @@ class _Candidate:
     confidence: float
     consensus: str | None = None
     reviews: list = field(default_factory=list)
+    # Where the candidate came from ("editorial" for the editorial pass) and
+    # the mark severity that produced it. Reported so the queue can badge a
+    # row; deliberately *not* an input to any tiering rule -- a model-supplied
+    # severity must never widen what a machine may enable on its own.
+    origin: str | None = None
+    severity: int | None = None
 
 
 # --- confidence -------------------------------------------------------------
@@ -143,17 +152,23 @@ def _item_confidence(item: PlanItem, pattern: re.Pattern[str]) -> float:
 # --- AI suggestions ---------------------------------------------------------
 
 
-def suggestion_archive_path(part_dir: Path, profile: str, source_sha256: str) -> Path:
-    """Where `ai_suggest` archives the latest reviewed suggestions for a part.
+def input_fingerprint(part_dir: Path, profile: str, source_sha256: str) -> str:
+    """(source audio, profile, transcript) identity for one part's AI archives.
 
-    Fingerprinted on (source audio, profile, transcript) so a re-transcribe or
-    a profile switch can never resurface suggestions made about other words.
+    Shared by the suggestion archive and the editorial archive
+    (`ai_editorial.editorial_archive_path`): both must go stale for exactly the
+    same reasons, so a re-transcribe or a profile switch can never resurface a
+    judgement made about other words.
     """
     part_dir = Path(part_dir)
-    fingerprint = hashlib.sha256(
+    return hashlib.sha256(
         (source_sha256 + ":" + profile).encode() + (part_dir / "transcript.json").read_bytes()
     ).hexdigest()
-    return part_dir / "ai-suggestions" / f"{fingerprint}.json"
+
+
+def suggestion_archive_path(part_dir: Path, profile: str, source_sha256: str) -> Path:
+    """Where `ai_suggest` archives the latest reviewed suggestions for a part."""
+    return Path(part_dir) / "ai-suggestions" / f"{input_fingerprint(part_dir, profile, source_sha256)}.json"
 
 
 def load_archived_suggestions(part_dir: Path, profile: str, source_sha256: str) -> list[dict]:
@@ -180,8 +195,12 @@ def _ai_index(item_id: str) -> int:
 
 def _merge_ai_suggestions(
     items: list[PlanItem], suggestions: list[dict], duration: float, protected: list[PlanItem]
-) -> tuple[list[PlanItem], dict[str, tuple[str | None, list]], list[dict]]:
+) -> tuple[list[PlanItem], dict[str, tuple[str | None, list, str | None, int | None]], list[dict]]:
     """Fold archived suggestions into the item list as disabled `cut` items.
+
+    A suggestion may carry `origin` ("editorial") and `severity` (1-3); both
+    travel with the decision so the queue can label the row, and neither
+    changes a tiering rule.
 
     A suggestion matching an existing cut within MATCH_TOLERANCE_S is not
     added again -- that item becomes the candidate and inherits the
@@ -196,7 +215,7 @@ def _merge_ai_suggestions(
     enable it anyway -- so recording it would cost the human real proposals
     inside a region they explicitly marked as untouchable, and buy nothing.
     """
-    reviewed: dict[str, tuple[str | None, list]] = {}
+    reviewed: dict[str, tuple[str | None, list, str | None, int | None]] = {}
     rejected: list[dict] = []
     next_index = max((_ai_index(item.id) for item in items), default=0) + 1
     for suggestion in sorted(suggestions, key=lambda s: (_number(s.get("start")), _number(s.get("end")))):
@@ -209,12 +228,16 @@ def _merge_ai_suggestions(
         if consensus not in ("approved", "disputed", "incomplete"):
             consensus = None
         reviews = suggestion.get("reviews") if isinstance(suggestion.get("reviews"), list) else []
+        origin = suggestion.get("origin") if suggestion.get("origin") in ORIGINS else None
+        severity = suggestion.get("severity")
+        severity = severity if isinstance(severity, int) and not isinstance(severity, bool) and 1 <= severity <= 3 else None
         def reject(rule: str) -> None:
             rejected.append({
                 "item_id": None, "kind": "cut", "start": start, "end": end,
                 "reason": str(suggestion.get("reason") or "ai-suggested"),
                 "confidence": 0.5, "tier": "rejected", "rules": [rule],
                 "consensus": consensus, "reviews": reviews,
+                "origin": origin, "severity": severity,
             })
         existing = next(
             (
@@ -228,7 +251,7 @@ def _merge_ai_suggestions(
             None,
         )
         if existing is not None:
-            reviewed[existing.id] = (consensus, reviews)
+            reviewed[existing.id] = (consensus, reviews, origin, severity)
             continue
         if any(item.kind in ("cut", "fade") and item.start < end and item.end > start for item in items):
             reject("overlaps an existing cut or fade")
@@ -246,7 +269,7 @@ def _merge_ai_suggestions(
         )
         next_index += 1
         items = sorted([*carve_for_cut(items, start, end), new_item], key=lambda item: item.start)
-        reviewed[new_item.id] = (consensus, reviews)
+        reviewed[new_item.id] = (consensus, reviews, origin, severity)
     return items, reviewed, rejected
 
 
@@ -294,6 +317,8 @@ def _decision(candidate: _Candidate, tier: str, rules: list[str]) -> dict:
         "rules": list(rules),
         "consensus": candidate.consensus,
         "reviews": list(candidate.reviews),
+        "origin": candidate.origin,
+        "severity": candidate.severity,
     }
 
 
@@ -363,8 +388,9 @@ def run_autopilot(
             candidates.append(_Candidate(item, "repeat", _item_confidence(item, _REPEAT_SIMILARITY)))
         elif item.kind == "cut" and not item.reason.startswith(PAUSE_REASON_PREFIX):
             if item.id in reviewed:
-                consensus, reviews = reviewed[item.id]
-                candidates.append(_Candidate(item, "ai", 1.0 if consensus == "approved" else 0.5, consensus, reviews))
+                consensus, reviews, origin, severity = reviewed[item.id]
+                candidates.append(_Candidate(item, "ai", 1.0 if consensus == "approved" else 0.5,
+                                             consensus, reviews, origin, severity))
             elif item.enabled:
                 # A manual cut a human drew, or an AI cut accepted in an
                 # earlier session: reported so the queue can show it, never
