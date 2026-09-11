@@ -36,6 +36,7 @@ from .. import plan as plan_mod
 from .. import probe as probe_mod
 from .. import qc as qc_mod
 from .. import run as run_mod
+from .. import splice as splice_mod
 from ..config import (
     AISuggestConfigError,
     AutopilotConfigError,
@@ -849,17 +850,19 @@ def _save_merged_suggestions(suggestion_path: Path, source_hash: str, candidates
                                   "source_hash": source_hash, "provenance": provenance})
 
 
-def _editorial_silence_config(config, marks: list[dict]):
+def _editorial_silence_config(config, marks: list[dict], silence_db: float):
     """`detect_silences` tuned to what a `tighten` mark actually asks for.
 
     The spec says "the silent runs inside the span (silence detector at
-    `splice.silence_db`)", not the pause detector's own policy. `pauses.noise`
-    defaults to a *relative* `0LU`, which costs a second full-file loudnorm
-    probe inside the edit lock, and `pauses.min_duration` (0.6 s by default) is
-    longer than many pauses a tighten mark wants shortened, so those marks
-    could never match anything and were always dropped as "no silence longer
-    than target_ms". An absolute dBFS threshold and a minimum set to the
-    shortest run that could still yield a cut fix both.
+    `splice.silence_db`)", not the pause detector's own policy.
+    `pauses.min_duration` (0.6 s by default) is longer than many pauses a
+    tighten mark wants shortened, so those marks could never match anything and
+    were always dropped as "no silence".
+
+    `silence_db` arrives already resolved by `splice.silence_threshold`, so the
+    scan is handed an absolute dBFS value and `detect_silences` needs no
+    loudness probe of its own: the relative policy is measured once, by the
+    caller, against the same file the splice engine analyses.
     """
     from dataclasses import replace
 
@@ -867,7 +870,7 @@ def _editorial_silence_config(config, marks: list[dict]):
                for mark in marks if mark["kind"] == "tighten" and mark.get("target_ms")]
     # Below target + MIN_TIGHTEN_CUT_S a run cannot produce a cut at all.
     minimum = min(targets) + ai_editorial_mod.MIN_TIGHTEN_CUT_S if targets else 0.05
-    tuned = replace(config.pauses, noise=f"{config.splice.silence_db:g}dB", min_duration=minimum)
+    tuned = replace(config.pauses, noise=f"{silence_db:g}dB", min_duration=minimum)
     return replace(config, pauses=tuned)
 
 
@@ -914,14 +917,17 @@ def run_editorial_pass(part_dir: Path, profile: str, style: str, config, plan_pa
                                         duration=plan.source.duration)
     silences: list[tuple[float, float]] = []
     unavailable = None
+    silence_db = None
     if any(mark["kind"] == "tighten" for mark in marks):
         try:
-            silences = pauses_mod.detect_silences(clean_wav, _editorial_silence_config(config, marks))
+            silence_db, _note = splice_mod.silence_threshold(config.splice, clean_wav, config)
+            silences = pauses_mod.detect_silences(clean_wav, _editorial_silence_config(config, marks, silence_db))
         except (OSError, ValueError, RuntimeError):
             # A tighten mark needs the silence detector; without it the mark is
             # dropped with a recorded reason rather than guessed at.
             unavailable = "silence detection is unavailable for this part"
-    converted = ai_editorial_mod.convert_marks(marks, silences, tighten_unavailable=unavailable)
+    converted = ai_editorial_mod.convert_marks(marks, silences, tighten_unavailable=unavailable,
+                                               silence_db=silence_db)
     candidates = _audit_candidates(plan, clean_wav, converted.candidates)
     candidates = review_candidates(segments, candidates, config.ai_suggest_reviewers,
                                    config.ai_suggest_timeout_s)

@@ -347,7 +347,13 @@ def apply_plan_with_joins(
     # somehow reached into protected audio fails the render instead of shipping.
     joins: list[Join] = []
     splice_cfg = splice_mod.splice_config(config)
+    splice_silence_db: float | None = None
     if splice_cfg is not None and splice_cfg.enabled:
+        # Resolved once for the source: a relative `silence_db` otherwise costs
+        # one loudness pass here and another on the rendered file, and the
+        # scorer would judge the join against a different threshold than the
+        # refinement did.
+        splice_silence_db, _ = splice_mod.silence_threshold(splice_cfg, audio_path, config)
         joins = splice_mod.analyze_joins(plan, audio_path, transcript, config)
         if joins:
             segments = splice_mod.refine_segments(segments, joins)
@@ -373,7 +379,7 @@ def apply_plan_with_joins(
     if joins:
         _record_output_times(segments, joins, configured_d)
         if measure:
-            splice_mod.measure_joins(output_path, joins, config)
+            splice_mod.measure_joins(output_path, joins, config, silence_db=splice_silence_db)
     return output_path, joins
 
 

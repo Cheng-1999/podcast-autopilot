@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,6 +47,35 @@ class SpliceConfigError(ValueError):
 AUTOPILOT_MODES = ("off", "review", "assist", "full")
 SPLICE_BREATH_MODES = ("keep_one", "keep_left", "keep_right", "ignore")
 SPLICE_ROOM_TONE_MODES = ("auto", "off")
+
+# A level threshold is either absolute dBFS (`-45`, `"-45dB"`) or relative to
+# the file's integrated loudness (`"-20LU"`). One grammar for both
+# `pauses.noise` and `splice.silence_db`: a fixed dBFS threshold cannot serve a
+# raw recording and a -16 LUFS cleaned part at once, and two dialects for the
+# same idea would be one more thing to get wrong in a profile.
+_RELATIVE_LEVEL = re.compile(r"^\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*LU\s*$", re.IGNORECASE)
+_ABSOLUTE_LEVEL = re.compile(r"^\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:dBFS|dB)?\s*$", re.IGNORECASE)
+
+
+def relative_level_offset(value: object) -> float | None:
+    """The LU offset of a relative threshold, or None when it is absolute.
+
+    `"-20LU"` -> -20.0; `-45`, `"-45dB"`, `"-45"` -> None (absolute dBFS).
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return None
+    match = _RELATIVE_LEVEL.match(str(value))
+    return float(match.group(1)) if match else None
+
+
+def absolute_level_db(value: object) -> float:
+    """`value` read as an absolute dBFS number. Raises ValueError otherwise."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    match = _ABSOLUTE_LEVEL.match(str(value))
+    if not match:
+        raise ValueError(f"{value!r} is not a dBFS level or an 'LU' offset")
+    return float(match.group(1))
 
 
 @dataclass
@@ -121,12 +151,20 @@ class SpliceConfig:
     silence or a breath (see docs/SPLICE-EDITORIAL-SPEC.md, rules 1-8).
     Defaults match that spec; a profile with no `splice:` block gets them
     with `enabled: true`.
+
+    `silence_db` is the one threshold that cannot be a fixed number for every
+    recording: `"-20LU"` is 20 LU below the file's integrated loudness
+    (-36.5 dBFS on a cleaned -16.5 LUFS part), while a plain number or
+    `"-45dB"` stays absolute dBFS. Denoised room tone sits above -45 dBFS on
+    normalised audio, so the old fixed default classified it as content and
+    reported "no silence" at most joins. `splice.resolve_silence_db` turns
+    either form into the dBFS value the frame classifier uses.
     """
 
     enabled: bool = True
     snap_window_ms: float = 60.0
     zero_cross_ms: float = 5.0
-    silence_db: float = -45.0
+    silence_db: float | str = "-20LU"
     breath: str = "keep_one"
     breath_max_ms: float = 500.0
     gap_target_ms: float = 200.0
@@ -301,6 +339,35 @@ def _splice_number(data: dict, name: str, default: float) -> float:
     return number
 
 
+def _splice_silence_db(value: object) -> float | str:
+    """Validate `splice.silence_db`, keeping a relative threshold relative.
+
+    Absolute forms are normalised to a float so the config hash does not change
+    when a profile writes `-45` instead of `"-45dB"`; a relative one is kept as
+    a canonical `"<offset>LU"` string because it cannot be resolved until a
+    file's integrated loudness is known.
+    """
+    offset = relative_level_offset(value)
+    if offset is not None:
+        if not math.isfinite(offset) or offset > 0:
+            raise SpliceConfigError(
+                f"splice.silence_db must be an 'LU' offset at or below 0; got {value!r}"
+            )
+        return f"{offset:g}LU"
+    try:
+        absolute = absolute_level_db(value)
+    except (TypeError, ValueError) as exc:
+        raise SpliceConfigError(
+            "splice.silence_db must be a finite dBFS value (-45, \"-45dB\") or an "
+            f"offset relative to integrated loudness (\"-20LU\"); got {value!r}"
+        ) from exc
+    # silence_db is a dBFS threshold, so it is negative by nature and the
+    # "positive finite" rule for the other scalars would reject every sane value.
+    if not math.isfinite(absolute) or absolute > 0:
+        raise SpliceConfigError(f"splice.silence_db must be a finite dBFS value at or below 0; got {absolute}")
+    return absolute
+
+
 def _load_splice_config(data: object) -> SpliceConfig:
     """Parse the profile's `splice:` block. A missing block means defaults."""
     if data is None:
@@ -313,14 +380,7 @@ def _load_splice_config(data: object) -> SpliceConfig:
     room_tone = data.get("room_tone", "auto")
     if room_tone not in SPLICE_ROOM_TONE_MODES:
         raise SpliceConfigError(f"splice.room_tone must be one of {list(SPLICE_ROOM_TONE_MODES)}; got {room_tone!r}")
-    try:
-        silence_db = float(data.get("silence_db", -45.0))
-    except (TypeError, ValueError) as exc:
-        raise SpliceConfigError("splice.silence_db must be a finite number of dBFS") from exc
-    # silence_db is a dBFS threshold, so it is negative by nature and the
-    # "positive finite" rule above would reject every sane value.
-    if not math.isfinite(silence_db) or silence_db > 0:
-        raise SpliceConfigError(f"splice.silence_db must be a finite dBFS value at or below 0; got {silence_db}")
+    silence_db = _splice_silence_db(data.get("silence_db", SpliceConfig.silence_db))
     config = SpliceConfig(
         enabled=bool(data.get("enabled", True)),
         snap_window_ms=_splice_number(data, "snap_window_ms", 60.0),

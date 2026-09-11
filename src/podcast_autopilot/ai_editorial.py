@@ -521,8 +521,17 @@ def tighten_cuts(mark: dict, silences: list[tuple[float, float]]) -> list[dict]:
     return cuts
 
 
+def _no_silence_reason(mark: dict, silence_db: float | None) -> str:
+    """Why a `tighten` mark found nothing, naming the threshold that looked."""
+    target_ms = float(mark.get("target_ms") or 0.0)
+    if silence_db is None:
+        return f"no silence longer than target_ms ({target_ms:.0f} ms) inside the span"
+    return f"no silence below {silence_db:.1f} dBFS longer than {target_ms:.0f} ms inside the span"
+
+
 def convert_marks(marks: list[dict], silences: list[tuple[float, float]] | None = None,
-                  *, tighten_unavailable: str | None = None) -> EditorialConversion:
+                  *, tighten_unavailable: str | None = None,
+                  silence_db: float | None = None) -> EditorialConversion:
     """Turn validated marks into the artefacts the rest of the system consumes.
 
     `cut` and `tighten` become candidates in the exact `ai_suggest` suggestion
@@ -531,6 +540,12 @@ def convert_marks(marks: list[dict], silences: list[tuple[float, float]] | None 
     proposal -- autopilot ignores protect items, so enabling one stays a human
     act. Chapters and flags are stored only; this pass never writes them into
     an episode manifest.
+
+    `silence_db` is the threshold `silences` was detected at (resolved by
+    `splice.silence_threshold`). It only ever appears in the dropped reason:
+    "no silence" is a claim about a threshold, and a mark dropped without one
+    reads as the model inventing a pause rather than the detector being deaf to
+    it -- which is exactly what a too-low fixed threshold did on cleaned audio.
     """
     result = EditorialConversion()
     silences = list(silences or [])
@@ -554,7 +569,7 @@ def convert_marks(marks: list[dict], silences: list[tuple[float, float]] | None 
                 continue
             cuts = tighten_cuts(mark, silences)
             if not cuts:
-                _drop(result.dropped, mark, "no silence longer than target_ms inside the span")
+                _drop(result.dropped, mark, _no_silence_reason(mark, silence_db))
                 continue
             result.candidates.extend(cuts)
         elif kind == "keep":

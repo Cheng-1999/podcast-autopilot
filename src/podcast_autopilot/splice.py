@@ -23,9 +23,10 @@ from typing import Any, Iterable
 import numpy as np
 
 from .audit import ALLOWED_CROSSFADE_CURVES
-from .config import AppConfig, SpliceConfig
+from .config import AppConfig, SpliceConfig, absolute_level_db, relative_level_offset
 from .ffmpeg import decode_pcm_s16le_mono, run_ffprobe_json
 from .plan import EditPlan, PlanItem
+from .probe import probe_audio
 
 # Kinds that produce a join when enabled: each one removes a span and leaves
 # two pieces of kept audio butted against each other.
@@ -140,6 +141,84 @@ def splice_config_hash(config: SpliceConfig | None) -> str:
 def splice_receipt_block(config: AppConfig | None) -> dict:
     splice = splice_config(config)
     return {"enabled": bool(splice and splice.enabled), "config_hash": splice_config_hash(splice)}
+
+
+# --- silence threshold ------------------------------------------------------
+
+# A relative `silence_db` on a file whose integrated loudness cannot be
+# measured falls back here -- the pre-0.2.0 absolute default.
+ABSOLUTE_SILENCE_FALLBACK_DB = -45.0
+# Loudness is one full-file loudnorm pass, so it is measured once per file and
+# reused: `analyze_joins` must not pay for it per join, and the editor calls it
+# again for every preview of the same part. Keyed on size+mtime, so a
+# re-rendered file measures again.
+_LOUDNESS_CACHE: dict[tuple[str, int, int], float | None] = {}
+_LOUDNESS_CACHE_MAX = 32
+
+
+def integrated_loudness(audio_path: Path, config: AppConfig | None = None) -> float | None:
+    """The file's integrated LUFS, measured at most once per (path, mtime).
+
+    None when it cannot be measured -- a missing file, a failed probe or the
+    `-inf` loudnorm reports for digital silence -- so the caller can fall back
+    instead of turning a non-finite number into a threshold.
+    """
+    audio_path = Path(audio_path)
+    try:
+        stat = audio_path.stat()
+        key = (str(audio_path.resolve()), int(stat.st_size), int(stat.st_mtime_ns))
+    except OSError:
+        return None
+    if key in _LOUDNESS_CACHE:
+        return _LOUDNESS_CACHE[key]
+    try:
+        value = float(probe_audio(audio_path, config).get("input_i", float("nan")))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        value = None
+    if value is not None and not math.isfinite(value):
+        value = None
+    if len(_LOUDNESS_CACHE) >= _LOUDNESS_CACHE_MAX:
+        _LOUDNESS_CACHE.pop(next(iter(_LOUDNESS_CACHE)))
+    _LOUDNESS_CACHE[key] = value
+    return value
+
+
+def resolve_silence_db(value: float | str, integrated_lufs: float | None) -> tuple[float, str | None]:
+    """`splice.silence_db` as absolute dBFS, plus a rule line when it fell back.
+
+    `"-20LU"` is 20 LU below the file's integrated loudness -- -36.5 dBFS on a
+    cleaned -16.5 LUFS part, -55 dBFS on a raw -35 LUFS one. A plain number or
+    `"-45dB"` is absolute and passes straight through. Same grammar as
+    `pauses.noise` (`config.relative_level_offset`): denoised room tone and
+    breath sit above -45 dBFS after `clean`, so a fixed threshold reports "no
+    silence" at every join on exactly the audio the splice engine is for.
+    """
+    offset = relative_level_offset(value)
+    if offset is None:
+        return absolute_level_db(value), None
+    if integrated_lufs is None or not math.isfinite(integrated_lufs):
+        return ABSOLUTE_SILENCE_FALLBACK_DB, (
+            f"integrated loudness unavailable; silence threshold fell back to "
+            f"{ABSOLUTE_SILENCE_FALLBACK_DB:g} dBFS"
+        )
+    return round(float(integrated_lufs) + offset, 2), None
+
+
+def silence_threshold(
+    cfg: SpliceConfig,
+    audio_path: Path | None = None,
+    config: AppConfig | None = None,
+    integrated_lufs: float | None = None,
+) -> tuple[float, str | None]:
+    """`resolve_silence_db` with the file's loudness measured only if needed.
+
+    The one place any caller -- the splice engine, `apply`, the editorial
+    `tighten` conversion -- turns the configured policy into a dBFS number, so
+    the same recording is never judged silent by one and loud by another.
+    """
+    if relative_level_offset(cfg.silence_db) is not None and integrated_lufs is None and audio_path is not None:
+        integrated_lufs = integrated_loudness(audio_path, config)
+    return resolve_silence_db(cfg.silence_db, integrated_lufs)
 
 
 # --- decoded windows --------------------------------------------------------
@@ -432,6 +511,7 @@ def analyze_joins(
     config: AppConfig | None,
     *,
     only_ids: Iterable[str] | None = None,
+    integrated_lufs: float | None = None,
 ) -> list[Join]:
     """Decide how every enabled cut/filler/repeat should be joined.
 
@@ -440,6 +520,11 @@ def analyze_joins(
     itself always runs over the whole plan. Anything less and the audition
     would not equal the export: the removal budget is spent join by join in
     plan order, and the room tone is the quietest window any join found.
+
+    A relative `splice.silence_db` is resolved once here, against the file's
+    integrated loudness (`integrated_lufs` when the caller already measured
+    it), and every helper below sees the absolute dBFS value -- including the
+    `silence_db .. silence_db + 18 dB` breath band.
     """
     cfg = splice_config(config)
     if cfg is None or not cfg.enabled:
@@ -449,6 +534,9 @@ def analyze_joins(
     if not requests:
         return []
     wanted = None if only_ids is None else set(only_ids)
+
+    threshold, threshold_note = silence_threshold(cfg, audio_path, config, integrated_lufs)
+    cfg = replace(cfg, silence_db=threshold)
 
     duration = float(plan.source.duration)
     sr = _sample_rate(audio_path, config, getattr(plan.source, "sr", None))
@@ -507,6 +595,8 @@ def analyze_joins(
 
     tone_start = best_tone[1] if best_tone is not None else None
     for join in joins:
+        if threshold_note:
+            join.rules.append(threshold_note)
         if join.gap_source != "room_tone":
             continue
         gap_s = join.gap_ms / 1000.0
@@ -850,13 +940,28 @@ def join_crossfade(segment, base_crossfade_s: float, filler_crossfade_s: float) 
 # --- measurement (rule 8) ---------------------------------------------------
 
 
-def measure_joins(rendered_wav: Path, joins: list[Join], config: AppConfig | None = None) -> list[Join]:
-    """Score every join on the rendered file and flag the ones to listen to."""
+def measure_joins(
+    rendered_wav: Path,
+    joins: list[Join],
+    config: AppConfig | None = None,
+    *,
+    silence_db: float | None = None,
+) -> list[Join]:
+    """Score every join on the rendered file and flag the ones to listen to.
+
+    `silence_db` is the threshold `analyze_joins` already resolved for the
+    source; pass it so a relative policy costs one loudness measurement per
+    render rather than two, and so the scorer's idea of "silent" is the one the
+    refinement used.
+    """
     rendered_wav = Path(rendered_wav)
     measurable = [join for join in joins if join.output_time is not None]
     if not measurable:
         return joins
     cfg = splice_config(config) or SpliceConfig()
+    if silence_db is None:
+        silence_db, _note = silence_threshold(cfg, rendered_wav, config)
+    cfg = replace(cfg, silence_db=float(silence_db))
     sr = _sample_rate(rendered_wav, config)
     radius = _MEASURE_RMS_S + 0.030
     for join in measurable:

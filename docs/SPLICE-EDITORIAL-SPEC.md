@@ -60,7 +60,7 @@ splice:
   enabled: true
   snap_window_ms: 60        # how far a boundary may move to find silence/zero crossing
   zero_cross_ms: 5          # search radius for a zero crossing at the final boundary
-  silence_db: -45           # RMS below this (dBFS, 10 ms frames) counts as silence
+  silence_db: "-20LU"       # RMS below this (10 ms frames) counts as silence; see below
   breath: keep_one          # keep_one | keep_left | keep_right | ignore
   breath_max_ms: 500        # a low-level burst longer than this is speech, not breath
   gap_target_ms: 200        # natural pause to leave at a sentence-level join
@@ -73,7 +73,24 @@ splice:
   room_tone: auto           # auto | off ; off = never insert tone, only keep natural silence
 ```
 
-Validation: positive finite numbers, `gap_min_ms <= gap_target_ms <= gap_max_ms`, breath in
+`silence_db` is the one threshold that is not a fixed number. `"<n>LU"` is relative to the
+file's integrated loudness -- `"-20LU"` is -36.5 dBFS on a cleaned -16.5 LUFS part and
+-55 dBFS on a raw -35 LUFS one -- and a plain number or `"-45dB"` stays absolute dBFS. Same
+grammar as `pauses.noise`. It matters: after `clean`, denoised room tone sits above -45 dBFS,
+so the old fixed default read it as a long sub-speech run, called it content, and reported
+"no silence within the window" at most joins on exactly the audio this engine exists for.
+The default is calibrated, not guessed: on a real 66-minute cleaned part (-16.5 LUFS) it
+takes join sides with no usable silence from 10/28 to 4/28 and tighten marks dropped for
+"no silence" from 60/67 to 36/67, while total boundary extension stays at 2.3 s over 14
+joins. A looser -15LU doubles that extension and starts hitting the word guard; -30LU
+(-46.5 dBFS) is *stricter* than the old fixed -45 and fixes nothing. The offset is
+resolved once per `analyze_joins` call, against `probe_audio(...)["input_i"]` measured at
+most once per file; a file whose loudness cannot be measured falls back to -45 dBFS absolute
+and every join records that in `rules`. The breath band follows the resolved value, so it is
+always `silence_db .. silence_db + 18 dB`.
+
+Validation: positive finite numbers, `silence_db` an absolute dBFS value at or below 0 or an
+`LU` offset at or below 0, `gap_min_ms <= gap_target_ms <= gap_max_ms`, breath in
 the enum. Missing block = defaults with `enabled: true`. Per-item override on `PlanItem`:
 optional `splice: {snap: bool, gap_ms: float, crossfade_ms: float, breath: str}` (strip when
 None in `plan_document`; audit validates ranges). `render.crossfade_ms` remains the fallback
@@ -202,9 +219,12 @@ its times and gets rule `unsnapped`.
 Conversion to plan proposals (never applied automatically; same trust boundary as today):
 - `cut` → AI candidate exactly like `ai_suggest` (audit-validated, then the three-reviewer
   pass, then `autopilot` tiers it).
-- `tighten` → the silent runs inside the span (silence detector at `splice.silence_db`)
-  longer than `target_ms` become `cut` candidates that remove only the excess beyond
-  `target_ms`, reason `tighten: 4.8s -> 0.6s`; no silence found → mark dropped with reason.
+- `tighten` → the silent runs inside the span (silence detector at `splice.silence_db`,
+  resolved through the same `splice.silence_threshold` the splice engine uses, so the two
+  never disagree about what silence is) longer than `target_ms` become `cut` candidates that
+  remove only the excess beyond `target_ms`, reason `tighten: 4.8s -> 0.6s`; no silence found
+  → mark dropped with a reason naming the threshold that looked, e.g. `no silence below
+  -36.5 dBFS longer than 500 ms inside the span`.
 - `keep` → a disabled `protect` proposal (the Queue offers "Protect" to enable it); autopilot
   ignores protect proposals (they are human-only).
 - `chapter` → stored in `editorial.json` `chapters` and offered by the deliverables page as

@@ -156,7 +156,12 @@ clips:
 #   enabled: true
 #   snap_window_ms: 60        # how far a boundary may move to find silence/zero crossing
 #   zero_cross_ms: 5          # search radius for a zero crossing at the final boundary
-#   silence_db: -45           # RMS below this (dBFS, 10 ms frames) counts as silence
+#   silence_db: "-20LU"       # RMS below this (10 ms frames) counts as silence. "<n>LU" is
+#                             # relative to the file's integrated loudness (-36.5 dBFS on a
+#                             # cleaned -16.5 LUFS part), like pauses.noise; a plain number or
+#                             # "-45dB" is absolute dBFS. Denoised room tone sits above
+#                             # -45 dBFS after clean, so a fixed threshold classifies it as
+#                             # content and finds no silence at most joins.
 #   breath: keep_one          # keep_one | keep_left | keep_right | ignore
 #   breath_max_ms: 500        # a low-level burst longer than this is speech, not breath
 #   gap_target_ms: 200        # natural pause to leave at a sentence-level join

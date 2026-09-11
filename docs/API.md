@@ -829,7 +829,10 @@ starts, ends to word ends), never onto an edge outside `[0, duration]`; a mark w
 times and carries the rule `unsnapped`. A `tighten` mark becomes cuts that remove **only** the excess of each
 silent run beyond `target_ms` -- silence is detected at `splice.silence_db`, down to the shortest run that could
 still yield a cut, not with the pause detector's own policy -- and a span with no silence that long is dropped
-with a reason.
+with a reason naming the threshold that looked (`no silence below -36.5 dBFS longer than 500 ms inside the
+span`). `splice.silence_db` may be relative (`"-20LU"`, the default: 20 LU below the file's integrated loudness,
+so -36.5 dBFS on a cleaned -16.5 LUFS part) or absolute (`-45`, `"-45dB"`); it is resolved once per run, against one
+loudness measurement of the part, and the resolved dBFS value is what the scan and the dropped reason both use.
 
 `cut` and `tighten` candidates are also published into the shared `ai-suggestions` archive the Queue and
 `autopilot` read. That archive is **merged, never replaced**: the editorial pass adds to whatever the quick

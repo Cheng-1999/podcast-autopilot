@@ -37,3 +37,4 @@
 - User asked: AI analyzes the text, marks keep/remove, human approves marks, auto edit "sounds right". Built in sequence: B (splice engine) then A (editorial pass).
 - Workflow wf_b57b5d1d-5aa: B backend ∥ B frontend → reviews → fixes. After it: full verification, EP5 live check (audition a cut, inspect Join strip + QC Joins), commit.
 - Then Part A workflow with the same shape. Then docs/roadmap/changelog update and ledger.
+- 2026-09-11 result: Part B (df519b2/b2cd584) and Part A (afba1fe/bc415a6) committed. EP5 real editorial run: 4m48s, 137 marks, 61 dropped (60 tighten "no silence longer than target_ms" → follow-up: tighten conversion too strict or silence_db -45 too low for this recording; check target_ms vs measured pauses). Queue shows candidates after the 8766 server restart.

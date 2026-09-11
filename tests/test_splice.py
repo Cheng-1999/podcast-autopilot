@@ -61,6 +61,15 @@ def make_plan(audio: Path, duration: float, items: list[PlanItem], *, max_remove
 
 
 def config_with(**overrides) -> AppConfig:
+    """An `AppConfig` whose splice policy uses an *absolute* silence threshold.
+
+    The shipped default is relative (`"-30LU"`), which would make every test
+    below depend on a loudnorm measurement of its own synthetic fixture. These
+    fixtures are built at known levels (room tone ~-58 dBFS, breath ~-36 dBFS),
+    so they pin -45 dBFS and test the refinement rules; the relative threshold
+    has its own tests further down.
+    """
+    overrides.setdefault("silence_db", -45.0)
     return AppConfig(splice=SpliceConfig(**overrides))
 
 
@@ -385,7 +394,7 @@ def test_measure_joins_flags_a_twenty_decibel_step(tmp_path):
     _tone(rendered, [(12000.0, 1.0), (1200.0, 2.0)])
     join = Join(cut_id="cut-1", kind="cut", requested=(1.0, 1.5), refined=(1.0, 1.5), output_time=1.0)
 
-    measure_joins(rendered, [join], AppConfig())
+    measure_joins(rendered, [join], config_with())
 
     assert "level_jump" in join.flags
     assert join.score is not None and join.score < 0.6
@@ -406,7 +415,7 @@ def test_measure_joins_flags_a_click(tmp_path):
         handle.writeframes(samples.astype("<i2").tobytes())
     join = Join(cut_id="cut-1", kind="cut", requested=(1.0, 1.5), refined=(1.0, 1.5), output_time=1.0)
 
-    measure_joins(rendered, [join], AppConfig())
+    measure_joins(rendered, [join], config_with())
 
     assert "click" in join.flags
     assert join.score is not None and join.score < 0.6
@@ -418,7 +427,7 @@ def test_a_clean_silent_join_scores_well(tmp_path):
     join = Join(cut_id="cut-1", kind="cut", requested=(1.0, 1.5), refined=(1.0, 1.5),
                 gap_ms=200.0, gap_source="natural", crossfade_ms=5.0, output_time=1.05)
 
-    measure_joins(rendered, [join], AppConfig())
+    measure_joins(rendered, [join], config_with())
 
     assert join.flags == []
     assert join.score == 1.0
@@ -699,3 +708,151 @@ def test_a_real_app_config_renders_a_shorter_file_than_no_splice_block(tmp_path)
     # pause is trimmed to the 200 ms target, and the join crossfade becomes
     # crossfade_speech_ms.
     assert spliced_s == pytest.approx(duration - 0.8 - 0.025, abs=0.02)
+
+
+# --- the silence threshold: relative to programme loudness -------------------
+
+
+def build_cleaned_wav(path: Path, layout: list[tuple[str, float]], rate: int = RATE) -> float:
+    """A *cleaned* part: speech near -16 LUFS over a -40 dBFS room floor.
+
+    `build_wav` above writes pauses at -58 dBFS, which no real recording has
+    after denoise + loudnorm: the floor a cleaned podcast part actually carries
+    sits around -40 dBFS, above the old fixed -45 dBFS threshold and therefore
+    invisible to it. `"room"` blocks here are that floor, at a 100 Hz carrier so
+    the zero-crossing search still has something to land on.
+    """
+    levels = {"speech": 8000.0, "room": 463.0}  # ~-15.3 dBFS RMS and ~-40 dBFS RMS
+    total = layout[-1][1]
+    times = np.arange(int(round(total * rate))) / rate
+    samples = np.zeros_like(times)
+    start = 0.0
+    for kind, end in layout:
+        mask = (times >= start - 1e-12) & (times < end)
+        carrier = np.sin(2 * np.pi * (100.0 if kind == "room" else 220.0) * times)
+        samples[mask] = carrier[mask] * levels[kind]
+        start = end
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(samples.astype("<i2").tobytes())
+    return total
+
+
+@pytest.mark.parametrize("value, lufs, expected", [
+    ("-20LU", -16.5, -36.5),      # the default, on a cleaned part
+    ("-20LU", -35.0, -55.0),      # the same policy on a raw take
+    ("0LU", -16.0, -16.0),
+    ("-45dB", -16.0, -45.0),      # absolute, loudness ignored
+    ("-45", -16.0, -45.0),
+    (-45.0, -16.0, -45.0),
+    (-45, None, -45.0),           # absolute needs no measurement at all
+])
+def test_the_silence_threshold_resolves_relative_and_absolute_forms(value, lufs, expected):
+    threshold, note = splice_mod.resolve_silence_db(value, lufs)
+    assert threshold == pytest.approx(expected)
+    assert note is None
+
+
+@pytest.mark.parametrize("lufs", [None, float("nan"), float("-inf")])
+def test_an_unmeasurable_loudness_falls_back_to_the_absolute_threshold(lufs):
+    threshold, note = splice_mod.resolve_silence_db("-20LU", lufs)
+    assert threshold == splice_mod.ABSOLUTE_SILENCE_FALLBACK_DB == -45.0
+    assert note and "fell back to -45 dBFS" in note
+
+
+def test_a_fallback_threshold_is_recorded_on_every_join(tmp_path, monkeypatch):
+    audio = tmp_path / "unmeasurable.wav"
+    duration = build_wav(audio, [("speech", 2.0), ("room", 3.0), ("speech", 10.0)])
+    plan = make_plan(audio, duration, keep_and_cut(duration, 2.40, 2.60))
+    monkeypatch.setattr(splice_mod, "integrated_loudness", lambda *a, **k: None)
+
+    join = analyze_joins(plan, audio, None, AppConfig(splice=SpliceConfig(silence_db="-20LU")))[0]
+
+    assert any("fell back to -45 dBFS" in rule for rule in join.rules)
+
+
+@pytest.mark.parametrize("value", ["abc", "-45LUFS", "", "20LU", "5", None, [1], "--3dB"])
+def test_a_malformed_or_positive_silence_threshold_is_refused(value):
+    from podcast_autopilot.config import SpliceConfigError, _load_splice_config
+
+    with pytest.raises(SpliceConfigError, match="silence_db"):
+        _load_splice_config({"silence_db": value})
+
+
+def test_a_valid_silence_threshold_keeps_its_form(tmp_path):
+    from podcast_autopilot.config import _load_splice_config
+
+    assert _load_splice_config({"silence_db": "-20 LU"}).silence_db == "-20LU"
+    assert _load_splice_config({"silence_db": "-45dB"}).silence_db == -45.0
+    assert _load_splice_config({"silence_db": -45}).silence_db == -45.0
+    assert _load_splice_config({}).silence_db == SpliceConfig().silence_db
+
+
+def test_the_default_relative_threshold_finds_a_pause_a_fixed_forty_five_cannot(tmp_path):
+    """The EP5 defect, reduced: a -40 dBFS room floor is silence or it is not.
+
+    At a fixed -45 dBFS no frame of the pause is below the threshold, the whole
+    run classifies as content, and the join reports "no silence within the
+    window" on both sides -- the cut stays exactly as approved. The default
+    `-20LU` tracks the programme instead and finds the same pause.
+    """
+    audio = tmp_path / "cleaned.wav"
+    duration = build_cleaned_wav(audio, [
+        ("speech", 4.0), ("room", 6.0), ("speech", 12.0),
+    ])
+    plan = make_plan(audio, duration, keep_and_cut(duration, 4.80, 5.20))
+
+    lufs = splice_mod.integrated_loudness(audio, AppConfig())
+    assert lufs is not None and -20.0 < lufs < -12.0, "the fixture must be a cleaned-part loudness"
+    relative, _ = splice_mod.silence_threshold(SpliceConfig(), audio, AppConfig())
+    assert -45.0 < relative < -36.0, "the default must land between the room floor and -45 dBFS"
+
+    fixed = analyze_joins(plan, audio, None, config_with(silence_db=-45.0, snap_window_ms=200))[0]
+    followed = analyze_joins(plan, audio, None, config_with(silence_db="-20LU", snap_window_ms=200))[0]
+
+    assert fixed.refined == (4.80, 5.20)
+    assert sum("no silence within the window" in rule for rule in fixed.rules) == 2
+    assert followed.refined[0] < 4.80 and followed.refined[1] > 5.20
+    assert not any("no silence within the window" in rule for rule in followed.rules)
+    assert followed.gap_source != "none"
+
+
+def test_the_tighten_conversion_uses_the_same_resolved_threshold(tmp_path):
+    """`tighten` marks on the same cleaned audio: candidates, not 60 drops.
+
+    The editorial path detects silence with ffmpeg rather than 10 ms RMS frames,
+    so this runs the real detector at the real resolved threshold -- the bug was
+    that the two halves of the system disagreed about what silence is.
+    """
+    from dataclasses import replace as dataclass_replace
+
+    from podcast_autopilot import ai_editorial as editorial
+    from podcast_autopilot import pauses as pauses_mod
+
+    audio = tmp_path / "tighten.wav"
+    build_cleaned_wav(audio, [("speech", 4.0), ("room", 6.0), ("speech", 12.0)])
+    marks = editorial.parse_editorial(
+        {"marks": [{"kind": "tighten", "start": 3.0, "end": 7.0, "reason": "slow", "target_ms": 500}]},
+        12.0,
+    ).marks
+
+    def convert(silence_db_setting):
+        config = AppConfig(splice=SpliceConfig(silence_db=silence_db_setting))
+        threshold, _ = splice_mod.silence_threshold(config.splice, audio, config)
+        tuned = dataclass_replace(config, pauses=dataclass_replace(
+            config.pauses, noise=f"{threshold:g}dB", min_duration=0.5 + editorial.MIN_TIGHTEN_CUT_S))
+        silences = pauses_mod.detect_silences(audio, tuned)
+        return threshold, editorial.convert_marks(marks, silences, silence_db=threshold)
+
+    fixed_db, fixed = convert(-45.0)
+    relative_db, followed = convert(SpliceConfig().silence_db)
+
+    assert fixed.candidates == []
+    assert fixed.dropped[0]["reason"] == "no silence below -45.0 dBFS longer than 500 ms inside the span"
+    [candidate] = followed.candidates
+    assert relative_db > fixed_db
+    # The 2 s pause keeps 500 ms centred in it and the rest becomes the cut.
+    assert candidate["end"] - candidate["start"] == pytest.approx(1.5, abs=0.15)
+    assert candidate["mark_kind"] == "tighten" and followed.dropped == []
