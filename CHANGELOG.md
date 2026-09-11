@@ -1,10 +1,55 @@
 # Changelog
 
-## Unreleased — 2026-09-11
+## Unreleased — 2026-09-12
 
 Autopilot policy engine, one-screen editor workspace, the splice engine that
-makes approved cuts sound right, and the AI editorial pass. pytest 805,
-vitest 360, Playwright 7/7.
+makes approved cuts sound right, the AI editorial pass, and Part C: async
+cancellable render jobs, mute mode, per-span tighten recovery, an honest
+benchmark and cut-list export. pytest 883, vitest 387, Playwright 8/8.
+
+- `bbc5489` feat(render-jobs): preview and export are cancellable background
+  jobs (`kind: "render"`). `POST .../editor/preview` with `Prefer:
+  respond-async` and the new `POST .../editor/export` answer `202` with a job
+  id; progress comes from `run_ffmpeg_with_progress`, a cancel kills the ffmpeg
+  process tree and deletes only that job's own partial, and the newest 3
+  previews per part are kept. An export renders `<part>.edited.wav`, its
+  receipt and the join scores through the same `run.render_part_export` the
+  pipeline `apply` stage uses and marks that stage cached; `assemble` is not
+  run, and a render job no longer reserves the editor, so the part stays
+  editable while it renders.
+  Adds `PlanItem.mode: "cut" | "mute"` (room tone, timing preserved, never
+  charged against the removal budget but capped by its own audit ceiling,
+  `autopilot.filler_mode`), tighten recovery measured per span with
+  `splice.span_silence_runs` so a dropped mark names the longest pause it
+  actually measured, `GET .../parts/{part}/cutlist?format=json|edl`, and
+  `corpus export` plus tier-aware `benchmark` reporting. Limits: the EDL `M2`
+  line is a comment convention, not a validated CMX3600 motion directive; a
+  preview also runs `measure_joins`, one short decode per join; and a render
+  job re-reads the plan, so a plan changed mid-render fails the job instead of
+  silently exporting the wrong revision. pytest 883 (827 before).
+- `f2a8888` feat(editor): the Preview tab follows the render job over SSE with
+  a poll fallback, showing a progress bar, the percent and **Cancel render**; a
+  finished preview loads from its own media URL instead of a blob, and a server
+  that ignores the async header still returns the WAV through the same button.
+  New header **Export part**, enabled only on a saved, clean draft, reports in
+  the same place and refreshes QC, the joins list and the episode record when it
+  finishes. A `Cut / Mute` toggle in the inspector, a `MUTE` badge in the Edits
+  list, grey struck-through words in the transcript and a per-row mode select in
+  the Queue (carried by **Accept all auto** as one undoable step) expose mute
+  mode; **Download cut list (JSON)** and **(EDL)** are plain links beside the WAV
+  download. Limits: the cut list and the export read the saved plan, so with a
+  dirty draft they are one save behind and nothing in the UI says so; the render
+  stage constants exist but the dashboard StatusBar is still not wired to a
+  render job. vitest 387 (360 before), Playwright 8/8.
+- `5401e70` docs: `docs/PART-C-SPEC.md`, the contract both lanes were built
+  against; `docs/API.md` gains the *Render jobs* subsection, `POST
+  .../editor/export`, `GET .../cutlist` and the `PlanItem.mode` rules;
+  `docs/AUDIO-QC.md` gains a *Mutes* section (room tone is only looked for in
+  the first 120 s and the fallback is indistinguishable in the join row);
+  `docs/AUDIO-EDITOR.md` gains the preview/export job, removal-mode and cut-list
+  sections; and the Part C implementation, review and fix reports land under
+  `ops/reports/2026-09-12-*`. README and `docs/PRO-EDITOR-ROADMAP.md` updated to
+  match, including the roadmap rows for rendering and the evaluation corpus.
 
 - `b0422bf` (agy, T-0028 continuation): splice A/B audition, clip gain and
   fades with selectable crossfade curves, export QC, evaluation benchmark

@@ -194,6 +194,25 @@ pipeline 裡呼叫任何 CLI。每個 part 印一行 JSON 摘要，任何 part �
 可覆寫 gap / crossfade 與 Snap）、QC 分頁的 **Joins** 清單（分數 < 0.6 或有 flag 的排最前面，
 點一下選取該 cut 並試聽）、Queue 每列信心條後的分數與有 flag 時的琥珀色圓點（b2cd584）。
 
+### 移除模式：cut 或 mute
+
+`cut`／`filler`／`repeat` 這三種可移除項目多了 `mode` 欄位（預設 `cut`，寫回
+`plan.json` 時會省略，所以舊的 plan 逐位元不變）。`mode: "mute"` 保留該段的長度，
+只把音訊換成 room tone（取全檔最安靜的窗、用 `aloop` 接到該段長度、前後各 5ms
+淡入淡出；整份檔案找不到安靜窗時退回 `volume=0`），時間軸完全不動，章節點與 clip
+時間都不會位移。
+
+mute 不移除時間，所以**不計入** `pauses.max_removed_fraction` 的移除上限，而是套
+用一條同比例但獨立計算的上限，超過時的錯誤訊息是
+`enabled mutes silence NN% of source; limit is < NN%`。啟用中的 `protect` 區段一樣
+拒絕 mute。被 mute 的段落不產生接點，但仍會列在 joins 輸出裡，`kind` 後面加上
+`-mute`、`gap_source` 為 `mute`。
+
+profile 的 `autopilot.filler_mode`（`cut` | `mute`，預設 `cut`）決定 autopilot 自動
+啟用的 filler 與 repeat 要用哪一種模式（不套用在 AI 剪輯上），實際用的模式會記在
+`autopilot.json` 的 `mode` 欄位。編輯器 inspector 有 `Cut / Mute` 切換鈕，Edits 清單
+顯示 `MUTE` 標籤，逐字稿把 mute 到的字畫成灰色刪除線。
+
 ```powershell
 python -m podcast_autopilot joins examples\episode.example.yaml [--part part-1]
 ```
@@ -311,6 +330,59 @@ Vite 6 + React 19 + TypeScript）。
   review 畫面、clips 表格、deliverables 頁，各附桌面／手機寬度）。
 - 舊的單頁 Streamlit 介面還在，但功能是 Dashboard 的子集，不再是推薦的操作
   方式：`.venv\Scripts\python -m streamlit run app.py`。
+
+## 非同步預覽與匯出
+
+編輯器的 **Render edited preview** 不再佔住整個 HTTP 請求：送出時帶
+`Prefer: respond-async`，伺服器回 202 與一個 job id，瀏覽器用既有的 SSE 追進度
+（串流斷掉就退回輪詢 `GET /api/jobs/{id}`），畫面上有進度條、百分比與 **Cancel
+render**。取消是真的停下來：ffmpeg 行程樹會被砍掉、半成品檔案刪除。預覽檔寫在
+`out/<episode>/parts/<part>/previews/<job_id>.wav`，每個 part 只保留最新 3 個，新的
+渲染完成時刪掉更舊的；預覽永遠不動 `<part>.edited.wav`、`plan.json` 與 `receipt.json`。
+
+標題列的 **Export part** 只渲染這一個 part：從**已儲存**的 plan 產生
+`<part>.edited.wav`、receipt 與接點分數，走的是 pipeline `apply` stage 同一段程式碼，
+並把該 part 的 `apply` 標成已快取，但**不跑 assemble**。要更新整集的 MP3 仍然按
+**Save & apply**（跑完整條 pipeline）。匯出先寫到暫存路徑、成功才搬到
+`<part>.edited.wav`，所以取消不會毀掉上一份可用的匯出與它的 receipt。
+
+渲染工作不佔用編輯鎖：渲染進行中仍然可以 `GET`／`PUT` 編輯器、下載 cut list、跑 QC。
+它只和同一集的 `run`／`clips` 互斥，而且同一個 part 一次只能有一個渲染工作（否則回
+409，訊息會指出正在跑的 job id）。
+
+## 剪輯清單（cut list）匯出
+
+`GET /api/episodes/{id}/parts/{part}/cutlist?format=json|edl` 從**已儲存**的 plan 產生
+啟用中的移除清單，兩種格式都帶
+`Content-Disposition: attachment; filename="<part>.cutlist.<ext>"`：
+
+- `format=json`：每筆有 `id`、`kind`、`mode`、`source_in`／`source_out`（人工核可的
+  邊界）、`refined_in`／`refined_out`（splice 修飾後實際切掉的邊界）與 `reason`。
+- `format=edl`：25 fps 的 CMX3600 EDL，一個保留段落一個 event，註解行帶著 cut id；
+  時間碼是無條件捨去（100.5 秒為 `00:01:40:12`）。mute 的段落列成 mute，不會被當成
+  移除。
+
+編輯器 Preview 分頁的 **Download cut list (JSON)** 與 **(EDL)** 就是這兩個連結，內容
+永遠是最後一次儲存的 plan；草稿還沒存就會比畫面上看到的舊一版。
+
+## 評測 corpus 與 benchmark
+
+```powershell
+python -m podcast_autopilot corpus export <episode.yaml> [--part part-1] [--out benchmarks\corpus\real]
+python -m podcast_autopilot benchmark [--corpus <dir>] [-o report.json]
+```
+
+`corpus export` 從已經剪完的真實 episode 產生評測案例，每個 part 一個 case：答案卷
+是**已儲存的 `plan.json`**（人工的最終決定：啟用中的 cut／filler／repeat 為
+`gold_cuts`，啟用中的 protect 為 `gold_protected`），候選則是 `autopilot.json` 裡的
+每一筆決定，連同 `tier` 與 `confidence`。case 只帶來源／plan／逐字稿的 digest 當佐證，
+**不含任何音檔或逐字稿文字**（候選的標籤被縮成白名單內的偵測器名稱，例如 `filler`，
+模型寫的敘述一律變成空字串）。
+
+`benchmark` 會分開報告 `auto` 單獨的 precision／recall 與 `auto+review` 的
+precision／recall，並把 auto 的 false positive（機器自己啟用、但不在人工答案卷裡的
+項目）逐個列出 id，因為那些才是危險的。內建的範例 corpus 沒有候選項目，依設計會
+exit 1；目前也還沒有經過人工評分的真實 case，所以還不能發表任何準確率數字。
 
 ## Profile 設定值
 
