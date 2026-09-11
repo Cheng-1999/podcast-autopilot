@@ -277,6 +277,59 @@ Proposals with no autopilot decision yet are still listed under needs review,
 with confidence read from the proposal reason using the same rule as the
 backend, so the queue is useful before the first run.
 
+### Editorial pass
+
+The Queue tab opens with an **Editorial pass** block above the tiers: what the
+AI makes of this episode, so the reading comes before the approving. It is
+on-demand because it costs inference, and it is never part of a pipeline run.
+
+**Analyze episode** sends, for this part only: the episode title, part, duration
+and language, the chosen style (`minimal`, `natural` or `tight`), the whole
+transcript with its word times, and the constraints the audit already enforces
+(removal limit and protected ranges). It does not send audio, and it does not
+send your unsaved draft. The button confirms first, naming the provider the
+profile is configured to call (or "the configured AI CLI" when the server names
+none) and saying that the transcript goes to it. While the draft is dirty the
+confirm also says the saved plan is not touched by the analysis, because it is
+not: the pass writes an immutable run record and nothing else.
+
+Nothing in the block is automatic.
+
+- The **summary** and the **structure** list are reading material. Clicking a
+  structure row moves the selection and the playhead to that section.
+- **Worth keeping** marks offer **Protect**, which adds a protected region to
+  the draft as one undoable step. It is a draft edit like any other: Undo
+  reverses it, Save writes it, and a conflict with an enabled cut reports the
+  same overlap or protected-audio message a manual protect does.
+- **Check before publishing** flags seek to the claim. They never become edits.
+- **Chapter points** offer one action, **Use as chapters**, which copies the
+  list to the clipboard as JSON. It does not write the episode manifest; a
+  human pastes it in. The dashboard's own LAN address is plain HTTP, where a
+  browser has no clipboard API at all, so when the copy cannot happen the same
+  JSON is printed into a selectable read-only box under the header instead.
+  Either way nothing is written. The notice and the box clear on the next
+  draft change.
+- Marks that failed validation are folded into a **dropped** block with the
+  reason each one was dropped, so a thin result is legible rather than silent.
+- A mark of a kind this build has no group for is listed under **Other marks**
+  with its kind and reason, so a newer backend never hides work from you.
+
+Cut and tighten marks do not appear in the block at all. They become ordinary
+plan proposals, go through the same reviewers, and arrive in the tiers below
+with a `CUT` or `TIGHTEN` badge and the mark's severity as one to three ticks.
+They are accepted, skipped and audited exactly like every other candidate. The
+block prints how many the run produced, and refetches the tier board after a
+run, so a pass that found several never reads as a pass that found none.
+
+In the transcript pane, a keep mark opens with a faint green rule on its first
+word and tints the words it covers; a structure boundary is a hairline with the
+section name above the segment it starts. Both are decoration over the text: no
+mark changes what is cut, and cut, proposal and protected marks keep their own
+appearance unchanged.
+
+The AI tab still holds the older, narrower prompt under **Quick cut
+suggestions**: bare spans, no summary, no structure.
+
 ## Audio QC (QC tab)
 
 **Check source** measures the cleaned source; **Check export** measures the

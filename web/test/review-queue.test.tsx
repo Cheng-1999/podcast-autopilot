@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +10,8 @@ import type { AutopilotRecord, AutopilotRunResult } from "../src/editor/autopilo
 import * as autopilotApi from "../src/editor/autopilotApi";
 import type { Join } from "../src/editor/splicesApi";
 import * as splicesApi from "../src/editor/splicesApi";
+import * as editorialApi from "../src/editor/editorialApi";
+import * as client from "../src/api/client";
 import type { PlanItem } from "../src/api/types";
 
 vi.mock("../src/i18n", () => ({
@@ -75,6 +79,8 @@ async function renderQueue(props: Partial<Parameters<typeof ReviewQueue>[0]> = {
     onToggle: props.onToggle ?? vi.fn(),
     onAcceptMany: props.onAcceptMany ?? vi.fn(),
     onAudition: props.onAudition ?? vi.fn(),
+    onProtect: props.onProtect ?? vi.fn(),
+    onUseChapters: props.onUseChapters ?? vi.fn(),
   };
   await act(async () => {
     root.render(
@@ -113,6 +119,11 @@ beforeEach(() => {
   sessionStorage.clear();
   // No export yet is the default: the queue must render without a receipt.
   vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue(null);
+  // Nor has the editorial pass run: the block above the tiers stays empty.
+  vi.spyOn(editorialApi, "fetchEditorial").mockResolvedValue(null);
+  vi.spyOn(client, "fetchAiSuggestStatus").mockResolvedValue({
+    profile: "default", profile_config_found: true, configured: true, executable_available: true, reasons: [],
+  });
   vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue(record);
   vi.spyOn(autopilotApi, "patchDeclined").mockImplementation(async (_episode, _part, _revision, declined) => ({ ...record, declined }));
   vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -394,6 +405,73 @@ describe("ReviewQueue", () => {
   it("hides the AI checkbox when no AI reviewer is configured", async () => {
     await renderQueue({ aiReady: false });
     expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+  });
+
+  it("badges a candidate from the editorial pass and draws its severity as ticks", async () => {
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue({
+      ...record,
+      decisions: [{ ...record.decisions[1], origin: "editorial", severity: 3 }],
+    });
+    await renderQueue();
+    const badge = row("ai-0001")!.querySelector(".queue-badge.kind") as HTMLElement;
+    expect(badge.textContent).toBe("editor.queue.editorial.cut");
+    expect(badge.dataset.kind).toBe("cut");
+    const ticks = row("ai-0001")!.querySelector(".severity-ticks") as HTMLElement;
+    expect(ticks.dataset.severity).toBe("3");
+    expect(ticks.querySelectorAll("i.on")).toHaveLength(3);
+    expect(ticks.title).toBe("editor.editorial.severity[level=3]");
+  });
+
+  it("reads TIGHTEN off the reason, whatever the origin field says", async () => {
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue({
+      ...record,
+      decisions: [{ ...record.decisions[1], reason: "tighten: 4.8s -> 0.6s", severity: 1 }],
+    });
+    await renderQueue({ items: [{ ...items[2], reason: "tighten: 4.8s -> 0.6s" }] });
+    const badge = row("ai-0001")!.querySelector(".queue-badge.kind") as HTMLElement;
+    expect(badge.textContent).toBe("editor.queue.editorial.tighten");
+    expect(badge.dataset.kind).toBe("tighten");
+    expect(row("ai-0001")!.querySelectorAll(".severity-ticks i.on")).toHaveLength(1);
+  });
+
+  it("keeps every queue row on the grid's own track count, badged or not", async () => {
+    // jsdom computes no layout, so the invariant is checked against the source
+    // of truth: one child per declared track. An extra child auto-places into
+    // an implicit second row and drops the action buttons into a 44px cell.
+    const css = readFileSync(resolve(process.cwd(), "src/editor/inspector.css"), "utf8");
+    const declared = /\.editor-queue \.queue-row \{[^}]*grid-template-columns:([^;]+);/.exec(css)![1];
+    const tracks = declared.trim().split(/\s+(?![^(]*\))/);
+    expect(tracks.length).toBe(7);
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue({
+      ...record,
+      decisions: [{ ...record.decisions[1], origin: "editorial", severity: 3 }],
+    });
+    await renderQueue();
+    // `.queue-why` is the one child that spans `1 / -1` on purpose; every other
+    // child has to land in a track of its own.
+    const placed = (itemId: string) =>
+      Array.from(row(itemId)!.children).filter(node => !node.classList.contains("queue-why"));
+    expect(row("ai-0001")!.querySelector(".queue-mark .queue-badge.kind")).not.toBeNull();
+    expect(placed("ai-0001")).toHaveLength(tracks.length);
+    expect(row("filler-1")!.querySelector(".queue-badge.kind")).toBeNull();
+    expect(placed("filler-1")).toHaveLength(tracks.length);
+    expect(row("ai-0001")!.lastElementChild!.className).toContain("queue-why");
+  });
+
+  it("leaves rows that did not come from the pass unbadged", async () => {
+    await renderQueue();
+    expect(row("filler-1")!.querySelector(".queue-badge.kind")).toBeNull();
+    expect(row("filler-1")!.querySelector(".severity-ticks")).toBeNull();
+    expect(row("ai-0001")!.querySelector(".queue-badge.kind")).toBeNull();
+  });
+
+  it("mounts the editorial block above the tiers and passes its actions through", async () => {
+    await renderQueue();
+    const block = container.querySelector(".editor-editorial")!;
+    expect(block).not.toBeNull();
+    // Reading comes before deciding: the block is the first thing in the tab.
+    expect(container.querySelector(".editor-queue")!.firstElementChild).toBe(block);
+    expect(block.textContent).toContain("editor.editorial.empty");
   });
 
   it("disables the action buttons when the editor is busy", async () => {

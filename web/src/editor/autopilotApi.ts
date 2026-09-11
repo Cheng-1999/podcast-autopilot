@@ -22,6 +22,10 @@ export interface AutopilotDecision {
   rules: string[];
   consensus?: "approved" | "disputed" | "incomplete" | null;
   reviews?: AutopilotReview[];
+  /** "editorial" when the candidate came from the editorial pass. */
+  origin?: string | null;
+  /** Severity 1-3 of the editorial mark behind the candidate. */
+  severity?: number | null;
 }
 
 export interface AutopilotSummary {

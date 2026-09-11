@@ -40,13 +40,15 @@
   border-bottom: var(--border-subtle);
 }
 
-/* Fixed columns so a queue scans down, not across: time, kind, reason,
-   confidence, consensus, actions. One row is one decision. */
+/* Fixed columns so a queue scans down, not across: time, kind, editorial mark,
+   reason, confidence, consensus, actions. One row is one decision. */
 .editor-queue .queue-row {
   display: grid;
   /* Fixed tracks, not content-sized ones: every row must put Accept under
-     Accept and the confidence gauge under the confidence gauge. */
-  grid-template-columns: 112px 44px minmax(0, 1fr) 124px 80px 184px;
+     Accept and the confidence gauge under the confidence gauge. The track
+     count here must equal the number of children `.queue-row` renders —
+     review-queue.test.tsx asserts exactly that. */
+  grid-template-columns: 112px 44px 92px minmax(0, 1fr) 124px 80px 184px;
   align-items: center;
   column-gap: 6px;
   min-height: var(--row-height);
@@ -71,6 +73,16 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The editorial mark owns a track of its own and keeps it even when the row
+   carries no badge, so a tier list of mixed rows stays aligned. */
+.editor-queue .queue-mark {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .editor-queue .queue-reason {
@@ -311,7 +323,100 @@
   .editor-qc .qc-table-wrap { overflow-x: auto; }
   /* No room for six columns: the row wraps and keeps its reading order. */
   .editor-queue .queue-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
+  /* Flex, not grid: an unbadged row would otherwise spend a gap on nothing.
+     Safe only here — hiding the cell in the grid would shift every track. */
+  .editor-queue .queue-mark:empty { display: none; }
   .editor-queue .queue-reason { flex: 1 1 100%; white-space: normal; }
   .editor-queue .queue-actions { flex: 1 1 100%; justify-content: flex-start; }
   .editor-queue .queue-conf { width: auto; flex: 1 1 120px; }
+}
+
+/* Editorial pass: the header block above the tiers. Rows, not cards: a time,
+   a line of text, and at most one action each. */
+.editor-editorial {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: var(--border-subtle);
+}
+
+.editor-editorial .editorial-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.editor-editorial .editorial-head label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.editor-editorial .editorial-summary { color: var(--text-primary); }
+
+.editor-editorial .editorial-meta { font-size: var(--font-size-xs); color: var(--text-muted); }
+
+.editor-editorial .editorial-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding-top: 6px;
+}
+
+.editor-editorial .editorial-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--row-height);
+  border-bottom: var(--border-subtle);
+}
+
+.editor-editorial .editorial-row .editor-range {
+  flex: 0 0 auto;
+  flex-direction: row;
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.editor-editorial .editorial-text {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.editor-editorial .editorial-dropped { color: var(--text-muted); font-size: var(--font-size-xs); }
+
+/* Severity as three ticks: filled ones are the level, the rest stay outlines. */
+.severity-ticks {
+  display: inline-flex;
+  flex: none;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.severity-ticks i {
+  width: 3px;
+  height: 9px;
+  background: var(--surface-elevated);
+  border: var(--border-subtle);
+}
+
+.severity-ticks i.on { background: var(--semantic-amber); border-color: var(--semantic-amber); }
+
+.editor-queue .queue-badge.kind {
+  font-family: var(--font-mono);
+  letter-spacing: 0.06em;
+}
+
+.editor-queue .queue-badge.kind.tighten {
+  color: var(--semantic-blue);
+  border-color: color-mix(in srgb, var(--semantic-blue) 55%, transparent);
 }

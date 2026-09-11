@@ -114,7 +114,7 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
       return original.call(this, key, value);
     };
   });
-  await page.getByRole("button", { name: "✨ AI suggest cuts", exact: true }).click();
+  await page.getByRole("button", { name: "Quick cut suggestions", exact: true }).click();
   await expect(page.getByText("Repeated sentence", { exact: true })).toBeVisible();
   if (channels === 2) {
     await expect(page.getByRole("alert")).toContainText("AI suggestion backup");
@@ -334,6 +334,22 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
     { ...previewJoin, cut_id: "filler-0001", kind: "filler", requested: [12.31, 12.62], refined: [12.3, 12.63], gap_ms: 90, gap_source: "natural", crossfade_ms: 5, curve: "tri", rules: [], score: 0.94, flags: [] },
     { ...previewJoin, score: 0.42, flags: ["level_jump"] },
   ];
+  // The editorial pass runs a CLI on the server; the browser only has to show
+  // what came back. Mocked here so the scenario needs no provider at all.
+  let editorialRuns = 0;
+  const editorialRun = {
+    run_id: "ed-1",
+    summary: "One long take: the hosts open with the news, then tell the launch story.",
+    structure: [{ start: 0, end: 20, title: "Opening" }, { start: 20, end: 60, title: "The launch story" }],
+    marks: [
+      { kind: "keep", start: 20, end: 50, reason: "the strongest story; do not trim", severity: 3 },
+      { kind: "flag", start: 45, end: 47, reason: "claims a 40% figure; verify", severity: 1 },
+      { kind: "chapter", start: 20, end: 20, reason: "topic changes", title: "The launch story" },
+    ],
+    candidates: [],
+    dropped: [{ mark: { kind: "tighten", start: 5, end: 9, reason: "long pause" }, reason: "no silence found inside the span" }],
+    created: "2026-09-11T09:00:00+00:00",
+  };
   const qcReport = {
     integrated_loudness_lufs: -16.4, true_peak_dbtp: -1.05, loudness_range_lu: 6.2, threshold_lufs: -26.5,
     peak_level_db: -1.2, rms_level_db: -19.8, clipped_samples: 0, dc_offset: 0.0001,
@@ -346,7 +362,16 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
     if (path.endsWith("/health")) return route.fulfill({ json: { ffmpeg_ok: true, whisper_models: {}, free_disk_bytes: 10000000000, lan_ip: "127.0.0.1" } });
     if (path === "/api/episodes") return route.fulfill({ json: [episode] });
     if (path === "/api/episodes/queue-test") return route.fulfill({ json: episode });
-    if (path === "/api/ai-suggest/status") return route.fulfill({ json: { profile: "default", profile_config_found: true, configured: true, executable_available: true, reasons: [] } });
+    if (path === "/api/ai-suggest/status") return route.fulfill({ json: { profile: "default", provider: "claude", profile_config_found: true, configured: true, executable_available: true, reasons: [] } });
+    if (path.endsWith("/editor/editorial")) {
+      if (route.request().method() === "POST") {
+        editorialRuns++;
+        expect(route.request().postDataJSON()).toEqual({ revision, profile: "default", style: "natural" });
+        return route.fulfill({ json: editorialRun });
+      }
+      // Nothing has been analysed until the human asks for it.
+      return editorialRuns > 0 ? route.fulfill({ json: editorialRun }) : route.fulfill({ status: 404, body: "not found" });
+    }
     if (path.endsWith("/editor/autopilot/declined")) {
       const body = route.request().postDataJSON();
       if (body.revision !== revision) return route.fulfill({ status: 409, body: "The plan changed in another session." });
@@ -440,6 +465,36 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
   await expect(page.locator('.editor-items input[type="checkbox"]:checked')).toHaveCount(2);
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await expect(page.locator('.editor-items input[type="checkbox"]:checked')).toHaveCount(1);
+  // The editorial pass: read what the AI makes of the episode before deciding
+  // anything. It sends the transcript, so it always confirms first.
+  await expect(page.getByText("No editorial pass for this part yet.", { exact: false })).toBeVisible();
+  page.once("dialog", async dialog => {
+    expect(dialog.message()).toContain("claude");
+    expect(dialog.message()).toContain("transcript");
+    await dialog.accept();
+  });
+  await page.getByRole("button", { name: "Analyze episode", exact: true }).click();
+  await expect(page.locator(".editorial-summary")).toContainText("the hosts open with the news");
+  expect(editorialRuns).toBe(1);
+  await expect(page.locator('[data-group="structure"] .editorial-row')).toHaveCount(2);
+  await expect(page.locator('[data-group="flag"] .editorial-text')).toHaveText("claims a 40% figure; verify");
+  await expect(page.locator(".editorial-dropped summary")).toContainText("dropped by validation: 1");
+  await expect(page.locator(".editorial-candidates")).toContainText("tiers below: 0");
+  // A keep mark reaches the transcript as a faint green rule on its words.
+  await expect(page.locator(".editor-transcript .tx-keep-open")).toHaveCount(1);
+  await expect(page.locator(".editor-transcript .tx-structure").first()).toContainText("Opening");
+  // Protect is a draft edit: one more item, still nothing saved to disk.
+  const itemsBefore = await page.locator(".editor-items .editor-item").count();
+  await page.locator('[data-group="keep"]').getByRole("button", { name: "Protect", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(itemsBefore + 1);
+  await expect(page.locator(".editor-transcript .tx-protect").first()).toBeVisible();
+  expect(saves).toBe(0);
+  // The dashboard is served over plain HTTP on the LAN, where there is no
+  // navigator.clipboard at all: the chapter JSON must still reach the human.
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true }));
+  await page.locator('[data-group="chapter"]').getByRole("button", { name: "Use as chapters", exact: true }).click();
+  await expect(page.locator("textarea.editor-chapters-json")).toHaveValue(/"title": "The launch story"/);
+  expect(saves).toBe(0);
   await page.screenshot({ path: testInfo.outputPath("queue-desktop.png"), fullPage: true });
   await tab("QC").click();
   await expect(page.getByRole("button", { name: "Check export", exact: true })).toBeDisabled();

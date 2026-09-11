@@ -129,6 +129,10 @@ export interface PlanItem {
   fade_out_s?: number | null;
   confidence?: number | null;
   splice?: PlanItemSplice | null;
+  /** Where the proposal came from, e.g. "editorial". */
+  origin?: string | null;
+  /** Severity 1-3 carried over from an editorial mark. */
+  severity?: number | null;
 }
 
 export interface PlanSource {
@@ -170,6 +174,11 @@ export interface AISuggestedCut {
   reason: string;
   valid: boolean;
   errors: string[];
+  /** "editorial" when the candidate came from the editorial pass rather than
+   * the quick cut prompt; absent on records written before that pass existed. */
+  origin?: string | null;
+  /** Severity 1-3 of the editorial mark this candidate was derived from. */
+  severity?: number | null;
   consensus?: "approved" | "disputed" | "incomplete";
   reviews?: { provider: "claude" | "codex" | "antigravity"; decision: "approve" | "reject" | "abstain" | "error" | "unconfigured"; reason: string }[];
 }
@@ -182,6 +191,8 @@ export interface AISuggestResult {
 
 export interface AISuggestStatus {
   profile: string;
+  /** Label of the CLI the profile will call, when the server names one. */
+  provider?: string | null;
   profile_config_found: boolean;
   configured: boolean;
   executable_available: boolean;

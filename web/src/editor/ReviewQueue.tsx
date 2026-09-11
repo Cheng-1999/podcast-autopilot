@@ -4,6 +4,8 @@ import type { PlanItem } from "../api/types";
 import type { AutopilotDecision, AutopilotRecord, AutopilotRunResult, AutopilotTier } from "./autopilotApi";
 import { declinedKey, fetchAutopilot, isQueueCandidate, patchDeclined, runAutopilot } from "./autopilotApi";
 import { fetchLastJoins, joinFlagTitle, joinsByCutId } from "./splicesApi";
+import { editorialBadge, severityOf, type EditorialChapter } from "./editorialApi";
+import { EditorialBlock, SeverityTicks } from "./EditorialBlock";
 import { useLocale } from "../i18n";
 import { formatDecimal, formatTimeTenths } from "../lib/format";
 import "./inspector.css";
@@ -16,6 +18,10 @@ export interface ReviewQueueProps {
   onToggle: (itemId: string) => void;
   onAcceptMany: (itemIds: string[]) => void;
   onAudition: (mode: "cut" | "original", itemId: string) => void;
+  /** Enable a keep mark as a protected region on the draft, undoably. */
+  onProtect: (range: { start: number; end: number }) => void;
+  /** Hand the editorial chapter points to the page; it copies them out. */
+  onUseChapters: (chapters: EditorialChapter[]) => void;
 }
 
 const TIERS: AutopilotTier[] = ["auto", "review", "rejected"];
@@ -34,6 +40,10 @@ interface QueueRow {
   end: number;
   kind: string;
   reason: string;
+  /** "editorial" when the candidate came from the editorial pass. */
+  origin: string | null;
+  /** Severity 1-3 of the editorial mark behind it, when it has one. */
+  severity: number | null;
 }
 
 /** Same rule as the backend: explicit confidence, else parsed from the proposal reason. */
@@ -62,7 +72,7 @@ function readSkipped(key: string): string[] {
 }
 
 export function ReviewQueue(props: ReviewQueueProps) {
-  const { id, part, profile, revision, items, disabled, aiReady } = props;
+  const { id, part, profile, revision, items, disabled, dirty, aiReady } = props;
   const { t, locale } = useLocale();
   const [ranRecord, setRanRecord] = useState<AutopilotRecord | null>(null);
   const [running, setRunning] = useState(false);
@@ -107,6 +117,8 @@ export function ReviewQueue(props: ReviewQueueProps) {
         end: item?.end ?? decision.end,
         kind: decision.kind,
         reason: decision.reason,
+        origin: decision.origin ?? item?.origin ?? null,
+        severity: decision.severity ?? item?.severity ?? null,
       });
     }
     for (const item of items) {
@@ -114,6 +126,7 @@ export function ReviewQueue(props: ReviewQueueProps) {
       built.push({
         key: item.id, item, decision: null, tier: "review", confidence: rowConfidence(item),
         start: item.start, end: item.end, kind: item.kind, reason: item.reason,
+        origin: item.origin ?? null, severity: item.severity ?? null,
       });
     }
     return built.sort((a, b) => b.confidence - a.confidence || a.start - b.start);
@@ -187,6 +200,11 @@ export function ReviewQueue(props: ReviewQueueProps) {
 
   return (
     <section className="editor-queue">
+      <EditorialBlock
+        id={id} part={part} profile={profile} revision={revision} disabled={disabled} dirty={dirty}
+        onSelect={props.onSelect} onProtect={props.onProtect} onUseChapters={props.onUseChapters}
+      />
+
       <div className="queue-head">
         <span className="label-caps">{t("editor.queue.title")}</span>
         <button className="dense-btn primary" disabled={disabled || running} onClick={() => void handleRun()}>
@@ -248,6 +266,7 @@ export function ReviewQueue(props: ReviewQueueProps) {
               const reviews = decision?.reviews ?? [];
               const isDeclined = declined.has(row.key);
               const join = item ? joins.get(item.id) ?? null : null;
+              const badge = editorialBadge(row);
               return (
                 <div className="queue-row" key={row.key} data-item={item?.id ?? row.key}>
                   <button
@@ -258,6 +277,19 @@ export function ReviewQueue(props: ReviewQueueProps) {
                     {formatTimeTenths(row.start, locale)} – {formatTimeTenths(row.end, locale)}
                   </button>
                   <span className="label-caps queue-kind">{kindLabel(row.kind)}</span>
+                  {/* One cell, rendered on every row even when it is empty: the
+                      badge and its ticks must not add children to the grid, or a
+                      badged row pushes its actions onto a second line. */}
+                  <span className="queue-mark">
+                    {badge && (
+                      <span className={`queue-badge kind ${badge}`} data-kind={badge} title={t("editor.queue.editorialOrigin")}>
+                        {t(`editor.queue.editorial.${badge}`)}
+                      </span>
+                    )}
+                    {badge && row.severity !== null && (
+                      <SeverityTicks severity={row.severity} label={t("editor.editorial.severity", { level: severityOf({ severity: row.severity }) })} />
+                    )}
+                  </span>
                   <span className="queue-reason" title={row.reason}>{row.reason}</span>
                   <span className="queue-conf" title={t("editor.queue.confidence")}>
                     <span className={`queue-bar${row.confidence < 0.5 ? " low" : ""}`}>

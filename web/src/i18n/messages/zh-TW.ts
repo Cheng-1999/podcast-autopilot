@@ -144,7 +144,7 @@ const zhTW: Record<MessageKey, string> = {
   "review.cuttingFrom": "從 {{start}} 開始剪除…",
   "review.confirmCut": "剪到這裡",
   "review.addCutFailed": "無法新增剪除片段：",
-  "review.aiSuggest": "✨ AI 建議剪除",
+  "review.aiSuggest": "快速剪除建議",
   "review.aiSuggestLoading": "詢問 AI 中…",
   "review.aiSuggestNone": "沒有建議。",
   "review.aiSuggestAccept": "加入",

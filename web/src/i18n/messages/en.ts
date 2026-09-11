@@ -168,7 +168,7 @@ const en = {
   "review.cuttingFrom": "Cutting from {{start}}…",
   "review.confirmCut": "End cut here",
   "review.addCutFailed": "Could not add cut:",
-  "review.aiSuggest": "✨ AI suggest cuts",
+  "review.aiSuggest": "Quick cut suggestions",
   "review.aiSuggestLoading": "Asking AI…",
   "review.aiSuggestNone": "No suggestions.",
   "review.aiSuggestAccept": "Add",

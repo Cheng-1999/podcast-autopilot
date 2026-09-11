@@ -89,3 +89,25 @@
   .editor-transcript-pane { height: 360px; }
   .editor-panel { max-height: none; }
 }
+
+/* Editorial pass marks: read-only decoration over the words. A kept passage
+   opens with a faint green rule; a structure boundary is a hairline with the
+   section name above the segment it starts. */
+.tx-keep { background: color-mix(in srgb, var(--semantic-green) 8%, transparent); }
+.tx-keep-open { border-left: 2px solid color-mix(in srgb, var(--semantic-green) 55%, transparent); padding-left: 3px; }
+.tx-structure { display: flex; align-items: center; margin: 10px 0 2px; padding-top: 4px; border-top: var(--border-subtle); }
+.tx-structure-title { font-size: var(--font-size-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--text-muted); }
+.editor-notice { color: var(--text-muted); font-size: var(--font-size-sm); }
+
+/* The chapter JSON when the clipboard is out of reach: plain, selectable, and
+   read-only — it is a copy target, not a field. */
+.editor-chapters-json {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font-size: var(--font-size-xs);
+  color: var(--text-primary);
+  background: var(--surface-elevated);
+  border: var(--border-subtle);
+}

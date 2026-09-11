@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { fetchAiSuggestStatus, fetchEpisode, fetchPeaks, fetchTranscript, mediaUrl, parseReapplyOptions, runEpisode } from "../api/client";
@@ -15,6 +15,7 @@ import { Overview } from "./Overview";
 import { EditorTranscript } from "./EditorTranscript";
 import { AISuggestions } from "./AISuggestions";
 import { ReviewQueue } from "./ReviewQueue";
+import { deliverChapters, editorialQueryKey, fetchEditorial, marksOfKind, sectionsOf, type EditorialChapter } from "./editorialApi";
 import { QCPanel } from "./QCPanel";
 import { JoinStrip } from "./JoinStrip";
 import { draftKey, parseDraft, canRestore, type StoredDraft } from "./recovery";
@@ -109,11 +110,27 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
   const keepDraft = useRef(false);
   const { data: peaks, error: peaksError } = useQuery({ queryKey: ["peaks", id, part], queryFn: () => fetchPeaks(id, part) });
   const { data: transcript } = useQuery({ queryKey: ["transcript", id, part], queryFn: () => fetchTranscript(id, part) });
+  // Same query key as the Queue's editorial block: one fetch feeds both, so a
+  // new pass paints the transcript without a second request.
+  const { data: editorial } = useQuery({
+    queryKey: editorialQueryKey(id, part, snapshot?.plan.profile.name ?? ""),
+    queryFn: () => fetchEditorial(id, part, snapshot?.plan.profile.name ?? ""),
+    enabled: Boolean(snapshot),
+    retry: false,
+  });
+  const editorialKeeps = useMemo(() => marksOfKind(editorial, "keep").map(mark => ({ start: mark.start, end: mark.end })), [editorial]);
+  const editorialStructure = useMemo(() => sectionsOf(editorial).map(section => ({ start: section.start, title: section.title })), [editorial]);
+  const [chaptersNotice, setChaptersNotice] = useState("");
+  /** The chapter JSON on screen, used whenever the clipboard is unavailable. */
+  const [chaptersText, setChaptersText] = useState("");
   const profileName = snapshot?.plan.profile.name ?? "";
   // Same query key as AISuggestions: the status is fetched once and shared.
   const aiStatus = useQuery({ queryKey: ["ai-suggest-status", profileName], queryFn: () => fetchAiSuggestStatus(profileName), enabled: profileName !== "" });
   const aiReady = Boolean(aiStatus.data?.configured && aiStatus.data.executable_available);
   const itemsKey = JSON.stringify(history.present);
+  // The chapter notice describes one click, not the session: the next draft
+  // change retires it and the JSON box with it.
+  useEffect(() => { setChaptersNotice(""); setChaptersText(""); }, [itemsKey]);
   const backupIdentity = JSON.stringify([snapshot?.revision, itemsKey, crossfadeCurve]);
   const backupStatus = projectBackupItems === backupIdentity ? projectBackup : "pending";
   // The crossfade curve is exported audio, not a viewing preference: it counts
@@ -223,6 +240,34 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     moveView(Math.max(0, range.start - 1));
     seek(range.start, false);
   }
+  /** A keep mark becomes a protected region on the draft: one undo step, and
+   * the same conflict messages a manual protect gives. */
+  function protectRange(range: Selection) {
+    try {
+      const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
+      // Computed here, not inside the updater: an updater can run during render,
+      // where an overlap throw escapes this catch and tears down the editor.
+      const next = protectSelection(history.present, range, duration, `protect-${token}`, t("editor.protectedRegion"));
+      setHistory(current => change(current, next));
+      setSaved(false); setError("");
+    } catch (err) {
+      const reason = (err as Error).message;
+      setError(t(reason === "overlap" ? "editor.overlapError" : reason === "range" ? "editor.rangeError" : "editor.protectedError"));
+    }
+  }
+
+  /** Chapter points leave as JSON on the clipboard, or — on the plain-HTTP LAN
+   * URL, where there is no clipboard API at all — in a selectable box below the
+   * header. Writing the episode manifest stays a separate, deliberate step that
+   * nothing here performs. */
+  async function copyChapters(chapters: EditorialChapter[]) {
+    const { copied, json } = await deliverChapters(chapters);
+    setChaptersText(copied ? "" : json);
+    setChaptersNotice(copied
+      ? t("editor.editorial.chaptersCopied", { count: chapters.length })
+      : t("editor.editorial.chaptersCopyFailed", { count: chapters.length }));
+  }
+
   const cut = useCallback(() => {
     if (busy || backupPending) return;
     try {
@@ -360,6 +405,11 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
       </div>
     </header>
     {error && <p className="editor-error" role="alert">{error}</p>}
+    {chaptersNotice && <p className="editor-notice" role="status">{chaptersNotice}</p>}
+    {/* No clipboard on the LAN's plain-HTTP origin: the JSON has to be readable
+        and selectable here, or the action delivers nothing at all. */}
+    {chaptersText && <textarea className="editor-chapters-json mono" readOnly rows={8} value={chaptersText}
+      aria-label={t("editor.editorial.chaptersJson")} onFocus={event => event.currentTarget.select()} />}
     {storageFailed && <div><p role="alert">{t("editor.storageFailed")}</p><button className="dense-btn" onClick={() => setStorageAttempt(value => value + 1)}>{t("editor.retryBackup")}</button></div>}
     {backupPending && snapshot && <section className="editor-surface" aria-label={t("editor.recoveryTitle")}>
       <h2>{t("editor.recoveryTitle")}</h2>
@@ -510,7 +560,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
       <div className="editor-columns">
         <div className="editor-transcript">
           <EditorTranscript segments={transcript?.segments ?? []} items={history.present} currentTime={time} disabled={busy || backupPending}
-            viewStart={windowStart} viewMoveId={viewMoveId}
+            viewStart={windowStart} viewMoveId={viewMoveId} keeps={editorialKeeps} structure={editorialStructure}
             onSeek={seek} onSelect={selectRange} onSelectItem={setSelectedItemId} />
         </div>
         <div className="editor-inspector">
@@ -538,7 +588,9 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
               try { setHistory(current => change(current, enableMany(current.present, itemIds))); setSaved(false); setError(""); }
               catch { setError(t("editor.protectedError")); }
             }}
-            onAudition={(mode, itemId) => void handleAudition(mode, itemId)} />)}
+            onAudition={(mode, itemId) => void handleAudition(mode, itemId)}
+            onProtect={range => protectRange(range)}
+            onUseChapters={chapters => void copyChapters(chapters)} />)}
           {panel("edits", <section data-tour="item-list" className="editor-items"><h2>{t("editor.edits")}</h2>
             {!history.present.some(item => editable.includes(item.kind)) && <p>{t("editor.empty")}</p>}
             {history.present.filter(item => editable.includes(item.kind)).map(item => <div className="editor-item" key={item.id}>

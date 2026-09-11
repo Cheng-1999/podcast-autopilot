@@ -3,7 +3,7 @@ import { act, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PlanItem, TranscriptSegment } from "../src/api/types";
-import { EditorTranscript, coversUnit, flattenUnits, markFor, rangeBetween, segmentUnits } from "../src/editor/EditorTranscript";
+import { EditorTranscript, coversUnit, flattenUnits, keepMarks, markFor, rangeBetween, segmentUnits, structureBoundaries } from "../src/editor/EditorTranscript";
 
 vi.mock("../src/i18n", () => ({
   useLocale: () => ({ locale: "en", t: (key: string) => key }),
@@ -81,6 +81,52 @@ describe("transcript units", () => {
     expect(rangeBetween(units, 5, 1)).toEqual({ start: 0.5, end: 3.8 });
     expect(rangeBetween(units, 2, 2)).toEqual({ start: 1.1, end: 1.8 });
     expect(rangeBetween(units, 2, 99)).toBeNull();
+  });
+});
+
+describe("editorial marks in the transcript", () => {
+  it("opens a keep run on its first word and marks the rest of it", () => {
+    const units = flattenUnits(segments);
+    expect(keepMarks(units, [{ start: 1.1, end: 3 }])).toEqual([
+      "", "", "tx-keep tx-keep-open", "tx-keep", "", "", "", "",
+    ]);
+    // Two runs each open again; a mark covering less than half a word is none.
+    expect(keepMarks(units, [{ start: 0, end: 0.5 }, { start: 3.8, end: 6 }])).toEqual([
+      "tx-keep tx-keep-open", "", "", "", "", "", "tx-keep tx-keep-open", "tx-keep",
+    ]);
+    expect(keepMarks(units, [{ start: 0, end: 0.2 }])).toEqual(["", "", "", "", "", "", "", ""]);
+  });
+
+  it("draws keep marks beside the edit marks, never instead of them", () => {
+    render(<EditorTranscript segments={segments} items={items} currentTime={0} disabled={false}
+      keeps={[{ start: 0, end: 1.2 }]} onSeek={() => {}} onSelect={() => {}} onSelectItem={() => {}} />);
+    const spans = words();
+    expect(spans[0].className).toContain("tx-cut");
+    expect(spans[0].className).toContain("tx-keep-open");
+    expect(spans[1].className).toContain("tx-keep");
+    expect(spans[1].className).not.toContain("tx-keep-open");
+    expect(spans[4].className).not.toContain("tx-keep");
+  });
+
+  it("puts each structure boundary above the segment it starts, and drops one past the end", () => {
+    expect([...structureBoundaries(segments, [{ start: 3.2, title: "Second half" }]).entries()])
+      .toEqual([[2, [{ start: 3.2, title: "Second half" }]]]);
+    expect(structureBoundaries(segments, [{ start: 99, title: "After the end" }]).size).toBe(0);
+    // Two boundaries inside one segment stay in time order above it.
+    expect(structureBoundaries(segments, [{ start: 5, title: "B" }, { start: 3.1, title: "A" }]).get(2))
+      .toEqual([{ start: 3.1, title: "A" }, { start: 5, title: "B" }]);
+  });
+
+  it("renders a structure boundary as a titled rule before the words", () => {
+    render(<EditorTranscript segments={segments} items={items} currentTime={0} disabled={false}
+      structure={[{ start: 0, title: "Intro" }, { start: 3.2, title: "Careers" }]}
+      onSeek={() => {}} onSelect={() => {}} onSelectItem={() => {}} />);
+    const rules = [...container.querySelectorAll(".tx-structure")];
+    expect(rules.map(rule => rule.textContent)).toEqual(["Intro", "Careers"]);
+    expect(rules[1].nextElementSibling?.className).toBe("tx-seg");
+    // A rule is a label, not a control: nothing in it is clickable.
+    expect(rules[1].querySelector("button")).toBeNull();
+    expect(words()).toHaveLength(8);
   });
 });
 
