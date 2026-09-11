@@ -6,6 +6,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ReviewQueue } from "../src/editor/ReviewQueue";
 import type { AutopilotRecord, AutopilotRunResult } from "../src/editor/autopilotApi";
 import * as autopilotApi from "../src/editor/autopilotApi";
+import type { Join } from "../src/editor/splicesApi";
+import * as splicesApi from "../src/editor/splicesApi";
 import type { PlanItem } from "../src/api/types";
 
 vi.mock("../src/i18n", () => ({
@@ -98,8 +100,19 @@ async function settle() {
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 }
 
+function join(overrides: Partial<Join> = {}): Join {
+  return {
+    cut_id: "filler-1", kind: "filler", requested: [12.31, 12.62], refined: [12.28, 12.64],
+    gap_ms: 90, gap_source: "natural", crossfade_ms: 25, curve: "qsin", breath: "none_found",
+    rules: [], score: 0.93, flags: [],
+    ...overrides,
+  };
+}
+
 beforeEach(() => {
   sessionStorage.clear();
+  // No export yet is the default: the queue must render without a receipt.
+  vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue(null);
   vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue(record);
   vi.spyOn(autopilotApi, "patchDeclined").mockImplementation(async (_episode, _part, _revision, declined) => ({ ...record, declined }));
   vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -136,6 +149,35 @@ describe("ReviewQueue", () => {
     await renderQueue();
     expect(row("filler-1")!.textContent).toContain("0.91");
     expect(row("ai-0001")!.textContent).toContain("0.50");
+  });
+
+  it("shows the last export's join score after the confidence, and only for rows that have one", async () => {
+    vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue({ joins: [join({ cut_id: "filler-1", score: 0.93 })] });
+    await renderQueue();
+    const scored = row("filler-1")!.querySelector(".queue-join")!;
+    expect(scored.textContent).toBe("0.93");
+    expect(scored.className).toContain("mono");
+    // The confidence gauge still comes first; the join score follows it.
+    expect(row("filler-1")!.querySelector(".queue-conf")!.textContent).toBe("0.910.93");
+    expect(row("ai-0001")!.querySelector(".queue-join")).toBeNull();
+    expect(row("filler-1")!.querySelector(".queue-conf [data-flags]")).toBeNull();
+  });
+
+  it("marks a flagged join with an amber dot titled by its flags", async () => {
+    vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue({
+      joins: [join({ cut_id: "ai-0001", kind: "cut", requested: [30, 40], score: 0.52, flags: ["level_jump", "gap_too_short"] })],
+    });
+    await renderQueue();
+    const dot = row("ai-0001")!.querySelector("[data-flags]") as HTMLElement;
+    expect(dot.className).toContain("amber");
+    expect(dot.title).toBe("editor.qc.joinFlag.level_jump · editor.qc.joinFlag.gap_too_short");
+    expect(row("ai-0001")!.querySelector(".queue-join")!.textContent).toBe("0.52");
+  });
+
+  it("renders the queue unchanged when the part has never been exported", async () => {
+    await renderQueue();
+    expect(container.querySelectorAll(".queue-join")).toHaveLength(0);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
   it("lists undecided proposals under review with confidence parsed from the reason", async () => {

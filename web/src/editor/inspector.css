@@ -46,7 +46,7 @@
   display: grid;
   /* Fixed tracks, not content-sized ones: every row must put Accept under
      Accept and the confidence gauge under the confidence gauge. */
-  grid-template-columns: 112px 44px minmax(0, 1fr) 86px 80px 184px;
+  grid-template-columns: 112px 44px minmax(0, 1fr) 124px 80px 184px;
   align-items: center;
   column-gap: 6px;
   min-height: var(--row-height);
@@ -262,6 +262,44 @@
 
 .editor-qc .qc-span:hover {
   color: var(--semantic-blue);
+}
+
+/* Joins from the last export: one row per join, score as a flat bar that reads
+   left to right like every other gauge in the inspector. */
+.editor-qc .qc-joins {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.editor-qc .qc-score {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.editor-qc .qc-score-bar {
+  display: block;
+  width: 60px;
+  height: 6px;
+  background: var(--surface-elevated);
+  border: var(--border-subtle);
+}
+
+.editor-qc .qc-score-bar i {
+  display: block;
+  height: 100%;
+  background: var(--semantic-blue);
+}
+
+/* The join score is evidence from the last export, not this row's decision:
+   it sits behind the confidence number in muted ink. */
+.editor-queue .queue-join {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
 }
 
 .editor-queue [role="alert"],

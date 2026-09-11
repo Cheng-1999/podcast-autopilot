@@ -132,6 +132,23 @@ The editor is one compact workspace instead of a vertical stack of panels:
    Edits rows, not here. Moving the selection by any manual route (waveform
    drag, Start/End fields, a transcript word, `[` or `]`) releases the pinned
    item, so clip gain and fades always edit what is selected now.
+   - **Join strip**: for a selected cut, filler or repeat only, one line under
+     the fades reads `Join: -32 ms / +18 ms · gap 200 ms (room tone) · xfade
+     25 ms qsin` with the splice engine's own rules in its title, and next to it
+     Gap (ms), Crossfade (ms) and Snap write `item.splice` on that item. The
+     line is a preview of the current draft, asked for 500 ms after the last
+     edit and only for the selected item; moving to another cut cancels the
+     request in flight. Nothing is asked for while a save, render or audition
+     holds the episode edit lock: the strip waits and previews once the lock
+     clears. A preview that failed reads in red and is announced, never as one
+     more muted line. The numbers stay on screen while the next preview for the
+     same cut is in flight, and clear the moment the selection moves.
+     Snap is checked when the item has no override, which means "use the
+     profile's policy"; unchecking it writes `snap: false`. Emptying Gap or
+     Crossfade clears that one override and leaves the others; a typed value is
+     held to the range the field advertises (gap 0-2000 ms, crossfade
+     0-500 ms), the same range the server audit accepts. The three overrides are
+     plan data like any other edit: undoable, and unsaved until Save.
 8. **Shortcut chips**: one `kbd` chip per shortcut with its action, right
    aligned under the selection row.
 9. **Main grid**: transcript on the left, tabbed inspector on the right.
@@ -272,6 +289,23 @@ advisory. An amber DC offset reads as a warning, never as a failure: the dot and
 the words say the same thing. Long silence spans are listed and clickable: choosing one moves the
 selection and the playhead to that span. Export freshness reports `current`,
 `stale` with the mismatching inputs, or `unverified` when there is no receipt.
+
+### Joins
+
+The **Joins** list is evidence from the last export, not a new measurement: it
+reads the joins the render receipt recorded and is there before any check is
+run. Joins with a flag or a score below 0.60 come first, because they are the
+ones to listen to; the rest follow in timeline order. Each row carries a 60px
+score bar with the score beside it, an amber dot titled with every flag on that
+join, and a click that selects the cut on the waveform and auditions it with the
+cut applied. The receipt outlives the plan, so a join whose cut is no longer in
+the draft still lists and still seeks, but auditions nothing. A join with a flag
+is amber whether or not it was scored. A join measured before any score exists
+reads as not scored, the line about the last export's scores is hidden while
+nothing on the list has one, and a part that has never been exported says so
+instead of listing anything. Queue
+rows carry the same score in muted mono after the confidence gauge, with the
+same amber dot when the join was flagged.
 
 ## Data and concurrency
 

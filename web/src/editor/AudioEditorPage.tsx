@@ -16,6 +16,7 @@ import { EditorTranscript } from "./EditorTranscript";
 import { AISuggestions } from "./AISuggestions";
 import { ReviewQueue } from "./ReviewQueue";
 import { QCPanel } from "./QCPanel";
+import { JoinStrip } from "./JoinStrip";
 import { draftKey, parseDraft, canRestore, type StoredDraft } from "./recovery";
 import "./editor.css";
 
@@ -490,6 +491,15 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
                 setSaved(false);
               }} />
             </label>
+            {/* What the splice engine will do to this cut, and the three ways
+                to overrule it. Undefined clears the override without leaving a
+                null behind in the plan. */}
+            <JoinStrip id={id} part={part} revision={snapshot.revision} items={history.present} item={matchedItem}
+              render={renderConf()} disabled={busy || backupPending}
+              onOverride={splice => {
+                setHistory(change(history, updateItem(history.present, matchedItem.id, { splice: splice ?? undefined })));
+                setSaved(false);
+              }} />
           </div>
         )}
         <audio ref={auditionAudio} style={{ display: "none" }} />
@@ -569,7 +579,9 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
           {/* Check export measures the saved export on disk, so only a real
               export enables it: a browser preview is never that file. */}
           {panel("qc", <QCPanel id={id} part={part} disabled={busy || backupPending} editedAvailable={exported}
-            onSelect={range => focusRange(range)} />)}
+            auditionable={itemId => history.present.some(item => item.id === itemId)}
+            onSelect={(range, itemId) => focusRange(range, itemId)}
+            onAudition={(mode, itemId) => void handleAudition(mode, itemId)} />)}
           {panel("preview", <section className="editor-preview">
             <div><h2>{t("editor.preview")}</h2><p>{t("editor.previewHint")}</p></div>
             <button className="dense-btn primary" disabled={busy} onClick={() => void render()}>{rendering ? t("editor.rendering") : t("editor.render")}</button>

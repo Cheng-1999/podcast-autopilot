@@ -108,6 +108,15 @@ export interface RunRequestBody {
 
 export type PlanItemKind = "keep" | "cut" | "fade" | "filler" | "repeat" | "clip";
 
+/** Per-item override of the splice engine's join policy. Every field is
+ * optional: an absent field keeps the profile's rule for that join. */
+export interface PlanItemSplice {
+  snap?: boolean | null;
+  gap_ms?: number | null;
+  crossfade_ms?: number | null;
+  breath?: string | null;
+}
+
 export interface PlanItem {
   id: string;
   kind: PlanItemKind | string;
@@ -119,6 +128,7 @@ export interface PlanItem {
   fade_in_s?: number | null;
   fade_out_s?: number | null;
   confidence?: number | null;
+  splice?: PlanItemSplice | null;
 }
 
 export interface PlanSource {

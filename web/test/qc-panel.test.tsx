@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QCPanel } from "../src/editor/QCPanel";
 import type { QcReport } from "../src/editor/qcApi";
 import * as qcApi from "../src/editor/qcApi";
+import type { Join } from "../src/editor/splicesApi";
+import * as splicesApi from "../src/editor/splicesApi";
 
 vi.mock("../src/i18n", () => ({
   useLocale: () => ({
@@ -59,21 +61,40 @@ function cells(key: string): string[] {
   return Array.from(metric(key).querySelectorAll("td")).map(td => td.textContent ?? "");
 }
 
+function join(overrides: Partial<Join> = {}): Join {
+  return {
+    cut_id: "cut-1", kind: "cut", requested: [10, 12], refined: [9.968, 12.018],
+    gap_ms: 200, gap_source: "room_tone", crossfade_ms: 25, curve: "qsin", breath: "kept_right",
+    rules: ["start snapped -32 ms to zero crossing"], score: 0.92, flags: [],
+    ...overrides,
+  };
+}
+
 async function renderPanel(props: Partial<Parameters<typeof QCPanel>[0]> = {}) {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   const onSelect = props.onSelect ?? vi.fn();
+  const onAudition = props.onAudition ?? vi.fn();
+  const auditionable = props.auditionable ?? (() => true);
   await act(async () => {
-    root.render(<QCPanel id="ep1" part="part1" disabled={false} editedAvailable {...props} onSelect={onSelect} />);
+    root.render(<QCPanel id="ep1" part="part1" disabled={false} editedAvailable {...props}
+      auditionable={auditionable} onSelect={onSelect} onAudition={onAudition} />);
   });
-  return { onSelect };
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  return { onSelect, onAudition };
 }
 
 async function click(button: HTMLButtonElement) {
   await act(async () => { button.click(); });
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 }
+
+beforeEach(() => {
+  // A part that was never exported has no receipt: that is the default here,
+  // and the joins tests opt in to one.
+  vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue(null);
+});
 
 afterEach(() => {
   if (root) act(() => root.unmount());
@@ -215,5 +236,99 @@ describe("QCPanel", () => {
     await click(buttons("editor.qc.checkExport")[0]);
     expect(container.querySelector('[role="alert"]')?.textContent).toBe("404 export missing");
     expect(container.querySelector(".qc-table")).toBeNull();
+  });
+});
+
+describe("QCPanel joins", () => {
+  const joinRows = (): HTMLElement[] => Array.from(container.querySelectorAll(".qc-joins-list li"));
+
+  it("reads the last receipt once without any measurement and says when there is none", async () => {
+    const fetchJoins = vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue(null);
+    const fetchQc = vi.spyOn(qcApi, "fetchQc").mockResolvedValue(sourceReport);
+    await renderPanel();
+    expect(fetchJoins).toHaveBeenCalledTimes(1);
+    expect(fetchJoins).toHaveBeenCalledWith("ep1", "part1");
+    expect(fetchQc).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("editor.qc.joinsEmpty");
+    expect(joinRows()).toHaveLength(0);
+  });
+
+  it("lists listen-first: flagged and low-scoring joins before the clean ones", async () => {
+    vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue({
+      joins: [
+        join({ cut_id: "clean-1", requested: [10, 12], score: 0.94 }),
+        join({ cut_id: "flagged-1", requested: [30, 31], score: 0.88, flags: ["click"] }),
+        join({ cut_id: "clean-2", requested: [5, 6], score: 0.71 }),
+        join({ cut_id: "low-1", requested: [50, 52], score: 0.41 }),
+      ],
+    });
+    await renderPanel();
+    expect(joinRows().map(row => row.dataset.join)).toEqual(["flagged-1", "low-1", "clean-2", "clean-1"]);
+  });
+
+  it("shows the score as a bar and a number, and an unscored join as such", async () => {
+    vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue({
+      joins: [join({ cut_id: "scored", score: 0.82 }), join({ cut_id: "unscored", requested: [20, 21], score: null })],
+    });
+    await renderPanel();
+    const [scored, unscored] = joinRows();
+    expect(scored.querySelector(".qc-score .mono")?.textContent).toBe("0.82");
+    expect((scored.querySelector(".qc-score-bar i") as HTMLElement).style.width).toBe("82%");
+    expect(scored.querySelector(".status-dot")?.className).toContain("green");
+    expect(unscored.querySelector(".qc-score .mono")?.textContent).toBe("editor.qc.joinUnscored");
+    expect(unscored.querySelector(".status-dot")?.className).toContain("muted");
+  });
+
+  it("marks a flagged join amber and titles the dot with every flag", async () => {
+    vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue({
+      joins: [join({ cut_id: "flagged", score: 0.9, flags: ["click", "level_jump", "future_flag"] })],
+    });
+    await renderPanel();
+    const dot = joinRows()[0].querySelector("[data-flags]") as HTMLElement;
+    expect(dot.className).toContain("amber");
+    expect(dot.dataset.flags).toBe("click level_jump future_flag");
+    // Unknown flags are shown as the backend wrote them, never dropped.
+    expect(dot.title).toBe("editor.qc.joinFlag.click · editor.qc.joinFlag.level_jump · future_flag");
+  });
+
+  it("selects the cut and auditions it when a join row is clicked", async () => {
+    vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue({ joins: [join({ cut_id: "cut-7", requested: [12.5, 14.25], score: 0.4 })] });
+    const { onSelect, onAudition } = await renderPanel();
+    await act(async () => { (joinRows()[0].querySelector(".qc-span") as HTMLButtonElement).click(); });
+    expect(onSelect).toHaveBeenCalledWith({ start: 12.5, end: 14.25 }, "cut-7");
+    expect(onAudition).toHaveBeenCalledWith("cut", "cut-7");
+  });
+
+  it("never auditions a join that belongs to no plan item", async () => {
+    vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue({ joins: [join({ cut_id: null, kind: "filler", requested: [3, 3.4], score: 0.5 })] });
+    const { onSelect, onAudition } = await renderPanel();
+    await act(async () => { (joinRows()[0].querySelector(".qc-span") as HTMLButtonElement).click(); });
+    expect(onSelect).toHaveBeenCalledWith({ start: 3, end: 3.4 }, undefined);
+    expect(onAudition).not.toHaveBeenCalled();
+  });
+
+  it("never auditions a join whose cut has left the draft", async () => {
+    // The receipt outlives the plan: this join was measured on an export, then
+    // its cut was deleted. Auditioning it would 404 into the error banner.
+    vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue({ joins: [join({ cut_id: "gone-1", requested: [12.5, 14.25], score: 0.4 })] });
+    const { onSelect, onAudition } = await renderPanel({ auditionable: (itemId: string) => itemId !== "gone-1" });
+    await act(async () => { (joinRows()[0].querySelector(".qc-span") as HTMLButtonElement).click(); });
+    expect(onSelect).toHaveBeenCalledWith({ start: 12.5, end: 14.25 }, undefined);
+    expect(onAudition).not.toHaveBeenCalled();
+  });
+
+  it("marks a flagged join amber even when the receipt scored nothing", async () => {
+    vi.spyOn(splicesApi, "fetchLastJoins").mockResolvedValue({ joins: [join({ cut_id: "flagged", score: null, flags: ["click"] })] });
+    await renderPanel();
+    expect(joinRows()[0].querySelector(".status-dot")?.className).toContain("amber");
+    // Nothing was measured, so the hint about the last export's scores is out.
+    expect(container.textContent).not.toContain("editor.qc.joinsHint");
+  });
+
+  it("reports a joins failure without hiding the rest of the panel", async () => {
+    vi.spyOn(splicesApi, "fetchLastJoins").mockRejectedValue(new Error("500 receipt unreadable"));
+    await renderPanel();
+    expect(container.querySelector(".qc-joins [role=\"alert\"]")?.textContent).toBe("500 receipt unreadable");
+    expect(buttons("editor.qc.checkSource")[0].disabled).toBe(false);
   });
 });

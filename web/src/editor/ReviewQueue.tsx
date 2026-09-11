@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import type { PlanItem } from "../api/types";
 import type { AutopilotDecision, AutopilotRecord, AutopilotRunResult, AutopilotTier } from "./autopilotApi";
 import { declinedKey, fetchAutopilot, isQueueCandidate, patchDeclined, runAutopilot } from "./autopilotApi";
+import { fetchLastJoins, joinFlagTitle, joinsByCutId } from "./splicesApi";
 import { useLocale } from "../i18n";
 import { formatDecimal, formatTimeTenths } from "../lib/format";
 import "./inspector.css";
@@ -78,6 +79,14 @@ export function ReviewQueue(props: ReviewQueueProps) {
     queryFn: () => fetchAutopilot(id, part),
   });
   const record = ranRecord ?? recordQuery.data ?? null;
+  // Joins from the last export, if there is one. A part never exported has no
+  // receipt, so a failure here is not news and never shows an error row.
+  const joinsQuery = useQuery({
+    queryKey: ["joins", id, part],
+    queryFn: () => fetchLastJoins(id, part),
+    retry: false,
+  });
+  const joins = useMemo(() => joinsByCutId(joinsQuery.data?.joins), [joinsQuery.data]);
 
   const rows = useMemo<QueueRow[]>(() => {
     const byId = new Map(items.map(item => [item.id, item]));
@@ -238,6 +247,7 @@ export function ReviewQueue(props: ReviewQueueProps) {
               const { item, decision } = row;
               const reviews = decision?.reviews ?? [];
               const isDeclined = declined.has(row.key);
+              const join = item ? joins.get(item.id) ?? null : null;
               return (
                 <div className="queue-row" key={row.key} data-item={item?.id ?? row.key}>
                   <button
@@ -254,6 +264,12 @@ export function ReviewQueue(props: ReviewQueueProps) {
                       <i style={{ width: `${Math.round(Math.min(Math.max(row.confidence, 0), 1) * 100)}%` }} />
                     </span>
                     <span className="mono">{formatDecimal(row.confidence, locale, 2)}</span>
+                    {join && join.score !== null && (
+                      <span className="mono queue-join" title={t("editor.queue.joinScore")}>{formatDecimal(join.score, locale, 2)}</span>
+                    )}
+                    {join && join.flags.length > 0 && (
+                      <span className="status-dot amber" data-flags={join.flags.join(" ")} title={joinFlagTitle(join.flags, t)} />
+                    )}
                   </span>
                   <span className="queue-consensus">
                     {decision?.consensus && (

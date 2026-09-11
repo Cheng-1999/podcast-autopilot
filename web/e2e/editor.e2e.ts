@@ -321,6 +321,19 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
     ],
     summary: { auto: 1, review: 1, rejected: 0, seconds_auto: 0.31, seconds_review: 2, removed_fraction: 0.005, limit_fraction: 0.25 },
   };
+  // Joins are pure analysis on the server; the browser only has to show them.
+  // Mocked here so the scenario never needs a real ffmpeg or a real render.
+  let joinRequests = 0;
+  let lastJoinRequest: { items?: Array<Record<string, unknown>> } | null = null;
+  const previewJoin = {
+    cut_id: "ai-0001", kind: "cut", requested: [40, 42], refined: [39.968, 42.018],
+    gap_ms: 200, gap_source: "room_tone", crossfade_ms: 25, curve: "qsin", breath: "kept_right",
+    rules: ["start snapped -32 ms to zero crossing", "gap 200 ms inserted from room tone"], score: null, flags: [],
+  };
+  const receiptJoins = [
+    { ...previewJoin, cut_id: "filler-0001", kind: "filler", requested: [12.31, 12.62], refined: [12.3, 12.63], gap_ms: 90, gap_source: "natural", crossfade_ms: 5, curve: "tri", rules: [], score: 0.94, flags: [] },
+    { ...previewJoin, score: 0.42, flags: ["level_jump"] },
+  ];
   const qcReport = {
     integrated_loudness_lufs: -16.4, true_peak_dbtp: -1.05, loudness_range_lu: 6.2, threshold_lufs: -26.5,
     peak_level_db: -1.2, rms_level_db: -19.8, clipped_samples: 0, dc_offset: 0.0001,
@@ -348,6 +361,15 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
       return route.fulfill({ json: { plan: plan(), revision, autopilot: { ...record, declined } } });
     }
     if (path.endsWith("/qc")) return route.fulfill({ json: qcReport });
+    if (path.endsWith("/editor/joins")) {
+      joinRequests++;
+      lastJoinRequest = route.request().postDataJSON();
+      // The draft the strip previews is the one in the browser, not the saved plan.
+      expect(route.request().postDataJSON().revision).toBe(revision);
+      return route.fulfill({ json: { joins: [previewJoin] } });
+    }
+    if (path.endsWith("/editor/splice-preview")) return route.fulfill({ contentType: "audio/wav", body: wav(2) });
+    if (path.endsWith("/joins")) return route.fulfill({ json: { joins: receiptJoins } });
     if (path.endsWith("/peaks")) {
       const query = new URL(route.request().url()).searchParams;
       return route.fulfill({ json: { start: Number(query.get("start")), end: Number(query.get("end")), peaks: Array.from({ length: 600 }, (_, i) => [-6000 - (i % 13) * 900, 5000 + (i % 19) * 850]), buckets: 600 } });
@@ -393,6 +415,11 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
   await expect(page.locator('[data-tier="review"] .queue-row')).toHaveCount(1);
   await expect(page.getByText("Review disputed — listen before accepting", { exact: true })).toBeVisible();
   expect(runs).toBe(1);
+  // The last export's join scores ride along the queue rows: a muted number
+  // after the confidence gauge, an amber dot when that join was flagged.
+  await expect(page.locator('[data-item="filler-0001"] .queue-join')).toHaveText("0.94");
+  await expect(page.locator('[data-item="ai-0001"] .queue-join')).toHaveText("0.42");
+  await expect(page.locator('[data-item="ai-0001"] .queue-conf [data-flags]')).toHaveAttribute("title", "Level jump across the join");
   await expect(page.locator(".editor-items .editor-item")).toHaveCount(2);
   // Skip is a durable no: written to the project, and Accept all auto respects it.
   await page.locator('[data-item="filler-0001"]').getByRole("button", { name: "Skip", exact: true }).click();
@@ -422,6 +449,24 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
   await expect(page.locator('[data-metric="truePeak"]')).toContainText("Within target");
   await page.locator(".qc-span").first().click();
   expect(Number(await page.getByLabel("Start (seconds)").inputValue())).toBeCloseTo(41.5, 2);
+  // Joins from the last export: the flagged, low-scoring one is listed first.
+  const joinRows = page.locator(".qc-joins-list li");
+  await expect(joinRows).toHaveCount(2);
+  await expect(joinRows.first()).toHaveAttribute("data-join", "ai-0001");
+  await expect(joinRows.first()).toContainText("0.42");
+  await expect(joinRows.first().locator("[data-flags]")).toHaveAttribute("title", "Level jump across the join");
+  await expect(joinRows.nth(1)).toContainText("0.94");
+  // Clicking a join selects its cut, which opens the strip: what the splice
+  // engine will do to this join, with the rules behind it in the title.
+  await joinRows.first().locator(".qc-span").click();
+  expect(Number(await page.getByLabel("Start (seconds)").inputValue())).toBeCloseTo(40, 2);
+  await expect(page.locator(".join-line")).toHaveText("Join: -32 ms / +18 ms · gap 200 ms (room tone) · xfade 25 ms qsin");
+  await expect(page.locator(".join-line")).toHaveAttribute("title", /start snapped -32 ms to zero crossing/);
+  await expect(page.getByLabel("Crossfade (ms)")).toHaveValue("25");
+  // An override is plan data: it lands on the item and the next preview sends it.
+  await page.getByLabel("Gap (ms)").fill("320");
+  await expect.poll(() => lastJoinRequest?.items?.find(item => item.id === "ai-0001")?.splice).toEqual({ gap_ms: 320 });
+  expect(joinRequests).toBeGreaterThan(1);
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("queue-mobile.png"), fullPage: true });
