@@ -110,6 +110,8 @@ def run_ai_suggest(command: list[str], prompt: str, timeout_s: float = DEFAULT_T
     for entry in raw:
         if not isinstance(entry, dict):
             continue
+        if isinstance(entry.get("start"), bool) or isinstance(entry.get("end"), bool):
+            continue
         try:
             start = float(entry["start"])
             end = float(entry["end"])

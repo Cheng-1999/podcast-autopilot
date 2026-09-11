@@ -321,6 +321,10 @@ def test_invalid_suggestions_are_never_added(part):
         _suggestion(-1.0, 5.0),
         _suggestion(95.0, 200.0),
         _suggestion(70.0, 70.0),
+        _suggestion(True, 5.0),
+        _suggestion(0.0, True),
+        _suggestion(60.0, 65.0, valid="false"),
+        _suggestion(60.0, 65.0, valid=1),
     ])
     assert result.record["decisions"] == []
     assert [item.id for item in result.plan.items] == ["keep-0001"]

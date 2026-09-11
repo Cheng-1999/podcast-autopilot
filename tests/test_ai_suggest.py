@@ -160,6 +160,12 @@ def test_invalid_stdout_is_not_echoed_in_errors(monkeypatch):
     assert "PRIVATE" not in str(caught.value)
 
 
+def test_boolean_timestamps_are_not_seconds(monkeypatch):
+    # JSON true/false are ints to float(); they must never become 1.0 s / 0.0 s.
+    stub_output(monkeypatch, '[{"start": true, "end": 2}, {"start": 0, "end": true}]')
+    assert run_ai_suggest(["fake"], "prompt") == []
+
+
 def test_ai_suggest_no_longer_wraps_run_bounded_in_dead_handlers():
     """run_ai_json used to catch FileNotFoundError/PermissionError/
     TimeoutExpired and inspect a returncode that _execute hard-coded to 0.

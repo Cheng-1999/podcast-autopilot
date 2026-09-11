@@ -200,7 +200,7 @@ def _merge_ai_suggestions(
     rejected: list[dict] = []
     next_index = max((_ai_index(item.id) for item in items), default=0) + 1
     for suggestion in sorted(suggestions, key=lambda s: (_number(s.get("start")), _number(s.get("end")))):
-        if not suggestion.get("valid", False):
+        if suggestion.get("valid") is not True:
             continue
         start, end = _number(suggestion.get("start")), _number(suggestion.get("end"))
         if not (math.isfinite(start) and math.isfinite(end)) or end <= start or start < 0 or end > duration:
@@ -271,6 +271,8 @@ def _review_evidence_ok(reviews: list, unanimous: bool) -> bool:
 
 
 def _number(value: object) -> float:
+    if isinstance(value, bool):
+        return float("nan")
     try:
         return float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
