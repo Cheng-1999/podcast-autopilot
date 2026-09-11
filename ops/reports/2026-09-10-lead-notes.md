@@ -32,3 +32,8 @@
 2. Adversarial review of the new autopilot + workspace (fresh opus), then fix round including deferred list.
 3. Commit in order: fix(b0422bf audit) → feat(autopilot engine) → feat(editor workspace) → docs.
 4. Update README/API.md/PRO-EDITOR-ROADMAP.md from research report.
+
+## 2026-09-11 later — Part B / Part A (docs/SPLICE-EDITORIAL-SPEC.md)
+- User asked: AI analyzes the text, marks keep/remove, human approves marks, auto edit "sounds right". Built in sequence: B (splice engine) then A (editorial pass).
+- Workflow wf_b57b5d1d-5aa: B backend ∥ B frontend → reviews → fixes. After it: full verification, EP5 live check (audition a cut, inspect Join strip + QC Joins), commit.
+- Then Part A workflow with the same shape. Then docs/roadmap/changelog update and ledger.
