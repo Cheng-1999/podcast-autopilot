@@ -102,7 +102,13 @@ def _autopilot_episode(tmp_path: Path, mode: str, with_plan: bool = True) -> tup
         }
         (part_dir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
     profile_path = tmp_path / "profile.yaml"
-    profile_path.write_text(yaml.safe_dump({"name": "default", "autopilot": {"mode": mode}}), encoding="utf-8")
+    # `join_guard: false`: the fixture is a continuous synthetic tone, so the
+    # splice-quality guard would demote its one candidate for having no pause
+    # at the join -- which is not what these CLI tests are about. The guard has
+    # its own tests in tests/test_autopilot.py::test_join_guard_*.
+    profile_path.write_text(
+        yaml.safe_dump({"name": "default", "autopilot": {"mode": mode, "join_guard": False}}),
+        encoding="utf-8")
     return episode_yaml, profile_path, part_dir
 
 

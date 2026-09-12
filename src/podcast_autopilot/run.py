@@ -542,7 +542,8 @@ def run_part(
             # without this a plan-fillers rerun would re-enable them.
             declined = set(autopilot_mod.record_declined(autopilot_mod.read_record(part_dir)))
             try:
-                result = autopilot_mod.run_autopilot(edit_plan, clean_wav, config, suggestions, declined=declined)
+                result = autopilot_mod.run_autopilot(edit_plan, clean_wav, config, suggestions, declined=declined,
+                                                     transcript=part_transcript(part_dir))
             except autopilot_mod.AutopilotError as exc:
                 raise RunError(f"autopilot produced an invalid plan for {source}: {exc}") from exc
             plan_mod.save_plan(result.plan, plan_path)

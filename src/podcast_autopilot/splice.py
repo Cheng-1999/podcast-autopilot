@@ -264,9 +264,77 @@ def _frame_db(samples: np.ndarray, sr: int) -> np.ndarray:
 def _decode_window(audio_path: Path, config: AppConfig | None, start: float, end: float, sr: int) -> _Window:
     start = max(0.0, start)
     duration = max(FRAME_S, end - start)
-    raw = decode_pcm_s16le_mono(Path(audio_path), config, start=start, duration=duration)
+    raw = decode_pcm_s16le_mono(Path(audio_path), config, start=start, duration=duration, sample_rate=sr)
     samples = np.frombuffer(raw, dtype="<i2").astype(np.float32)
     return _Window(t0=start, sr=sr, samples=samples, db=_frame_db(samples, sr))
+
+
+# Two analysis windows this close are decoded together (D5). ffmpeg's startup
+# and seek dominate a 4-second decode, so one call for a burst of neighbouring
+# cuts is worth far more than the extra PCM it reads; `MAX_CLUSTER_S` is the
+# ceiling that keeps that PCM bounded on a part whose cuts run edge to edge.
+CLUSTER_GAP_S = 4.0
+MAX_CLUSTER_S = 60.0
+
+
+def _cluster_intervals(
+    intervals: Iterable[tuple[float, float]],
+    gap: float = CLUSTER_GAP_S,
+    max_span: float = MAX_CLUSTER_S,
+) -> list[tuple[float, float]]:
+    """Merge `(start, end)` decode requests that overlap or lie within `gap`."""
+    clusters: list[tuple[float, float]] = []
+    for start, end in sorted(intervals):
+        if clusters and start <= clusters[-1][1] + gap and max(end, clusters[-1][1]) - clusters[-1][0] <= max_span:
+            clusters[-1] = (clusters[-1][0], max(clusters[-1][1], end))
+        else:
+            clusters.append((start, end))
+    return clusters
+
+
+class _WindowSource:
+    """The decoded PCM every join in one plan needs, clustered into few reads.
+
+    A window sliced out of its cluster is sample-identical to the same window
+    decoded on its own: both are `round(t * sr)` into the file, and the frame
+    grid of a `_Window` starts at its own `t0`. That is what lets the fast path
+    produce exactly the joins the per-join path produced (see
+    `test_clustered_analysis_matches_the_per_join_path`).
+    """
+
+    def __init__(self, audio_path: Path, config: AppConfig | None, sr: int,
+                 intervals: Iterable[tuple[float, float]]):
+        self._path = Path(audio_path)
+        self._config = config
+        self._sr = int(sr)
+        self._clusters = _cluster_intervals(intervals)
+        self._pcm: dict[tuple[float, float], np.ndarray] = {}
+
+    def window(self, start: float, end: float) -> _Window:
+        start = max(0.0, start)
+        duration = max(FRAME_S, end - start)
+        cluster = next(
+            (span for span in self._clusters
+             if span[0] <= start + TOL_S and start + duration <= span[1] + TOL_S),
+            None,
+        )
+        if cluster is None:  # pragma: no cover - defensive: every request is clustered
+            return _decode_window(self._path, self._config, start, start + duration, self._sr)
+        samples = self._pcm.get(cluster)
+        if samples is None:
+            # Decoded at the rate this source positions its slices with, so
+            # `round(t * sr)` addresses the sample it names even when the plan's
+            # declared `source.sr` is not the file's own rate.
+            raw = decode_pcm_s16le_mono(self._path, self._config,
+                                        start=cluster[0], duration=cluster[1] - cluster[0],
+                                        sample_rate=self._sr)
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+            # One cluster at a time: a 60-minute part with 200 cuts must not
+            # hold every decoded burst in memory at once.
+            self._pcm = {cluster: samples}
+        offset = int(round(start * self._sr)) - int(round(cluster[0] * self._sr))
+        block = samples[offset:offset + int(round(duration * self._sr))]
+        return _Window(t0=start, sr=self._sr, samples=block, db=_frame_db(block, self._sr))
 
 
 def _sample_rate(audio_path: Path, config: AppConfig | None, fallback: int | None = None) -> int:
@@ -423,7 +491,8 @@ def span_silence_runs(
         window_end = min(window_end, float(duration))
     if window_end <= window_start:
         return []
-    raw = decode_pcm_s16le_mono(audio_path, config, start=window_start, duration=window_end - window_start)
+    raw = decode_pcm_s16le_mono(audio_path, config, start=window_start, duration=window_end - window_start,
+                                sample_rate=sr)
     return silence_runs(raw, sr, threshold_db, offset=window_start)
 
 
@@ -605,6 +674,29 @@ def _requested_spans(plan: EditPlan, config: AppConfig | None) -> list[tuple[Pla
     return spans
 
 
+def _analysis_windows(start: float, end: float, cfg: SpliceConfig, duration: float) -> list[tuple[float, float]]:
+    """The decoded span(s) one join needs: one window, or one per boundary.
+
+    A span short enough to sit inside a single `±ANALYSIS_RADIUS_S` window is
+    read in one piece (the room-tone search then sees the whole neighbourhood);
+    a longer one reads only the two boundaries, never the removed audio between
+    them. `_decode_window`'s own `max(0, start)` / `max(FRAME_S, ...)` clamps
+    are applied here so a clustered read covers exactly what it would decode.
+    """
+    radius = ANALYSIS_RADIUS_S
+    zc = cfg.zero_cross_ms / 1000.0
+    if end - start <= 2 * radius:
+        spans = [(start - radius, min(duration, end + radius))]
+    else:
+        spans = [(start - radius, min(duration, start + zc)),
+                 (end - zc, min(duration, end + radius))]
+    clamped: list[tuple[float, float]] = []
+    for span_start, span_end in spans:
+        span_start = max(0.0, span_start)
+        clamped.append((span_start, span_start + max(FRAME_S, span_end - span_start)))
+    return clamped
+
+
 def analyze_joins(
     plan: EditPlan,
     audio_path: Path,
@@ -665,18 +757,25 @@ def analyze_joins(
     tone_s = max(ROOM_TONE_S, max(_gap_target_ms(item, cfg)[0] for item, _s, _e in requests) / 1000.0)
     limits = _neighbour_limits(requests)
 
+    # Every window this analysis will read, decoded in as few ffmpeg calls as
+    # the 4-second clustering rule allows (D5). The windows themselves are
+    # exactly the ones the per-join path asked for, so nothing about the
+    # refinement below changes.
+    window_spans = [_analysis_windows(start, end, cfg, duration) for _item, start, end in requests]
+    source = _WindowSource(audio_path, config, sr,
+                           [span for spans in window_spans for span in spans])
+
     joins: list[Join] = []
     best_tone: tuple[float, float] | None = None
     for index, (item, start, end) in enumerate(requests):
-        radius = ANALYSIS_RADIUS_S
-        zc = cfg.zero_cross_ms / 1000.0
-        if end - start <= 2 * radius:
-            window = _decode_window(audio_path, config, max(0.0, start - radius), min(duration, end + radius), sr)
+        spans = window_spans[index]
+        if len(spans) == 1:
+            window = source.window(*spans[0])
             left_window = right_window = window
             candidates = [_room_tone_candidate(window, tone_s)]
         else:
-            left_window = _decode_window(audio_path, config, max(0.0, start - radius), min(duration, start + zc), sr)
-            right_window = _decode_window(audio_path, config, max(0.0, end - zc), min(duration, end + radius), sr)
+            left_window = source.window(*spans[0])
+            right_window = source.window(*spans[1])
             candidates = [_room_tone_candidate(left_window, tone_s), _room_tone_candidate(right_window, tone_s)]
         for candidate in candidates:
             # A window is only room tone if it is actually below the silence

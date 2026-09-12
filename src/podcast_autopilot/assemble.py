@@ -16,7 +16,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from .audit import sha256_of_file
-from .config import AppConfig, PauseConfig
+from .config import AppConfig, LoudnessConfig, PauseConfig, effective_loudness_target_i
 from .ffmpeg import (
     FFmpegError,
     _parse_loudnorm_json,
@@ -484,6 +484,15 @@ def assemble_from_manifest(
     is_mono = all(info["channels"] == 1 for info in part_infos)
     fmt = _Format(sr=int(part_infos[0]["sr"]), channels=1 if is_mono else 2)
 
+    # Dual-mono compensation (D2): a mono episode is measured by `ebur128` as
+    # if it were dual-mono, so it is normalised to a target 3 LU lower and
+    # lands where a stereo episode does on playback. Stereo is untouched.
+    loudness_policy = getattr(config, "loudness", None) or LoudnessConfig()
+    target_i, dual_mono_compensated = effective_loudness_target_i(
+        config.loudness_target_i, channels=fmt.channels,
+        dual_mono_compensation=loudness_policy.dual_mono_compensation,
+    )
+
     stem = f"ep{manifest.episode:02d}"
     target_dir = Path(out_dir) / stem
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -514,7 +523,7 @@ def assemble_from_manifest(
 
         loud_normalized = _loudnorm_to_lufs(
             mixed, fmt,
-            config.loudness_target_i, config.loudness_target_tp, 11.0,
+            target_i, config.loudness_target_tp, 11.0,
             tempdir, config,
         )
 
@@ -586,6 +595,11 @@ def assemble_from_manifest(
         "loudness": {
             "input_i": finite_measurement("input_i"),
             "input_tp": finite_measurement("input_tp"),
+            "preset": loudness_policy.preset,
+            "target_i": config.loudness_target_i,
+            "target_i_effective": target_i,
+            "target_tp": config.loudness_target_tp,
+            "dual_mono_compensated": dual_mono_compensated,
         },
         "ffmpeg_version": ffmpeg_version(config),
         "chapters": str(chapters_json_path) if chapters_json_path else None,

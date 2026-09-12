@@ -10,9 +10,9 @@ import math
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Request, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -42,10 +42,64 @@ from .suggestion_runs import read_run
 router = APIRouter(prefix="/api/episodes/{episode_id}/parts/{part_id}/editor")
 
 
+# Cross-session undo (D3). The editor's in-memory undo stack is deeper than
+# this; what a project backup carries is the part of it worth surviving a
+# reload, bounded so one draft cannot grow without limit inside the existing
+# 4 MB snapshot. Newest wins on both sides: `past[-1]` is the next Undo and
+# `future[0]` the next Redo.
+DRAFT_HISTORY_PAST = 30
+DRAFT_HISTORY_FUTURE = 10
+# What the *parser* will look at before the bounds above are applied. A client
+# that sends more simply has the surplus dropped; this only stops an unbounded
+# document from being materialised on its way to being truncated.
+DRAFT_HISTORY_PARSE_LIMIT = 200
+# And how long any one snapshot may be: the same cap `Draft.items` carries. A
+# stack of 200 unbounded snapshots would be materialised as pydantic models --
+# hundreds of MB -- on its way to the 4 MB body check in `backup_draft`, which
+# only runs once the whole document has been parsed and re-serialised.
+DRAFT_HISTORY_ITEM_LIMIT = 20000
+_Snapshot = Annotated[list[PlanItem], Field(max_length=DRAFT_HISTORY_ITEM_LIMIT)]
+# The backup snapshot's own ceiling, checked twice: once on the declared body
+# size before anything is materialised, and once on the bytes actually written.
+DRAFT_BACKUP_MAX_BYTES = 4_000_000
+
+
+def _refuse_oversized_backup(request: Request) -> None:
+    """413 on the declared size, before the body is validated into models.
+
+    The size check inside the handler runs on the serialised snapshot, which is
+    only reachable once every item and history snapshot has been validated: a
+    client that sends a 200-snapshot history would be refused *after* paying
+    for it. `content-length` states the same limit ahead of that cost. (The
+    JSON itself is still decoded by the framework first; the bound that matters
+    is `DRAFT_HISTORY_ITEM_LIMIT` plus this one, not the raw parse.)
+    """
+    declared = request.headers.get("content-length")
+    try:
+        length = int(declared) if declared is not None else 0
+    except ValueError:
+        length = 0
+    if length > DRAFT_BACKUP_MAX_BYTES:
+        raise HTTPException(413, "Draft exceeds the 4 MB backup limit")
+
+
+class DraftHistory(BaseModel):
+    """An editor undo stack, as snapshots of the item list.
+
+    Deliberately the same `PlanItem` shape as the draft itself: a restored
+    snapshot has to be assignable straight back into the editor, and a history
+    entry in some other shape could not be audited or previewed.
+    """
+
+    past: list[_Snapshot] = Field(default_factory=list, max_length=DRAFT_HISTORY_PARSE_LIMIT)
+    future: list[_Snapshot] = Field(default_factory=list, max_length=DRAFT_HISTORY_PARSE_LIMIT)
+
+
 class Draft(BaseModel):
     revision: str
     items: list[PlanItem] = Field(max_length=20000)
     render: RenderSettings | None = None
+    history: DraftHistory | None = None
 
 
 class SplicePreviewRequest(BaseModel):
@@ -205,18 +259,61 @@ def get_editor(episode_id: str, part_id: str, request: Request):
     return {"plan": _dump_plan(plan), "revision": revision}
 
 
-def _history_plan(path: Path, revision: str) -> EditPlan:
+def _history_document(path: Path, revision: str) -> tuple[EditPlan, dict]:
+    """The archived plan *and* the raw document it was stored as.
+
+    A draft snapshot may carry an `history` key alongside the plan (D3); it is
+    content-addressed with everything else in the file, so it is read back from
+    the same bytes the digest covers rather than from a second file.
+    """
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         raise HTTPException(404, "Saved version not found")
     if path.stat().st_size > 4_000_000:
         raise HTTPException(422, "Saved version is too large")
     try:
         plan, actual = _read(path)
+        document = json.loads(path.read_bytes())
     except (ValueError, OSError):
         raise HTTPException(422, "Saved version cannot be read") from None
     if actual != revision:
         raise HTTPException(422, "Saved version failed its integrity check")
-    return plan
+    return plan, document if isinstance(document, dict) else {}
+
+
+def _history_plan(path: Path, revision: str) -> EditPlan:
+    return _history_document(path, revision)[0]
+
+
+def _bounded_history(history: DraftHistory | None) -> dict | None:
+    """The newest `DRAFT_HISTORY_PAST`/`_FUTURE` snapshots, as plain JSON.
+
+    Truncation rather than refusal: a browser that has been open all afternoon
+    legitimately has a deeper stack than a project backup should carry, and
+    losing the oldest undo steps is a far better outcome than losing the
+    backup.
+    """
+    if history is None:
+        return None
+    return {
+        "past": [_dump_items(items) for items in history.past[-DRAFT_HISTORY_PAST:]],
+        "future": [_dump_items(items) for items in history.future[:DRAFT_HISTORY_FUTURE]],
+    }
+
+
+def _stored_history(document: dict) -> dict | None:
+    """The bounded history of a draft snapshot on disk, or None.
+
+    Defensive on the way out as well as in: a snapshot written by another
+    version (or edited by hand) must not be able to hand the editor a stack it
+    cannot use, so it is re-validated and re-bounded exactly like a fresh one.
+    """
+    raw = document.get("history")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return _bounded_history(DraftHistory.model_validate(raw))
+    except ValueError:
+        return None
 
 
 @router.get("/history")
@@ -253,17 +350,25 @@ def load_history(episode_id: str, part_id: str, version: str, revision: str, req
     current, actual = _read(path)
     if actual != revision:
         raise HTTPException(409, "The plan changed in another session. Reload before restoring a version.")
-    archived = _history_plan(path.parent / ("editor-drafts" if drafts else "editor-history") / f"{version}.json", version)
+    folder = path.parent / ("editor-drafts" if drafts else "editor-history")
+    archived, document = _history_document(folder / f"{version}.json", version)
     if archived.source.sha256 != current.source.sha256:
         raise HTTPException(409, "Saved version belongs to different source audio")
     # Restore decisions only; keep current source, profile and render settings.
     # A draft may deliberately be incomplete or exceed the removal budget.
     # Preserve it for repair; normal preview/save will still perform the audit.
     candidate = archived if drafts else _candidate(path, audio, Draft(revision=revision, items=archived.items))
-    return {"items": _dump_items(candidate.items), "revision": actual}
+    response = {"items": _dump_items(candidate.items), "revision": actual}
+    # Only a project draft carries an undo stack, and only when one was backed
+    # up with it: restoring a draft into a browser that then cannot undo the
+    # restore is the whole problem D3 exists to fix.
+    history = _stored_history(document) if drafts else None
+    if history is not None:
+        response["history"] = history
+    return response
 
 
-@router.put("/draft-backups")
+@router.put("/draft-backups", dependencies=[Depends(_refuse_oversized_backup)])
 @exclusive_edit
 def backup_draft(episode_id: str, part_id: str, body: Draft, request: Request):
     path, _audio = _paths(request, episode_id, part_id)
@@ -274,7 +379,16 @@ def backup_draft(episode_id: str, part_id: str, body: Draft, request: Request):
         raise HTTPException(422, "Draft requires unique edit identifiers and finite timestamps")
     plan.items = body.items
     raw = plan.model_dump_json(by_alias=True).encode("utf-8")
-    if len(raw) > 4_000_000:
+    history = _bounded_history(body.history)
+    if history is not None:
+        # Inside the same content-addressed snapshot, never a second file: the
+        # history has to be exactly as fresh as the items it belongs to, and a
+        # sidecar could be lost, stale or restored on its own. A draft without
+        # history still serialises byte-identically to before.
+        document = json.loads(raw)
+        document["history"] = history
+        raw = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > DRAFT_BACKUP_MAX_BYTES:
         raise HTTPException(413, "Draft exceeds the 4 MB backup limit")
     folder = path.parent / "editor-drafts"
     if folder.is_symlink():
@@ -358,7 +472,8 @@ def run_autopilot_endpoint(episode_id: str, part_id: str, body: AutopilotRequest
     # record is an input to every later run, not something a rerun clears.
     declined = set(autopilot_mod.record_declined(autopilot_mod.read_record(part_dir)))
     try:
-        result = autopilot_mod.run_autopilot(plan, audio, config, suggestions, declined=declined)
+        result = autopilot_mod.run_autopilot(plan, audio, config, suggestions, declined=declined,
+                                             transcript=_transcript_for(path))
     except autopilot_mod.AutopilotError as exc:
         raise HTTPException(422, str(exc))
 
@@ -511,7 +626,8 @@ def get_editorial_run(episode_id: str, part_id: str, run_id: str, request: Reque
 
 
 def _submit_render(request: Request, episode_id: str, part_id: str, plan_path: Path, audio: Path,
-                   plan: EditPlan, config, *, mode: str, revision: str, items=None, render=None):
+                   plan: EditPlan, config, *, mode: str, revision: str, items=None, render=None,
+                   measure: bool = False):
     """Start a render job for this part, mapping every refusal to a status.
 
     A render does not take the episode edit lock (see
@@ -533,6 +649,7 @@ def _submit_render(request: Request, episode_id: str, part_id: str, plan_path: P
             out_dir=Path(root) / "out",
             profile_config_path=_resolve_profile_config_path(plan.profile.name, base_dir=root),
             audio_path=audio,
+            measure=measure,
         )
     except RenderBusyError as exc:
         raise HTTPException(409, f"This part is already rendering (job {exc.job_id}); cancel it or wait.") from None
@@ -545,7 +662,8 @@ def _submit_render(request: Request, episode_id: str, part_id: str, plan_path: P
 
 @router.post("/preview")
 @exclusive_edit
-def preview_editor(episode_id: str, part_id: str, body: Draft, request: Request):
+def preview_editor(episode_id: str, part_id: str, body: Draft, request: Request,
+                   measure: bool = False):
     """Render the draft. `Prefer: respond-async` returns a job, not a blob.
 
     The synchronous form stays for the CLI-ish callers and the existing tests:
@@ -554,6 +672,11 @@ def preview_editor(episode_id: str, part_id: str, body: Draft, request: Request)
     same audit runs up front -- so a stale revision is still a 409 and a bad
     draft still a 422, before any work starts -- and the render moves to a
     cancellable job whose output the browser plays over Range.
+
+    `?measure=true` adds the post-render join QC (splice rule 8). It is off by
+    default because an audition is not an export: scoring every join decodes a
+    window around each one, and the preview player shows none of it. The job
+    result says which it was (`measured`).
     """
     path, audio = _paths(request, episode_id, part_id)
     plan = _candidate(path, audio, body)
@@ -561,7 +684,7 @@ def preview_editor(episode_id: str, part_id: str, body: Draft, request: Request)
     if "respond-async" in request.headers.get("prefer", "").lower():
         return _submit_render(request, episode_id, part_id, path, audio, plan, config,
                               mode="preview", revision=body.revision,
-                              items=list(body.items), render=body.render)
+                              items=list(body.items), render=body.render, measure=measure)
     temporary = tempfile.TemporaryDirectory(prefix="podcast-preview-")
     try:
         rendered = apply_plan(plan, audio, Path(temporary.name), config)

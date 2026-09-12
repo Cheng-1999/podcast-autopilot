@@ -372,8 +372,16 @@ def measure_mean_volume(path: Path, start: float, duration: float, config: AppCo
     return float(match.group(1))
 
 
-def decode_pcm_s16le_mono(path: Path, config: AppConfig | None = None, *, start: float | None = None, duration: float | None = None) -> bytes:
-    """Decode `path` to raw little-endian 16-bit mono PCM, native sample rate."""
+def decode_pcm_s16le_mono(path: Path, config: AppConfig | None = None, *, start: float | None = None,
+                          duration: float | None = None, sample_rate: int | None = None) -> bytes:
+    """Decode `path` to raw little-endian 16-bit mono PCM.
+
+    Native sample rate unless `sample_rate` is given, in which case ffmpeg
+    resamples to it. A caller that converts sample counts back into seconds
+    must pass the rate it is going to assume: a file whose real rate differs
+    from the caller's (a re-encoded part, a hand-edited plan) otherwise yields
+    samples that are positioned and measured against the wrong clock.
+    """
     ffmpeg, _ = resolve_ffmpeg_binaries(config)
     cmd = [
         str(ffmpeg), "-hide_banner", "-nostats",
@@ -381,6 +389,7 @@ def decode_pcm_s16le_mono(path: Path, config: AppConfig | None = None, *, start:
         "-i", str(path),
         *(["-t", f"{duration:.6f}"] if duration is not None else []),
         "-ac", "1",
+        *(["-ar", str(int(sample_rate))] if sample_rate else []),
         "-f", "s16le", "-acodec", "pcm_s16le", "-",
     ]
     result = subprocess.run(cmd, capture_output=True)

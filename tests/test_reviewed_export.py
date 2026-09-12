@@ -34,7 +34,10 @@ def test_reviewed_cuts_render_only_approved_audio_and_produce_current_receipt(tm
                             "consensus": "approved" if decision == "approve" else "disputed",
                             "reviews": [{"provider": provider, "decision": decision, "reason": "synthetic judgment"}
                                         for provider in ("claude", "codex", "antigravity")]})
-    config = AppConfig(autopilot=AutopilotConfig(mode="full"))
+    # The fixture is an unbroken tone, so every join the splice-quality guard
+    # could predict is a cut inside "speech"; this test replays *vote* patterns
+    # through the renderer, which is a separate gate, so the guard is off.
+    config = AppConfig(autopilot=AutopilotConfig(mode="full", join_guard=False))
     result = run_autopilot(plan, source, config, suggestions)
     assert audit_plan(result.plan, source).ok
     enabled = [item for item in result.plan.items if item.kind == "cut" and item.enabled]

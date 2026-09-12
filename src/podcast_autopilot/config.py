@@ -44,7 +44,152 @@ class SpliceConfigError(ValueError):
     """
 
 
+class LoudnessConfigError(ValueError):
+    """Raised when a profile's `loudness:` block or its targets are malformed.
+
+    Fail closed like the blocks above: a delivery target nobody meant is an
+    episode that has to be rendered again, and a true-peak ceiling above what
+    EBU R128 s1 allows is a deliverable a platform will re-encode.
+    """
+
+
 AUTOPILOT_MODES = ("off", "review", "assist", "full")
+
+# --- loudness delivery targets ----------------------------------------------
+
+# One (integrated LUFS, true peak dBTP) pair per delivery destination, so a
+# profile says where the episode is going instead of restating two numbers
+# every consumer has to agree on. `custom` is the escape hatch: it carries the
+# historical defaults and expects the profile to state `loudness_target_i` /
+# `loudness_target_tp` explicitly.
+LOUDNESS_PRESETS: dict[str, tuple[float, float, str]] = {
+    "podcast": (-16.0, -1.5, "Podcast default: Apple/Spotify-safe with 0.5 dB of extra true-peak headroom"),
+    "spotify": (-14.0, -1.0, "Spotify / Amazon Music normalisation target"),
+    "apple": (-16.0, -1.0, "Apple Podcasts recommended delivery target"),
+    "youtube": (-14.0, -1.0, "YouTube playback normalisation target"),
+    "ebu": (-23.0, -1.0, "EBU R128 broadcast target"),
+    "custom": (-16.0, -1.5, "Explicit loudness_target_i / loudness_target_tp from the profile"),
+}
+LOUDNESS_PRESET_NAMES = tuple(LOUDNESS_PRESETS)
+
+# EBU R128 s1: a programme louder than -23 LUFS may not peak above -1 dBTP,
+# and one at or below -24 LUFS not above -2 dBTP. The band between the two is
+# deliberately unconstrained -- that is where R128's own -23 LUFS target sits.
+TRUE_PEAK_RULE = "EBU R128 s1 true-peak rule"
+
+# A mono file is measured by `ebur128` as if it were dual-mono, which reads
+# ~3 LU louder than the same programme in stereo. Lowering the target by that
+# much is what makes a mono part land where a stereo one does on playback.
+DUAL_MONO_COMPENSATION_LU = 3.0
+
+
+def true_peak_ceiling(target_i: float) -> float | None:
+    """The loosest true peak `target_i` allows, or None where the rule is silent."""
+    if not math.isfinite(target_i):
+        return None
+    if target_i > -23.0:
+        return -1.0
+    if target_i <= -24.0:
+        return -2.0
+    return None
+
+
+def _loudness_number(value: object, name: str) -> float:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise LoudnessConfigError(f"{name} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise LoudnessConfigError(f"{name} must be a finite number; got {number}")
+    return number
+
+
+def resolve_loudness_targets(
+    preset: object = "podcast",
+    target_i: object = None,
+    target_tp: object = None,
+    *,
+    where: str = "loudness",
+) -> tuple[float, float]:
+    """(integrated LUFS, true peak dBTP) for one consumer, preset resolved.
+
+    An explicit `loudness_target_i` / `loudness_target_tp` overrides the
+    preset; anything the profile left unset the preset fills in, so
+    `voice_chain`, `assemble`, `plan.render` and the QC targets all see one
+    pair of numbers rather than each re-deriving them.
+
+    The true-peak rule only ever tightens: a preset's ceiling is clamped down
+    to what `true_peak_ceiling` allows, while an *explicit* ceiling looser than
+    the rule is a refusal naming the rule -- silently overriding a number a
+    human wrote in a profile would be worse than stopping.
+    """
+    if preset is None:
+        preset = "podcast"
+    if preset not in LOUDNESS_PRESETS:
+        raise LoudnessConfigError(
+            f"{where}.preset must be one of {list(LOUDNESS_PRESET_NAMES)}; got {preset!r}"
+        )
+    preset_i, preset_tp, _note = LOUDNESS_PRESETS[preset]
+    explicit_tp = target_tp is not None
+    # The profile key to name in a refusal: the top-level pair is written
+    # `loudness_target_tp`, a consumer's own pair `voice_chain.loudness_target_tp`.
+    # Naming the wrong one sends the reader to a line that is not there.
+    prefix = "" if where == "loudness" else f"{where}."
+    resolved_i = preset_i if target_i is None else _loudness_number(target_i, f"{prefix}loudness_target_i")
+    resolved_tp = preset_tp if target_tp is None else _loudness_number(target_tp, f"{prefix}loudness_target_tp")
+    ceiling = true_peak_ceiling(resolved_i)
+    if ceiling is not None and resolved_tp > ceiling:
+        if explicit_tp:
+            raise LoudnessConfigError(
+                f"{prefix}loudness_target_tp {resolved_tp:g} dBTP is above the {ceiling:g} dBTP ceiling the "
+                f"{TRUE_PEAK_RULE} sets for an integrated target of {resolved_i:g} LUFS; "
+                "lower the ceiling or raise the integrated target"
+            )
+        resolved_tp = ceiling
+    return resolved_i, resolved_tp
+
+
+def effective_loudness_target_i(
+    target_i: float, *, channels: int | None, dual_mono_compensation: bool
+) -> tuple[float, bool]:
+    """The integrated target to render to, plus whether compensation applied.
+
+    Compensation is opt-in (`loudness.dual_mono_compensation`, default false):
+    platforms measure the delivered file, and a mono file is measured as mono.
+    Even when it is on, only a *mono* output is compensated: a stereo render is
+    already measured the way it will be played back, so lowering its target
+    would simply make the episode 3 LU quiet.
+    """
+    if dual_mono_compensation and channels == 1:
+        return target_i - DUAL_MONO_COMPENSATION_LU, True
+    return target_i, False
+
+
+def part_loudness_targets(config: "AppConfig") -> tuple[float, float]:
+    """The (integrated LUFS, true peak dBTP) pair one *part* is rendered to.
+
+    `clean` renders a part with the voice chain, and a profile may point that
+    chain at its own pair (`voice_chain.loudness_target_i` / `_tp`) instead of
+    the episode master's. Every part-level reader -- `plan.render`, the QC
+    endpoint, the loudness meter -- has to quote the number the part was
+    actually rendered to; reading the top-level pair instead reports every part
+    off-target by exactly the size of the override. `assemble` keeps using the
+    top-level pair: that is the episode's delivery target, not the chain's.
+    """
+    chain = getattr(config, "voice_chain", None)
+    if chain is None:
+        return float(config.loudness_target_i), float(config.loudness_target_tp)
+    return float(chain.loudness_target_i), float(chain.loudness_target_tp)
+
+
+def loudness_preset_table() -> list[dict]:
+    """The preset table the dashboard shows, in declaration order."""
+    return [
+        {"name": name, "i": values[0], "tp": values[1], "note": values[2]}
+        for name, values in LOUDNESS_PRESETS.items()
+    ]
+
+
 # How autopilot enables a filler/repeat proposal: remove the span, or keep its
 # duration and replace its audio with room tone (see plan.PlanItem.mode).
 AUTOPILOT_FILLER_MODES = ("cut", "mute")
@@ -115,10 +260,13 @@ class AppConfig:
     ai_suggest_reviewers: dict[str, list[str] | str] = field(default_factory=dict)
     autopilot: "AutopilotConfig" = None  # type: ignore[assignment]
     splice: "SpliceConfig" = None  # type: ignore[assignment]
+    loudness: "LoudnessConfig" = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.pauses is None:
             self.pauses = PauseConfig()
+        if self.loudness is None:
+            self.loudness = LoudnessConfig()
         if self.autopilot is None:
             self.autopilot = AutopilotConfig()
         if self.splice is None:
@@ -127,6 +275,25 @@ class AppConfig:
             self.voice_chain = VoiceChainConfig(denoise_engine=self.denoise_engine)
         if self.clips is None:
             self.clips = ClipsConfig()
+
+
+@dataclass
+class LoudnessConfig:
+    """Where this profile's audio is going, and how mono is measured.
+
+    `preset` names the delivery target (see `LOUDNESS_PRESETS`); explicit
+    `loudness_target_i` / `loudness_target_tp` in the profile still win.
+    `dual_mono_compensation` is **off by default** and opt-in: turning it on
+    lowers a mono output's integrated target by `DUAL_MONO_COMPENSATION_LU`
+    (the Auphonic convention), so the mono part plays back as loud as the
+    stereo one next to it. It stays off by default because Spotify and Apple
+    measure the delivered file itself, and a mono file is measured as mono --
+    compensating by default would re-target every existing -16 LUFS export to
+    -19 and report it non-compliant with nothing having changed.
+    """
+
+    preset: str = "podcast"
+    dual_mono_compensation: bool = False
 
 
 @dataclass
@@ -147,6 +314,11 @@ class AutopilotConfig:
     # and substitutes room tone, which buys no time but never shifts a
     # timestamp -- the safe default for a part that is already cut to length.
     filler_mode: str = "cut"
+    # An `auto` decision must also *sound* right: with the guard on, every
+    # candidate that survived the tiering rules is analysed by the splice
+    # engine and demoted to `review` when the predicted join is a cut inside a
+    # phrase. It only ever demotes (see autopilot.join_guard_reason).
+    join_guard: bool = True
 
 
 @dataclass
@@ -338,6 +510,24 @@ def _load_autopilot_config(data: object) -> AutopilotConfig:
         ai_max_cut_s=ai_max_cut_s,
         ai_require_unanimous=bool(data.get("ai_require_unanimous", True)),
         filler_mode=filler_mode,
+        join_guard=bool(data.get("join_guard", True)),
+    )
+
+
+def _load_loudness_config(data: object) -> LoudnessConfig:
+    """Parse the profile's `loudness:` block. A missing block means defaults."""
+    if data is None:
+        return LoudnessConfig()
+    if not isinstance(data, dict):
+        raise LoudnessConfigError(f"loudness must be a mapping; got a {type(data).__name__}")
+    preset = data.get("preset", "podcast")
+    if preset not in LOUDNESS_PRESETS:
+        raise LoudnessConfigError(
+            f"loudness.preset must be one of {list(LOUDNESS_PRESET_NAMES)}; got {preset!r}"
+        )
+    return LoudnessConfig(
+        preset=str(preset),
+        dual_mono_compensation=bool(data.get("dual_mono_compensation", False)),
     )
 
 
@@ -438,6 +628,18 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     engine = str(denoise.get("engine", voice.get("denoise_engine", "auto")))
     autopilot = _load_autopilot_config(data.get("autopilot"))
     splice = _load_splice_config(data.get("splice"))
+    loudness = _load_loudness_config(data.get("loudness"))
+    # One pair of numbers for every consumer: the preset fills in whatever the
+    # profile left unset, and the true-peak rule clamps what it filled in.
+    target_i, target_tp = resolve_loudness_targets(
+        loudness.preset, data.get("loudness_target_i"), data.get("loudness_target_tp")
+    )
+    voice_target_i, voice_target_tp = resolve_loudness_targets(
+        loudness.preset,
+        voice.get("loudness_target_i", data.get("loudness_target_i")),
+        voice.get("loudness_target_tp", data.get("loudness_target_tp")),
+        where="voice_chain",
+    )
     ai_suggest = data.get("ai_suggest") or {}
     if not isinstance(ai_suggest, dict):
         raise AISuggestConfigError(f"ai_suggest must be a mapping; got a {type(ai_suggest).__name__}")
@@ -458,8 +660,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         validated_reviewers[name] = validated
     return AppConfig(
         ffmpeg_path=data.get("ffmpeg_path"),
-        loudness_target_i=float(data.get("loudness_target_i", -16.0)),
-        loudness_target_tp=float(data.get("loudness_target_tp", -1.5)),
+        loudness_target_i=target_i,
+        loudness_target_tp=target_tp,
         profile_name=str(data.get("name", "default")),
         whisper_model_size=str(data.get("whisper_model_size", "small")),
         whisper_language=data.get("whisper_language") or None,
@@ -480,6 +682,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         ai_suggest_reviewers=validated_reviewers,
         autopilot=autopilot,
         splice=splice,
+        loudness=loudness,
         clips=ClipsConfig(
             keywords=list(clips.get("keywords", [])),
             min_duration=float(clips.get("min_duration", 30.0)),
@@ -497,8 +700,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
             compressor_ratio=float(voice.get("compressor_ratio", 3.0)),
             compressor_attack_ms=float(voice.get("compressor_attack_ms", 15.0)),
             compressor_release_ms=float(voice.get("compressor_release_ms", 250.0)),
-            loudness_target_i=float(voice.get("loudness_target_i", data.get("loudness_target_i", -16.0))),
-            loudness_target_tp=float(voice.get("loudness_target_tp", data.get("loudness_target_tp", -1.5))),
+            loudness_target_i=voice_target_i,
+            loudness_target_tp=voice_target_tp,
             loudness_target_lra=float(voice.get("loudness_target_lra", 11.0)),
             adeclick=bool(voice.get("adeclick", False)),
             adeclip=bool(voice.get("adeclip", False)),

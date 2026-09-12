@@ -78,9 +78,9 @@ def test_the_span_detector_only_decodes_the_span_it_was_asked_about(tmp_path):
     seen: dict = {}
     real = splice_mod.decode_pcm_s16le_mono
 
-    def spy(path, config=None, *, start=None, duration=None):
+    def spy(path, config=None, *, start=None, duration=None, sample_rate=None):
         seen["start"], seen["duration"] = start, duration
-        return real(path, config, start=start, duration=duration)
+        return real(path, config, start=start, duration=duration, sample_rate=sample_rate)
 
     splice_mod.decode_pcm_s16le_mono = spy
     try:

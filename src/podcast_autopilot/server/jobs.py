@@ -217,6 +217,7 @@ class Job:
         items: Optional[list] = None,
         render_settings: Optional[object] = None,
         revision: str = "",
+        measure: bool = True,
     ):
         self.id = job_id
         self.episode_id = episode_id
@@ -238,6 +239,11 @@ class Job:
         self.items = items
         self.render_settings = render_settings
         self.revision = revision
+        # Post-render join QC (splice rule 8). An export always measures -- its
+        # receipt is what the QC tab and the run report read -- while a preview
+        # only does so on request: the measurement decodes a window around every
+        # join, which a human auditioning a draft never sees. See `?measure=`.
+        self.measure = measure
         self.result: Optional[dict] = None
         self.progress: Optional[float] = None
 
@@ -410,6 +416,7 @@ class JobManager:
         out_dir: Path = Path("out"),
         profile_config_path: Optional[Path] = None,
         audio_path: Optional[Path] = None,
+        measure: bool = False,
     ) -> Job:
         """Queue a preview or export render of one part on its own thread.
 
@@ -435,6 +442,7 @@ class JobManager:
             part_id=part_id, part_dir=part_dir, audio_path=audio_path,
             profile_config_path=profile_config_path,
             mode=mode, items=items, render_settings=render, revision=revision,
+            measure=bool(measure) or mode == "export",
         )
         with self._lock:
             if episode_id in self._deleting:
@@ -768,6 +776,9 @@ def _render_result(job: Job, output_path: Path, joins: list, project_root: Path)
         "url": media_mod.to_media_url(Path(project_root), Path(output_path)),
         "duration_s": round(duration, 3),
         "joins_flagged": len(splice_mod.listen_joins(joins)),
+        # False when the joins carry no scores because nothing measured them:
+        # `joins_flagged` is then "none known", not "none found".
+        "measured": bool(job.measure),
     }
 
 
@@ -792,6 +803,7 @@ def _run_render(job: Job, project_root: Path) -> None:
             _rendered, joins = apply_mod.apply_plan_with_joins(
                 plan, audio_path, part_dir, job.config,
                 transcript=run_mod.part_transcript(part_dir),
+                measure=job.measure,
                 progress=on_progress, should_cancel=should_cancel, out_path=output_path,
             )
         except BaseException:

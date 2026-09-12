@@ -687,7 +687,8 @@ def autopilot(
             # The editor queue's skipped proposals are part of the policy input
             # here too, so the CLI cannot undo a refusal the human made.
             declined = set(autopilot_mod.record_declined(autopilot_mod.read_record(part_dir)))
-            result = autopilot_mod.run_autopilot(edit_plan, clean_wav, config, suggestions, declined=declined)
+            result = autopilot_mod.run_autopilot(edit_plan, clean_wav, config, suggestions, declined=declined,
+                                                 transcript=run_mod.part_transcript(part_dir))
             # Same write path as the editor endpoint: the replaced revision is
             # archived under editor-history/, so this run has an undo point.
             plan_mod.save_plan_with_history(plan_path, previous_revision, result.plan)

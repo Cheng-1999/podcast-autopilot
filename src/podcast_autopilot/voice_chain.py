@@ -7,7 +7,7 @@ import tempfile
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from .config import AppConfig, VoiceChainConfig, resolve_ffmpeg_binaries
+from .config import AppConfig, LoudnessConfig, VoiceChainConfig, effective_loudness_target_i, resolve_ffmpeg_binaries
 from .audit import sha256_of_file
 from .ffmpeg import FFmpegError, _parse_loudnorm_json, ffmpeg_version, measure_loudness, run_ffmpeg, run_ffprobe_json
 
@@ -100,9 +100,13 @@ def _gain_to_target_db(target_i: float, measured_i) -> float:
     return max(-MAX_GAIN_DB, min(MAX_GAIN_DB, target_i - value))
 
 
-def _within_targets(loudness: float, true_peak: float, profile: VoiceChainConfig) -> bool:
+def _within_targets(loudness: float, true_peak: float, profile: VoiceChainConfig,
+                    target_i: float | None = None) -> bool:
+    """`target_i` overrides the profile's, which is how dual-mono compensation
+    reaches the verification: a mono part is rendered to (and must verify at)
+    the compensated target, not the nominal one."""
     return (
-        abs(loudness - profile.loudness_target_i) <= LOUDNESS_TOLERANCE_DB
+        abs(loudness - (profile.loudness_target_i if target_i is None else target_i)) <= LOUDNESS_TOLERANCE_DB
         and true_peak <= profile.loudness_target_tp + TRUE_PEAK_TOLERANCE_DB
     )
 
@@ -160,7 +164,16 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
 
         profile = config.voice_chain
         ffmpeg, _ = resolve_ffmpeg_binaries(config)
-        target_i, target_tp = profile.loudness_target_i, profile.loudness_target_tp
+        # Dual-mono compensation (D2): `ebur128` measures a mono file as if it
+        # were dual-mono, ~3 LU louder than the same programme in stereo, so a
+        # mono part is rendered to a target lowered by that much and lands
+        # where a stereo one does on playback.
+        loudness_policy = getattr(config, "loudness", None) or LoudnessConfig()
+        target_i, dual_mono_compensated = effective_loudness_target_i(
+            profile.loudness_target_i, channels=channels,
+            dual_mono_compensation=loudness_policy.dual_mono_compensation,
+        )
+        target_tp = profile.loudness_target_tp
         measure_filter = (
             f"loudnorm=I={target_i:g}:TP={target_tp:g}:LRA={profile.loudness_target_lra:g}:print_format=json"
         )
@@ -208,7 +221,7 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
         loudness = float(result.get("input_i", "nan"))
         true_peak = float(result.get("input_tp", "nan"))
 
-        if math.isfinite(loudness) and not _within_targets(loudness, true_peak, profile):
+        if math.isfinite(loudness) and not _within_targets(loudness, true_peak, profile, target_i):
             # The limiter took some programme loudness with the peaks; nudge
             # the linear gain by the measured shortfall and render once more.
             gain_db += target_i - loudness
@@ -218,7 +231,7 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
             loudness = float(result.get("input_i", "nan"))
             true_peak = float(result.get("input_tp", "nan"))
 
-        if not math.isfinite(loudness) or not math.isfinite(true_peak) or not _within_targets(loudness, true_peak, profile):
+        if not math.isfinite(loudness) or not math.isfinite(true_peak) or not _within_targets(loudness, true_peak, profile, target_i):
             output.unlink(missing_ok=True)
             raise VoiceChainError(f"voice chain verification failed: LUFS={loudness}, TP={true_peak}")
         rendered_streams = [s for s in run_ffprobe_json(output, config).get("streams", []) if s.get("codec_type") == "audio"]
@@ -238,7 +251,17 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
         "gain": {"pregain_db": round(pregain_db, 2), "gain_db": round(gain_db, 2), "limiter_ceiling_dbtp": ceiling_dbtp},
         "verification": {
             "lufs": loudness, "true_peak_dbtp": true_peak,
-            "target_i": profile.loudness_target_i, "target_tp": profile.loudness_target_tp,
+            "target_i": target_i, "target_tp": target_tp,
+        },
+        # What the targets above were resolved from, so a receipt says which
+        # delivery target this part was cleaned for and whether a mono file
+        # was compensated -- the numbers alone cannot tell those apart.
+        "loudness": {
+            "preset": loudness_policy.preset,
+            "target_i": profile.loudness_target_i,
+            "target_i_effective": target_i,
+            "target_tp": target_tp,
+            "dual_mono_compensated": dual_mono_compensated,
         },
     }
     receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")

@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import splice as splice_mod
 from .audit import audit_plan, sha256_of_file
 from .config import AppConfig, AutopilotConfig
 from .plan import EditPlan, PlanItem, carve_for_cut, is_mute, removes_time
@@ -293,6 +294,68 @@ def _review_evidence_ok(reviews: list, unanimous: bool) -> bool:
     return "approve" in votes.values()
 
 
+# --- splice-quality guard (D1) ----------------------------------------------
+
+# Rule lines `splice._refine_one` writes when a boundary found nothing to move
+# through. Matched as prefixes, not equality, so a future suffix on either line
+# does not silently switch the guard off.
+_NO_SILENCE_BEFORE = "no silence within the window before"
+_NO_SILENCE_AFTER = "no silence within the window after"
+_CLAMPED_RULES = ("start extension limited by the previous cut",
+                  "end extension limited by the next cut")
+GUARD_OFF_RULE = "join guard off"
+GUARD_RULE_PREFIX = "join quality: "
+
+
+def join_guard_reason(join: "splice_mod.Join", cfg) -> str | None:
+    """Why this predicted join is not good enough to enable unattended, or None.
+
+    Evidence available *before* the render: what the splice engine found around
+    the approved span. A cut with speech running up to both sides is a cut
+    inside a phrase; a span clamped to its neighbour did not get the refinement
+    the export will need; a non-filler cut that leaves no pause at all is a
+    butt join in the middle of speech. None of these are wrong -- a human may
+    well want them -- which is exactly why they go to `review` rather than
+    being rejected or enabled.
+    """
+    if join is None or join.gap_source == "mute":
+        return None
+    rules = list(join.rules)
+    before = any(rule.startswith(_NO_SILENCE_BEFORE) for rule in rules)
+    after = any(rule.startswith(_NO_SILENCE_AFTER) for rule in rules)
+    if before and after:
+        return "speech runs up to both sides of the cut"
+    if any(rule in _CLAMPED_RULES for rule in rules):
+        return "the refined span was clamped to a neighbouring cut"
+    is_filler = join.kind in ("filler", "repeat")
+    if not is_filler and join.gap_source == "none":
+        return "no pause at the join"
+    gap_max_ms = float(getattr(cfg, "gap_max_ms", 0.0) or 0.0)
+    # A filler whose join keeps more pause than the policy allows. Room tone is
+    # never the case to look for: `splice._gap_target_ms` clamps the target into
+    # `[gap_min_ms, gap_max_ms]` before `_refine_one` sets `gap = target` on the
+    # room-tone branch, so `gap_source == "room_tone"` implies `gap_ms <=
+    # gap_max_ms` by construction. What can exceed it is a *natural* leftover
+    # the trim could not take back, because the word guard or a protected region
+    # stopped the boundary from extending -- an audible hole where a filler word
+    # used to be, which is exactly what the spec wants a human to hear.
+    if is_filler and join.gap_source == "natural" and join.gap_ms > gap_max_ms + 1e-6:
+        return (f"the pause left at the join {join.gap_ms:.0f} ms exceeds "
+                f"gap_max_ms {gap_max_ms:.0f} ms")
+    return None
+
+
+def _join_summary(join: "splice_mod.Join") -> dict:
+    """What the queue shows about a predicted join, on every guarded decision."""
+    return {
+        "refined": [round(join.refined[0], 6), round(join.refined[1], 6)],
+        "gap_ms": round(float(join.gap_ms), 3),
+        "gap_source": join.gap_source,
+        "crossfade_ms": round(float(join.crossfade_ms), 3),
+        "predicted_flags": sorted(join.flags),
+    }
+
+
 def _number(value: object) -> float:
     if isinstance(value, bool):
         return float("nan")
@@ -305,8 +368,9 @@ def _number(value: object) -> float:
 # --- the engine -------------------------------------------------------------
 
 
-def _decision(candidate: _Candidate, tier: str, rules: list[str], mode: str | None = None) -> dict:
-    return {
+def _decision(candidate: _Candidate, tier: str, rules: list[str], mode: str | None = None,
+              join: dict | None = None) -> dict:
+    decision = {
         "item_id": candidate.item.id,
         "kind": candidate.item.kind,
         "start": candidate.item.start,
@@ -325,6 +389,13 @@ def _decision(candidate: _Candidate, tier: str, rules: list[str], mode: str | No
         # the same choice the engine would have made.
         "mode": mode if mode is not None else getattr(candidate.item, "mode", "cut"),
     }
+    # Only present when the splice-quality guard actually analysed this
+    # candidate: a decision made before the guard ran (protected, invalid,
+    # already enabled) has no prediction to report, and inventing a null one
+    # would read as "the guard looked and found nothing".
+    if join is not None:
+        decision["join"] = join
+    return decision
 
 
 def _policy_document(policy: AutopilotConfig) -> dict:
@@ -335,6 +406,7 @@ def _policy_document(policy: AutopilotConfig) -> dict:
         "repeat_min_similarity": policy.repeat_min_similarity,
         "ai_max_cut_s": policy.ai_max_cut_s,
         "ai_require_unanimous": policy.ai_require_unanimous,
+        "join_guard": policy.join_guard,
     }
 
 
@@ -346,6 +418,7 @@ def run_autopilot(
     *,
     created: str | None = None,
     declined: set[str] | None = None,
+    transcript: dict | None = None,
 ) -> AutopilotResult:
     """Tier every proposal in `plan` and return a new plan plus its record.
 
@@ -353,6 +426,10 @@ def run_autopilot(
     candidates; nothing is invoked from here. Mode `off` is a no-op that
     returns the plan untouched -- callers (the endpoint, the run stage) refuse
     before getting this far, and the empty record makes that visible in tests.
+
+    `transcript` is the part's transcript, used only by the splice-quality
+    guard (D1) as the word guard of the join analysis; without one the guard
+    still runs, on the silence detector alone.
 
     `declined` are the keys a human skipped in the queue (see
     `normalize_declined`). They can never reach tier `auto` again, in any mode,
@@ -410,7 +487,7 @@ def run_autopilot(
         return [] if result.ok else result.errors
 
     decisions: list[dict] = list(rejected)
-    pending: list[tuple[_Candidate, list[str]]] = []
+    survivors: list[tuple[_Candidate, list[str]]] = []
     for candidate in candidates:
         item = candidate.item
         if any(item.start < region.end and item.end > region.start for region in protected):
@@ -465,13 +542,26 @@ def run_autopilot(
                 continue
             rules = [f"confidence {candidate.confidence:.2f} >= {threshold:.2f}"]
 
+        survivors.append((candidate, rules))
+
+    # The splice-quality guard (D1), before the mode gate: one analysis of the
+    # whole candidate plan, never one per candidate, then a per-candidate read
+    # of its own predicted join. It can only add rules and demote to `review`.
+    guarded = _guard_joins(working, items, survivors, audio_path, config, policy, transcript)
+
+    pending: list[tuple[_Candidate, list[str], dict | None]] = []
+    for candidate, rules, join, reason in guarded:
+        if reason is not None:
+            decisions.append(_decision(candidate, "review", [*rules, GUARD_RULE_PREFIX + reason], join=join))
+            continue
         if policy.mode == "review":
-            decisions.append(_decision(candidate, "review", [*rules, "mode review"]))
+            decisions.append(_decision(candidate, "review", [*rules, "mode review"], join=join))
             continue
         if policy.mode == "assist" and candidate.source == "ai":
-            decisions.append(_decision(candidate, "review", [*rules, "mode assist keeps AI cuts for human review"]))
+            decisions.append(_decision(candidate, "review", [*rules, "mode assist keeps AI cuts for human review"],
+                                       join=join))
             continue
-        pending.append((candidate, rules))
+        pending.append((candidate, rules, join))
 
     # Removal budget: the audit's own rule, applied greedily so the most
     # confident (then earliest) edits are the ones that fit.
@@ -480,7 +570,7 @@ def run_autopilot(
     muted = sum(item.end - item.start for item in items
                 if item.enabled and item.kind in ("cut", "filler", "repeat") and is_mute(item))
     enabled_ids: dict[str, str] = {}
-    for candidate, rules in sorted(pending, key=lambda pair: (-pair[0].confidence, pair[0].item.start)):
+    for candidate, rules, join in sorted(pending, key=lambda row: (-row[0].confidence, row[0].item.start)):
         span = candidate.item.end - candidate.item.start
         # `filler_mode: mute` only reaches proposals the detectors made; an AI
         # cut is a judgement about content, and silencing it in place would
@@ -490,14 +580,14 @@ def run_autopilot(
         # separately) instead of the removal budget.
         spent, cap = (muted, "mute cap") if mode == "mute" else (removed, "removal budget")
         if duration <= 0 or (spent + span) / duration >= limit:
-            decisions.append(_decision(candidate, "review", [*rules, cap], mode=mode))
+            decisions.append(_decision(candidate, "review", [*rules, cap], mode=mode, join=join))
             continue
         if mode == "mute":
             muted += span
         else:
             removed += span
         enabled_ids[candidate.item.id] = mode
-        decisions.append(_decision(candidate, "auto", rules, mode=mode))
+        decisions.append(_decision(candidate, "auto", rules, mode=mode, join=join))
 
     final_items = [
         item.model_copy(update={"enabled": True, "mode": enabled_ids[item.id]})
@@ -513,6 +603,64 @@ def run_autopilot(
     record = _record(result_plan, policy, created, decisions, audited.total_cut_duration, limit,
                      sorted(declined_keys))
     return AutopilotResult(plan=result_plan, record=record)
+
+
+def _guard_joins(
+    plan: EditPlan,
+    items: list[PlanItem],
+    survivors: list[tuple[_Candidate, list[str]]],
+    audio_path: Path,
+    config: AppConfig,
+    policy: AutopilotConfig,
+    transcript: dict | None,
+) -> list[tuple[_Candidate, list[str], dict | None, str | None]]:
+    """Predict each surviving candidate's join and say which ones to demote.
+
+    One `analyze_joins` call for the whole candidate plan -- every survivor
+    enabled together, in the mode it would be enabled in -- because the splice
+    engine spends its removal budget join by join in plan order and refines
+    each boundary against its neighbours: analysing one candidate at a time
+    would predict joins the export will never produce.
+
+    Returns `(candidate, rules, join summary, demotion reason)` per survivor.
+    The guard never promotes, never rejects and never touches an item a human
+    already enabled -- those never reach this function.
+    """
+    cfg = splice_mod.splice_config(config)
+    if not survivors:
+        return []
+    if not policy.join_guard:
+        return [(candidate, rules, None, None) for candidate, rules in survivors]
+    if cfg is None or not cfg.enabled:
+        # Nothing to predict with: say so on the decision instead of implying
+        # the joins were checked and passed.
+        return [(candidate, [*rules, GUARD_OFF_RULE], None, None) for candidate, rules in survivors]
+
+    modes = {
+        candidate.item.id: (policy.filler_mode if candidate.source in ("filler", "repeat") else "cut")
+        for candidate, _rules in survivors
+    }
+    trial = [
+        item.model_copy(update={"enabled": True, "mode": modes[item.id]}) if item.id in modes else item
+        for item in items
+    ]
+    try:
+        joins = splice_mod.analyze_joins(
+            plan.model_copy(update={"items": trial}), audio_path, transcript, config,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        # Fail closed: an unanalysable part is one nobody has heard, so its
+        # candidates go to the human rather than being enabled unheard.
+        reason = f"join analysis unavailable ({type(exc).__name__})"
+        return [(candidate, rules, None, reason) for candidate, rules in survivors]
+
+    by_id = {join.cut_id: join for join in joins if join.cut_id is not None}
+    guarded: list[tuple[_Candidate, list[str], dict | None, str | None]] = []
+    for candidate, rules in survivors:
+        join = by_id.get(candidate.item.id)
+        summary = _join_summary(join) if join is not None else None
+        guarded.append((candidate, rules, summary, join_guard_reason(join, cfg)))
+    return guarded
 
 
 def _record(

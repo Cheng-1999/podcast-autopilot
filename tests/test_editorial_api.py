@@ -373,7 +373,12 @@ def test_a_new_transcript_hides_the_previous_editorial_family(editor):
 
 
 def _run_autopilot(client, url, mode: str) -> dict:
-    configured_profile(Path.cwd(), reviewers=True, extra={"autopilot": {"mode": mode}})
+    # `join_guard: false`: this fixture is a digitally silent part, so every
+    # predicted join is "no pause at the join" and the guard would demote each
+    # candidate before the tier under test was reached. Guard behaviour has its
+    # own tests (tests/test_autopilot.py::test_join_guard_*).
+    configured_profile(Path.cwd(), reviewers=True,
+                       extra={"autopilot": {"mode": mode, "join_guard": False}})
     client.post(url + "/editorial", json={"revision": _revision(client, url)})
     response = client.post(url + "/autopilot", json={"revision": _revision(client, url)})
     assert response.status_code == 200, response.text

@@ -497,3 +497,54 @@ def test_a_preview_of_the_drafts_items_survives_a_save_but_an_export_does_not(pa
     failed = _wait(client, export.id)
     assert failed["status"] == "failed"
     assert "changed in another session" in failed["error"]
+
+
+# --- D5: preview render jobs do not measure joins unless asked --------------
+
+
+def test_preview_skips_join_measurement_by_default(part, monkeypatch):
+    from podcast_autopilot import splice as splice_mod
+
+    client, url, _directory, _manager = part
+    measured: list[int] = []
+    original = splice_mod.measure_joins
+    monkeypatch.setattr(splice_mod, "measure_joins",
+                        lambda *args, **kwargs: measured.append(1) or original(*args, **kwargs))
+
+    revision = _revision(client, url)
+    job_id = client.post(url + "/editor/preview", headers=ASYNC,
+                         json={"revision": revision, "items": _cut_items(None)}).json()["job_id"]
+    job = _wait(client, job_id)
+    assert job["status"] == "done", job
+    assert job["result"]["measured"] is False
+    assert measured == []
+
+
+def test_preview_measures_joins_when_the_caller_asks(part, monkeypatch):
+    from podcast_autopilot import splice as splice_mod
+
+    client, url, _directory, _manager = part
+    measured: list[int] = []
+    original = splice_mod.measure_joins
+    monkeypatch.setattr(splice_mod, "measure_joins",
+                        lambda *args, **kwargs: measured.append(1) or original(*args, **kwargs))
+
+    revision = _revision(client, url)
+    job_id = client.post(url + "/editor/preview?measure=true", headers=ASYNC,
+                         json={"revision": revision, "items": _cut_items(None)}).json()["job_id"]
+    job = _wait(client, job_id)
+    assert job["status"] == "done", job
+    assert job["result"]["measured"] is True
+    assert measured == [1]
+
+
+def test_export_always_measures_its_joins(part):
+    """An export's receipt is what the QC tab reads, so it never skips scoring
+    -- `?measure=` is a preview-only economy and cannot switch it off."""
+    client, url, _directory, _manager = part
+    revision = _revision(client, url)
+    job_id = client.post(url + "/editor/export?measure=false", headers=ASYNC,
+                         json={"revision": revision}).json()["job_id"]
+    job = _wait(client, job_id)
+    assert job["status"] == "done", job
+    assert job["result"]["measured"] is True

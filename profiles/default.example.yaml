@@ -8,6 +8,23 @@ name: default
 # Resolution order is: this value > PATH > tools/ffmpeg/bin.
 ffmpeg_path: null
 
+# Delivery loudness. `loudness.preset` names where the episode is going and
+# fills in both numbers below; an explicit loudness_target_i / _tp still wins
+# (that is what `preset: custom` is for). One pair of numbers reaches every
+# consumer: clean, assemble, plan.render and the QC tab.
+#   podcast -16 LUFS / -1.5 dBTP (default)   spotify -14 / -1   apple -16 / -1
+#   youtube -14 / -1                          ebu     -23 / -1
+# EBU R128 s1 true-peak rule: an integrated target above -23 LUFS may not peak
+# above -1 dBTP, and one at or below -24 LUFS not above -2 dBTP. The rule only
+# ever tightens a preset; an explicit ceiling looser than it is refused by name.
+# dual_mono_compensation is off by default and opt-in. Turn it on and a mono
+# output's integrated target drops by 3 LU (-16 -> -19), the Auphonic
+# convention, because `ebur128` measures a mono file as if it were dual-mono.
+# Most episodes do not need it: Spotify and Apple measure the delivered file,
+# and a mono file is measured as mono.
+loudness:
+  preset: podcast
+  dual_mono_compensation: false
 loudness_target_i: -16.0
 loudness_target_tp: -1.5
 
@@ -24,6 +41,11 @@ voice_chain:
   compressor_ratio: 3
   compressor_attack_ms: 15
   compressor_release_ms: 250
+  # The pair `clean` renders each *part* to. Unset, it follows the delivery
+  # targets above; set, it points every part-level reader (clean, plan.render,
+  # the QC tab, the loudness meter) at these numbers while `assemble` still
+  # masters the episode to the pair above. Keep them equal unless you mean to
+  # split them.
   loudness_target_i: -16
   loudness_target_tp: -1.5
   loudness_target_lra: 11
@@ -140,6 +162,13 @@ clips:
 #   filler_min_probability: 0.85  # filler proposal auto-enables at/above this word probability
 #   repeat_min_similarity: 0.85   # repeat proposal auto-enables at/above this similarity
 #   ai_max_cut_s: 20.0            # an AI cut longer than this always goes to the human queue
+#   join_guard: true              # an auto decision must also *sound* right: every candidate that
+#                                 #   cleared the rules above is analysed by the splice engine once, and
+#                                 #   demoted to the human queue when the predicted join is a cut inside a
+#                                 #   phrase (speech on both sides), a span clamped to its neighbour, or a
+#                                 #   butt join with no pause at all. It only ever demotes. With
+#                                 #   splice.enabled: false there is nothing to predict with and every
+#                                 #   decision says "join guard off".
 #   ai_require_unanimous: true    # true: auto-enable needs an "approved" consensus AND three distinct
 #                                 #   reviewers (claude, codex, antigravity) that each approved with a reason.
 #                                 # false: still needs an "approved" or "incomplete" consensus and at least

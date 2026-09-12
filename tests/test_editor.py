@@ -818,3 +818,174 @@ def test_splice_preview_rejects_rolls_outside_the_documented_range(editor, monke
     refused = client.post(url + "/splice-preview",
                           json={"revision": revision, "start": 2.0, "end": 3.0, "pre_roll_s": roll})
     assert refused.status_code == 422, refused.text
+
+
+# --- D3: cross-session undo -------------------------------------------------
+#
+# The project draft backup carries the editor's undo stack, inside the same
+# content-addressed snapshot as the items and under the same 4 MB cap, so a
+# restored draft can still be undone after a reload or a change of browser.
+
+
+def _snapshot(enabled: bool, start: float = 2.0):
+    items = cut_items()
+    items[1]["enabled"] = enabled
+    items[1]["start"] = start
+    items[0]["end"] = start
+    return items
+
+
+def test_draft_backup_round_trips_its_undo_history(editor):
+    from podcast_autopilot.server.editor import DRAFT_HISTORY_PAST
+
+    client, url, directory, _ = editor
+    current = client.get(url).json()
+    history = {"past": [_snapshot(False), _snapshot(True, 2.5)], "future": [_snapshot(True, 4.0)]}
+    saved = client.put(url + "/draft-backups",
+                       json={"revision": current["revision"], "items": cut_items(), "history": history})
+    assert saved.status_code == 200, saved.text
+
+    restored = client.get(url + f'/history/{saved.json()["revision"]}',
+                          params={"revision": current["revision"], "drafts": True})
+    assert restored.status_code == 200, restored.text
+    payload = restored.json()
+    assert [item["id"] for item in payload["items"]] == ["before", "manual", "after"]
+    assert len(payload["history"]["past"]) == 2
+    assert len(payload["history"]["future"]) == 1
+    assert payload["history"]["past"][0][1]["enabled"] is False
+    assert payload["history"]["past"][1][1]["start"] == 2.5
+    assert payload["history"]["future"][0][1]["start"] == 4.0
+
+    # One file, not two: the history is part of the snapshot the digest covers.
+    archives = list((directory / "editor-drafts").glob("*.json"))
+    assert len(archives) == 1
+    stored = json.loads(archives[0].read_text(encoding="utf-8"))
+    assert set(stored["history"]) == {"past", "future"}
+    assert len(stored["history"]["past"]) <= DRAFT_HISTORY_PAST
+
+
+def test_draft_history_is_bounded_to_the_newest_snapshots(editor):
+    from podcast_autopilot.server.editor import DRAFT_HISTORY_FUTURE, DRAFT_HISTORY_PAST
+
+    client, url, _directory, _ = editor
+    current = client.get(url).json()
+    past = [_snapshot(True, 2.0 + index * 0.05) for index in range(DRAFT_HISTORY_PAST + 1)]
+    future = [_snapshot(True, 5.0 + index * 0.05) for index in range(DRAFT_HISTORY_FUTURE + 3)]
+    saved = client.put(url + "/draft-backups",
+                       json={"revision": current["revision"], "items": cut_items(),
+                             "history": {"past": past, "future": future}})
+    assert saved.status_code == 200, saved.text
+
+    history = client.get(url + f'/history/{saved.json()["revision"]}',
+                         params={"revision": current["revision"], "drafts": True}).json()["history"]
+    assert len(history["past"]) == DRAFT_HISTORY_PAST
+    assert len(history["future"]) == DRAFT_HISTORY_FUTURE
+    # The oldest undo step is the one dropped, and the next Redo is kept.
+    assert history["past"][-1][1]["start"] == past[-1][1]["start"]
+    assert history["past"][0][1]["start"] == past[1][1]["start"]
+    assert history["future"][0][1]["start"] == future[0][1]["start"]
+
+
+def test_a_draft_without_history_is_unchanged_and_answers_without_one(editor):
+    client, url, directory, _ = editor
+    current = client.get(url).json()
+    saved = client.put(url + "/draft-backups", json={"revision": current["revision"], "items": cut_items()})
+    assert saved.status_code == 200
+    stored = json.loads(next((directory / "editor-drafts").glob("*.json")).read_text(encoding="utf-8"))
+    assert "history" not in stored
+    restored = client.get(url + f'/history/{saved.json()["revision"]}',
+                          params={"revision": current["revision"], "drafts": True})
+    assert "history" not in restored.json()
+
+
+def test_saved_plan_history_never_carries_a_draft_stack(editor):
+    """`drafts=false` reads `editor-history/`, which archives saved plans only."""
+    client, url, _directory, _ = editor
+    current = client.get(url).json()
+    saved = client.put(url, json={"revision": current["revision"], "items": cut_items()})
+    assert saved.status_code == 200, saved.text
+    restored = client.get(url + f'/history/{current["revision"]}',
+                          params={"revision": saved.json()["revision"]})
+    assert restored.status_code == 200, restored.text
+    assert "history" not in restored.json()
+
+
+def test_a_damaged_history_does_not_cost_the_draft(editor):
+    client, url, directory, _ = editor
+    current = client.get(url).json()
+    saved = client.put(url + "/draft-backups",
+                       json={"revision": current["revision"], "items": cut_items(),
+                             "history": {"past": [_snapshot(False)], "future": []}})
+    archive = directory / "editor-drafts" / f'{saved.json()["revision"]}.json'
+    document = json.loads(archive.read_text(encoding="utf-8"))
+    document["history"] = {"past": "not a list of snapshots"}
+    raw = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    archive.unlink()
+    damaged = __import__("hashlib").sha256(raw).hexdigest()
+    (directory / "editor-drafts" / f"{damaged}.json").write_bytes(raw)
+
+    restored = client.get(url + f"/history/{damaged}",
+                          params={"revision": current["revision"], "drafts": True})
+    assert restored.status_code == 200, restored.text
+    assert [item["id"] for item in restored.json()["items"]] == ["before", "manual", "after"]
+    assert "history" not in restored.json()
+
+
+def test_one_history_snapshot_is_bounded_like_the_draft_it_mirrors():
+    """中-3: a snapshot is capped by the parser, not only by the cap below it."""
+    from pydantic import ValidationError
+
+    from podcast_autopilot.server.editor import DRAFT_HISTORY_ITEM_LIMIT, DraftHistory
+
+    item = {"id": "a", "kind": "keep", "start": 0.0, "end": 1.0, "reason": ""}
+    with pytest.raises(ValidationError) as failure:
+        DraftHistory(past=[[item] * (DRAFT_HISTORY_ITEM_LIMIT + 1)])
+    assert f"at most {DRAFT_HISTORY_ITEM_LIMIT} items" in str(failure.value)
+    assert len(DraftHistory(past=[[item] * 3]).past[0]) == 3
+
+
+def test_an_oversized_backup_is_refused_on_its_declared_size(editor):
+    """413 comes from `content-length`, before the document becomes models.
+
+    The cap inside the handler can only run once the whole body has been
+    validated; this guard is what stops a 200-snapshot history being paid for
+    first (中-3). The route carries it as a dependency, so the unit check below
+    is the one that pins the rule.
+    """
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from podcast_autopilot.server.editor import DRAFT_BACKUP_MAX_BYTES, _refuse_oversized_backup
+
+    def _request(headers):
+        return Request({"type": "http", "method": "PUT", "path": "/", "headers": headers})
+
+    with pytest.raises(HTTPException) as failure:
+        _refuse_oversized_backup(_request([(b"content-length", str(DRAFT_BACKUP_MAX_BYTES + 1).encode())]))
+    assert failure.value.status_code == 413
+    assert "4 MB" in failure.value.detail
+    # A body inside the cap, one with no declared length, and a malformed
+    # header all fall through to the handler's own check.
+    assert _refuse_oversized_backup(_request([(b"content-length", b"1024")])) is None
+    assert _refuse_oversized_backup(_request([])) is None
+    assert _refuse_oversized_backup(_request([(b"content-length", b"lots")])) is None
+
+    client, url, _directory, _ = editor
+    current = client.get(url).json()
+    body = {"revision": current["revision"], "items": cut_items(),
+            "history": {"past": [[{"id": f"item-{index}", "kind": "keep", "start": 0.0,
+                                   "end": 10.0, "reason": "x" * 400} for index in range(2000)]] * 30,
+                        "future": []}}
+    assert client.put(url + "/draft-backups", json=body).status_code == 413
+
+
+def test_history_counts_against_the_four_megabyte_backup_cap(editor):
+    client, url, _directory, _ = editor
+    current = client.get(url).json()
+    heavy = [{"id": f"item-{index}", "kind": "keep", "start": 0.0, "end": 10.0,
+              "reason": "x" * 400} for index in range(2000)]
+    response = client.put(url + "/draft-backups",
+                          json={"revision": current["revision"], "items": cut_items(),
+                                "history": {"past": [heavy] * 30, "future": []}})
+    assert response.status_code == 413
+    assert "4 MB" in response.json()["detail"]

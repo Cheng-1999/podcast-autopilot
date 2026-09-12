@@ -35,6 +35,15 @@ def _write_wav(path: Path, seconds: float = DURATION, sr: int = 16000) -> None:
 
 
 def _config(**policy) -> AppConfig:
+    """A tiering policy with the splice-quality guard off unless asked for.
+
+    The guard (D1) is a second, independent gate: it reads the *sound* of the
+    predicted join, not the proposal's provenance or confidence. These fixtures
+    are digital silence, so leaving it on here would demote every candidate for
+    a reason none of these tests is about. `test_join_guard_*` below turns it
+    on explicitly, against fixtures built with real speech and pauses.
+    """
+    policy.setdefault("join_guard", False)
     return AppConfig(autopilot=AutopilotConfig(**policy))
 
 
@@ -393,7 +402,7 @@ def test_record_shape_and_ordering(part):
     assert record["source_sha256"] == plan.source.sha256
     assert record["policy"] == {"mode": "assist", "filler_mode": "cut", "filler_min_probability": 0.85,
                                 "repeat_min_similarity": 0.85, "ai_max_cut_s": 20.0,
-                                "ai_require_unanimous": True}
+                                "ai_require_unanimous": True, "join_guard": False}
     assert all(decision["mode"] == "cut" for decision in record["decisions"])
     assert [(d["item_id"], d["tier"]) for d in record["decisions"]] == [
         ("filler-0002", "auto"), ("filler-0001", "auto"), ("repeat-0001", "review"), ("filler-0003", "rejected"),
@@ -594,3 +603,250 @@ def test_whole_number_repeat_similarity_is_parsed(part, reason, confidence):
     plan = build([PlanItem(id="repeat-0001", kind="repeat", start=30.0, end=32.0, reason=reason)])
     result = run_autopilot(plan, audio, _config(mode="assist"), [])
     assert result.record["decisions"][0]["confidence"] == confidence
+
+
+# --- D1: the splice-quality guard -------------------------------------------
+#
+# An `auto` decision must also *sound* right. These fixtures carry real speech
+# and real pauses (digital silence would make every join look identical), and
+# pin an absolute `splice.silence_db` so the threshold does not depend on a
+# loudnorm measurement of the fixture itself.
+
+GUARD_RATE = 16000
+GUARD_LEVELS = {"speech": 12000.0, "room": 60.0}
+
+
+def _write_layout(path: Path, layout: list[tuple[str, float]]) -> float:
+    """Write a mono WAV from `[(kind, end_time), ...]`; returns its duration."""
+    import numpy as np
+
+    total = layout[-1][1]
+    times = np.arange(int(round(total * GUARD_RATE))) / GUARD_RATE
+    carrier = np.sin(2 * np.pi * 220.0 * times)
+    samples = np.zeros_like(times)
+    start = 0.0
+    for kind, end in layout:
+        mask = (times >= start - 1e-12) & (times < end)
+        samples[mask] = carrier[mask] * GUARD_LEVELS[kind]
+        start = end
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(GUARD_RATE)
+        handle.writeframes(samples.astype("<i2").tobytes())
+    return total
+
+
+@pytest.fixture
+def spoken_part(tmp_path):
+    """A 20 s part: pauses at 5.0-5.5 s and 9.0-9.5 s, speech everywhere else."""
+    from podcast_autopilot.config import SpliceConfig
+
+    audio = tmp_path / "spoken.clean.wav"
+    duration = _write_layout(audio, [("speech", 5.0), ("room", 5.5), ("speech", 9.0),
+                                     ("room", 9.5), ("speech", 20.0)])
+    digest = sha256_of_file(audio)
+
+    def build():
+        return EditPlan(
+            schema=SCHEMA_ID,
+            created="2026-09-12T00:00:00+00:00",
+            source=SourceInfo(path=str(audio), sha256=digest, duration=duration,
+                              sr=GUARD_RATE, channels=1),
+            profile=ProfileInfo(name="default", max_removed_fraction=0.25),
+            items=[PlanItem(id="keep-0001", kind="keep", start=0.0, end=duration, reason="identity")],
+        )
+
+    def config(**policy):
+        policy.setdefault("join_guard", True)
+        cfg = _config(**policy)
+        cfg.splice = SpliceConfig(silence_db=-45.0)
+        return cfg
+
+    return audio, build, config
+
+
+def test_join_guard_demotes_a_cut_between_two_words_with_no_pause(spoken_part):
+    audio, build, config = spoken_part
+    result = run_autopilot(build(), audio, config(mode="full"), [_suggestion(10.0, 12.0)])
+    assert _tiers(result.record)["ai-0001"] == "review"
+    assert _rules(result.record, "ai-0001")[-1] == "join quality: speech runs up to both sides of the cut"
+    assert not any(item.enabled and item.kind == "cut" for item in result.plan.items)
+
+
+def test_join_guard_passes_the_same_cut_when_both_sides_have_a_pause(spoken_part):
+    audio, build, config = spoken_part
+    result = run_autopilot(build(), audio, config(mode="full"), [_suggestion(5.25, 9.25)])
+    assert _tiers(result.record)["ai-0001"] == "auto"
+    assert not any(rule.startswith("join quality:") for rule in _rules(result.record, "ai-0001"))
+    assert any(item.enabled and item.kind == "cut" for item in result.plan.items)
+
+
+def test_join_guard_off_enables_the_cut_it_would_have_demoted(spoken_part):
+    audio, build, config = spoken_part
+    result = run_autopilot(build(), audio, config(mode="full", join_guard=False), [_suggestion(10.0, 12.0)])
+    assert _tiers(result.record)["ai-0001"] == "auto"
+    assert result.record["policy"]["join_guard"] is False
+
+
+def test_join_guard_is_skipped_when_the_splice_engine_is_off(spoken_part):
+    from podcast_autopilot.config import SpliceConfig
+
+    audio, build, config = spoken_part
+    cfg = config(mode="full")
+    cfg.splice = SpliceConfig(enabled=False, silence_db=-45.0)
+    result = run_autopilot(build(), audio, cfg, [_suggestion(10.0, 12.0)])
+    assert _tiers(result.record)["ai-0001"] == "auto"
+    assert "join guard off" in _rules(result.record, "ai-0001")
+
+
+def test_join_guard_analyses_the_whole_plan_once_per_run(spoken_part, monkeypatch):
+    from podcast_autopilot import splice as splice_mod
+
+    audio, build, config = spoken_part
+    calls: list[list[str]] = []
+    original = splice_mod.analyze_joins
+
+    def counting(plan, *args, **kwargs):
+        calls.append(sorted(item.id for item in plan.items if item.enabled and item.kind == "cut"))
+        return original(plan, *args, **kwargs)
+
+    monkeypatch.setattr(splice_mod, "analyze_joins", counting)
+    result = run_autopilot(build(), audio, config(mode="full"),
+                           [_suggestion(5.25, 9.25), _suggestion(10.0, 12.0), _suggestion(13.0, 14.0)])
+    assert len(calls) == 1, calls
+    # One analysis of every candidate enabled together, never one per candidate.
+    assert calls[0] == ["ai-0001", "ai-0002", "ai-0003"]
+    assert _tiers(result.record) == {"ai-0001": "auto", "ai-0002": "review", "ai-0003": "review"}
+
+
+def test_join_guard_records_the_predicted_join_on_the_decision(spoken_part):
+    audio, build, config = spoken_part
+    result = run_autopilot(build(), audio, config(mode="full"), [_suggestion(5.25, 9.25)])
+    join = next(d for d in result.record["decisions"] if d["item_id"] == "ai-0001")["join"]
+    assert set(join) == {"refined", "gap_ms", "gap_source", "crossfade_ms", "predicted_flags"}
+    assert join["refined"][0] <= 5.25 and join["refined"][1] >= 9.25
+    assert join["gap_source"] in ("natural", "room_tone")
+    assert isinstance(join["predicted_flags"], list)
+
+
+def test_join_guard_never_touches_an_edit_a_human_enabled(spoken_part):
+    audio, build, config = spoken_part
+    plan = build()
+    plan.items = sorted(
+        [*carve_for_cut(plan.items, 10.0, 12.0),
+         PlanItem(id="manual-0001", kind="cut", start=10.0, end=12.0, reason="human", enabled=True)],
+        key=lambda item: item.start,
+    )
+    result = run_autopilot(plan, audio, config(mode="full"), [])
+    assert _tiers(result.record)["manual-0001"] == "auto"
+    assert next(item for item in result.plan.items if item.id == "manual-0001").enabled is True
+
+
+def test_join_guard_demotes_when_the_analysis_cannot_run(spoken_part, monkeypatch):
+    from podcast_autopilot import splice as splice_mod
+
+    def explode(*args, **kwargs):
+        raise OSError("decode failed")
+
+    audio, build, config = spoken_part
+    monkeypatch.setattr(splice_mod, "analyze_joins", explode)
+    result = run_autopilot(build(), audio, config(mode="full"), [_suggestion(5.25, 9.25)])
+    assert _tiers(result.record)["ai-0001"] == "review"
+    assert _rules(result.record, "ai-0001")[-1] == "join quality: join analysis unavailable (OSError)"
+
+
+@pytest.mark.parametrize("kind, rules, gap_source, gap_ms, expected", [
+    ("cut", ["no silence within the window before the cut",
+             "no silence within the window after the cut"], "natural", 20.0,
+     "speech runs up to both sides of the cut"),
+    ("cut", ["end extension limited by the next cut"], "natural", 20.0,
+     "the refined span was clamped to a neighbouring cut"),
+    ("cut", [], "none", 0.0, "no pause at the join"),
+    ("filler", [], "none", 0.0, None),
+    # Reachable: a filler whose leftover pause could not be trimmed back to the
+    # target. Room tone is not -- `_gap_target_ms` clamps the target into
+    # [gap_min_ms, gap_max_ms] before the room-tone branch sets `gap = target`,
+    # so `gap_source == "room_tone"` can never exceed gap_max_ms. See
+    # `test_a_filler_whose_pause_cannot_be_trimmed_is_demoted_end_to_end`.
+    ("filler", [], "natural", 900.0, "the pause left at the join 900 ms exceeds gap_max_ms 400 ms"),
+    ("filler", [], "room_tone", 400.0, None),
+    ("filler-mute", [], "mute", 300.0, None),
+    ("cut", ["start snapped -30 ms to silence"], "natural", 120.0, None),
+])
+def test_join_guard_reason_reads_only_pre_render_evidence(kind, rules, gap_source, gap_ms, expected):
+    from podcast_autopilot.autopilot import join_guard_reason
+    from podcast_autopilot.config import SpliceConfig
+    from podcast_autopilot.splice import Join
+
+    join = Join(cut_id="x", kind=kind, requested=(1.0, 2.0), refined=(1.0, 2.0),
+                gap_ms=gap_ms, gap_source=gap_source, rules=list(rules))
+    assert join_guard_reason(join, SpliceConfig()) == expected
+
+
+@pytest.fixture
+def filler_part(tmp_path):
+    """A 20 s part with one 3 s pause (5.0-8.0 s) to put a filler word inside.
+
+    Protected regions on both shoulders of the filler are what make the
+    oversized gap reachable: the trim toward `gap_filler_ms` is an extension of
+    the cut, so it obeys the same ceiling the snap does and takes nothing back.
+    """
+    from podcast_autopilot.config import SpliceConfig
+
+    audio = tmp_path / "filler.clean.wav"
+    duration = _write_layout(audio, [("speech", 5.0), ("room", 8.0), ("speech", 20.0)])
+    digest = sha256_of_file(audio)
+
+    def build(extra_items=()):
+        items = [PlanItem(id="keep-0001", kind="keep", start=0.0, end=duration, reason="identity"),
+                 _filler("filler-0001", 6.4, 6.7),
+                 PlanItem(id="protect-0001", kind="protect", start=5.5, end=6.4, reason="protected"),
+                 PlanItem(id="protect-0002", kind="protect", start=6.7, end=7.5, reason="protected"),
+                 *extra_items]
+        return EditPlan(
+            schema=SCHEMA_ID,
+            created="2026-09-12T00:00:00+00:00",
+            source=SourceInfo(path=str(audio), sha256=digest, duration=duration,
+                              sr=GUARD_RATE, channels=1),
+            profile=ProfileInfo(name="default", max_removed_fraction=0.25),
+            items=sorted(items, key=lambda item: item.start),
+        )
+
+    def config(**policy):
+        policy.setdefault("join_guard", True)
+        cfg = _config(**policy)
+        cfg.splice = SpliceConfig(silence_db=-45.0)
+        return cfg
+
+    return audio, build, config
+
+
+def test_analyze_joins_can_emit_the_oversized_filler_gap_the_guard_looks_for(filler_part):
+    """中-2: the rule has to read a join the splice engine can actually produce."""
+    from podcast_autopilot import splice as splice_mod
+    from podcast_autopilot.autopilot import join_guard_reason
+
+    audio, build, config = filler_part
+    cfg = config(mode="full")
+    plan = build()
+    plan.items = [item.model_copy(update={"enabled": True}) if item.kind == "filler" else item
+                  for item in plan.items]
+    joins = splice_mod.analyze_joins(plan, audio, None, cfg)
+    join = next(row for row in joins if row.cut_id == "filler-0001")
+    splice_cfg = splice_mod.splice_config(cfg)
+    # Not room tone: `_gap_target_ms` clamps the target into [gap_min_ms,
+    # gap_max_ms] before `gap = target`, so that branch cannot exceed the cap.
+    assert join.gap_source == "natural"
+    assert join.gap_ms > splice_cfg.gap_max_ms
+    assert join_guard_reason(join, splice_cfg) == (
+        f"the pause left at the join {join.gap_ms:.0f} ms exceeds gap_max_ms 400 ms")
+
+
+def test_a_filler_whose_pause_cannot_be_trimmed_is_demoted_end_to_end(filler_part):
+    audio, build, config = filler_part
+    result = run_autopilot(build(), audio, config(mode="full"), [])
+    assert _tiers(result.record)["filler-0001"] == "review"
+    assert _rules(result.record, "filler-0001")[-1].startswith(
+        "join quality: the pause left at the join ")
+    assert not any(item.enabled and item.kind == "filler" for item in result.plan.items)

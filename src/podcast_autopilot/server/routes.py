@@ -34,6 +34,7 @@ from .. import cutlist as cutlist_mod
 from .. import ffmpeg as ffmpeg_mod
 from .. import plan as plan_mod
 from .. import probe as probe_mod
+from .. import loudness as loudness_mod
 from .. import qc as qc_mod
 from .. import run as run_mod
 from .. import splice as splice_mod
@@ -41,9 +42,14 @@ from ..config import (
     AISuggestConfigError,
     AutopilotConfigError,
     DEFAULT_MODELS_DIR,
+    DUAL_MONO_COMPENSATION_LU,
     FFmpegNotFoundError,
+    LoudnessConfigError,
     SpliceConfigError,
+    effective_loudness_target_i,
     load_config,
+    loudness_preset_table,
+    part_loudness_targets,
     resolve_ffmpeg_binaries,
 )
 from . import episodes as episodes_mod
@@ -69,6 +75,18 @@ def list_profiles(request: Request) -> list[str]:
         if name and media_mod._is_safe_segment(name) and cli_mod._resolve_profile_config_path(name, base_dir=_project_root(request)) is not None:
             names.add(name)
     return sorted(names, key=lambda name: (name != "default", name.casefold(), name))
+
+
+@router.get("/loudness/presets")
+def get_loudness_presets() -> dict:
+    """The delivery targets a profile may name, for the UI's preset picker.
+
+    Static policy, not project state: no episode, no lock, no file read. The
+    numbers are the ones `config.resolve_loudness_targets` hands every
+    consumer, so a UI showing this table is showing what a render will do.
+    """
+    return {"presets": loudness_preset_table(),
+            "dual_mono_compensation_lu": DUAL_MONO_COMPENSATION_LU}
 
 
 def _job_manager(request: Request) -> JobManager:
@@ -1119,14 +1137,86 @@ def get_peaks(episode_id: str, part_id: str, request: Request, buckets: int = 20
 # --- audio qc ---------------------------------------------------------------
 
 
+def _part_profile_config(project_root: Path, part_dir: Path):
+    """The profile config this part was planned with, or the defaults.
+
+    Read-only and defensive: a part whose `plan.json` is missing, damaged or
+    names a profile that no longer exists still gets QC, it simply gets it
+    against the default targets rather than a 500.
+    """
+    name = "default"
+    plan_path = part_dir / "plan.json"
+    try:
+        if plan_path.is_file() and not plan_path.is_symlink() and plan_path.stat().st_size <= 64_000_000:
+            document = json.loads(plan_path.read_text(encoding="utf-8"))
+            candidate = (document.get("profile") or {}).get("name")
+            if isinstance(candidate, str) and media_mod._is_safe_segment(candidate):
+                name = candidate
+    except (OSError, ValueError, AttributeError):
+        name = "default"
+    try:
+        return load_config(cli_mod._resolve_profile_config_path(name, base_dir=project_root))
+    except (AISuggestConfigError, AutopilotConfigError, SpliceConfigError, LoudnessConfigError, OSError, ValueError):
+        return load_config(None)
+
+
+def _qc_targets(config, wav: Path, target_loudness_lufs: float | None,
+                max_true_peak_dbtp: float | None) -> dict:
+    """The loudness targets this check measures against, and where they came from.
+
+    A mono file is measured by `ebur128` as if it were dual-mono, so the target
+    reported (and compared against) is the compensated one -- the same number
+    `clean` rendered this part to, which is the voice chain's pair (a profile
+    may point the chain somewhere other than the episode master). An explicit
+    query parameter is taken exactly as given and switches compensation off:
+    the caller already named the number it wants.
+    """
+    policy = getattr(config, "loudness", None)
+    part_target_i, part_target_tp = part_loudness_targets(config)
+    channels = None
+    try:
+        channels = probe_mod.probe_audio_format(wav, config)["channels"]
+    except Exception:  # pragma: no cover - an unprobeable file still gets QC
+        channels = None
+    if target_loudness_lufs is None:
+        effective, compensated = effective_loudness_target_i(
+            part_target_i, channels=channels,
+            dual_mono_compensation=bool(policy.dual_mono_compensation) if policy else False,
+        )
+    else:
+        effective, compensated = float(target_loudness_lufs), False
+    return {
+        "target_loudness_lufs": effective,
+        "max_true_peak_dbtp": float(max_true_peak_dbtp) if max_true_peak_dbtp is not None
+        else part_target_tp,
+        "loudness_preset": policy.preset if policy else None,
+        "dual_mono_compensated": compensated,
+    }
+
+
+def _loudness_target_fields(targets: dict) -> dict:
+    """The target line the meter's chart draws, from a `_qc_targets` result.
+
+    The profile's delivery target (dual-mono compensated), never `ebur128`'s
+    own -23 LUFS reference. Kept in one place because these four keys are
+    written both into the cached payload and back over a cache hit.
+    """
+    return {
+        "target_i": targets["target_loudness_lufs"],
+        "target_tp": targets["max_true_peak_dbtp"],
+        "loudness_preset": targets["loudness_preset"],
+        "dual_mono_compensated": targets["dual_mono_compensated"],
+    }
+
+
 @router.get("/episodes/{episode_id}/parts/{part_id}/qc")
 def get_part_qc(
     episode_id: str,
     part_id: str,
     request: Request,
     min_silence_sec: float = 3.0,
-    target_loudness_lufs: float = -16.0,
-    max_true_peak_dbtp: float = -1.0,
+    target_loudness_lufs: float | None = None,
+    max_true_peak_dbtp: float | None = None,
     variant: str = "source",
 ) -> dict:
     """Measure loudness/peak/silence for one part's source or export.
@@ -1138,7 +1228,8 @@ def get_part_qc(
     """
     if variant not in ("source", "edited"):
         raise HTTPException(422, "QC variant must be source or edited")
-    if (not all(math.isfinite(value) for value in (min_silence_sec, target_loudness_lufs, max_true_peak_dbtp))
+    if (not all(math.isfinite(value) for value in
+                (min_silence_sec, *(v for v in (target_loudness_lufs, max_true_peak_dbtp) if v is not None)))
             or min_silence_sec <= 0):
         raise HTTPException(422, "QC settings must be finite and minimum silence duration must be positive")
     project_root = _project_root(request)
@@ -1151,15 +1242,19 @@ def get_part_qc(
     if wav is None:
         raise HTTPException(404, "no audio found for part; expected clean audio or the source file")
 
-    config = load_config(None)
+    config = _part_profile_config(project_root, part_dir)
+    # Targets come from the part's own profile unless the caller overrode them,
+    # so the QC tab checks the episode against the delivery target it was
+    # rendered for (preset + true-peak rule) rather than a hardcoded pair.
+    targets = _qc_targets(config, wav, target_loudness_lufs, max_true_peak_dbtp)
     try:
         source_hash = audit_mod.sha256_of_file(wav)
         report = qc_mod.measure_qc(
             wav,
             config,
             min_silence_sec=min_silence_sec,
-            target_loudness_lufs=target_loudness_lufs,
-            max_true_peak_dbtp=max_true_peak_dbtp,
+            target_loudness_lufs=targets["target_loudness_lufs"],
+            max_true_peak_dbtp=targets["max_true_peak_dbtp"],
         )
         if audit_mod.sha256_of_file(wav) != source_hash:
             raise HTTPException(409, "Audio changed during QC; run the check again")
@@ -1168,11 +1263,82 @@ def get_part_qc(
     except Exception as exc:
         raise HTTPException(500, f"QC analysis failed: {exc}") from exc
 
-    result = {**report.to_dict(), "analyzed_audio": {"variant": variant, "filename": wav.name, "sha256": source_hash}}
+    result = {**report.to_dict(), **targets,
+              "analyzed_audio": {"variant": variant, "filename": wav.name, "sha256": source_hash}}
     if variant == "edited":
         from ..export_freshness import check_export_receipt
         result["render_receipt"] = check_export_receipt(part_dir, part_id, source_hash)
     return result
+
+
+# --- loudness meter ---------------------------------------------------------
+
+
+@router.get("/episodes/{episode_id}/parts/{part_id}/loudness")
+def get_part_loudness(episode_id: str, part_id: str, request: Request, variant: str = "source") -> dict:
+    """EBU R128 loudness over time for one part's source or export (D4).
+
+    One `ebur128` pass, downsampled to at most `loudness.MAX_POINTS` points and
+    cached beside the part as `loudness-<variant>.json`, keyed by the sha256 of
+    the file it measured: a re-render invalidates it by definition, and nothing
+    else can. Read-only and deliberately not `@exclusive_edit`, like the QC and
+    joins endpoints -- a whole-file pass must not 409 every concurrent save.
+    """
+    if variant not in ("source", "edited"):
+        raise HTTPException(422, "Loudness variant must be source or edited")
+    project_root = _project_root(request)
+    ref = _ref_or_404(project_root, episode_id)
+    part_dir = _part_dir_or_404(project_root, episode_id, ref, part_id)
+
+    wav = part_dir / f"{part_id}.edited.wav" if variant == "edited" else _part_wav_for_peaks(ref, part_dir, part_id)
+    if variant == "edited" and not wav.is_file():
+        raise HTTPException(404, "Edited WAV not found; render the part before measuring its loudness")
+    if wav is None:
+        raise HTTPException(404, "no audio found for part; expected clean audio or the source file")
+    # Symlinks are refused here for the same reason every other reader refuses
+    # them: the path is derived from a URL segment, and a link inside the
+    # project would let it measure (and cache) a file outside it.
+    if wav.is_symlink() or part_dir.is_symlink():
+        raise HTTPException(400, "Part audio must not be a symbolic link")
+
+    sha = audit_mod.sha256_of_file(wav)
+    cache_path = part_dir / f"loudness-{variant}.json"
+    cached = None
+    if cache_path.is_file() and not cache_path.is_symlink():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cached = None
+        if not (isinstance(cached, dict) and cached.get("sha256") == sha
+                and cached.get("variant") == variant):
+            cached = None
+
+    config = _part_profile_config(project_root, part_dir)
+    if cached is not None:
+        # The measurement is a property of the file and keyed by its sha; the
+        # target line is a property of the *profile*, which can change without
+        # the audio changing. Re-resolve it on every answer so a profile edit
+        # is not hidden behind a cache hit (the measurement itself is reused).
+        return {**cached, **_loudness_target_fields(_qc_targets(config, wav, None, None))}
+    try:
+        series = loudness_mod.measure_loudness_series(wav, config)
+    except (ffmpeg_mod.FFmpegError, OSError, ValueError) as exc:
+        raise HTTPException(500, f"Loudness measurement failed: {exc}") from None
+    if audit_mod.sha256_of_file(wav) != sha:
+        raise HTTPException(409, "Audio changed during the loudness pass; run the check again")
+
+    payload = {
+        **series.to_dict(),
+        "variant": variant,
+        "filename": wav.name,
+        "sha256": sha,
+        **_loudness_target_fields(_qc_targets(config, wav, None, None)),
+    }
+    try:
+        cache_path.write_text(json.dumps(payload), encoding="utf-8")
+    except OSError:  # pragma: no cover - a read-only project still gets its answer
+        pass
+    return payload
 
 
 # --- splice joins -----------------------------------------------------------

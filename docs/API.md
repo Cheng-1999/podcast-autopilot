@@ -12,6 +12,8 @@ When `web/dist` exists, all other non-API routes serve static assets with an SPA
   - [`GET /api/health`](#get-apihealth)
 - [Uploads](#uploads)
   - [`POST /api/uploads`](#post-apiuploads)
+- [Loudness presets](#loudness-presets)
+  - [`GET /api/loudness/presets`](#get-apiloudnesspresets)
 - [Episodes](#episodes)
   - [`GET /api/episodes`](#get-apiepisodes)
   - [`POST /api/episodes`](#post-apiepisodes)
@@ -44,6 +46,11 @@ When `web/dist` exists, all other non-API routes serve static assets with an SPA
   - [`GET /api/episodes/{id}/parts/{part}/joins`](#get-apiepisodesidpartspartjoins)
   - [`GET /api/episodes/{id}/parts/{part}/transcript`](#get-apiepisodesidpartsparttranscript)
   - [`GET /api/episodes/{id}/parts/{part}/peaks`](#get-apiepisodesidpartspartpeaks)
+  - [`PUT /api/episodes/{id}/parts/{part}/editor/draft-backups`](#put-apiepisodesidpartsparteditordraft-backups)
+  - [`GET /api/episodes/{id}/parts/{part}/editor/history/{version}`](#get-apiepisodesidpartsparteditorhistoryversion)
+- [Audio QC](#audio-qc)
+  - [`GET /api/episodes/{id}/parts/{part}/qc`](#get-apiepisodesidpartspartqc)
+  - [`GET /api/episodes/{id}/parts/{part}/loudness`](#get-apiepisodesidpartspartloudness)
 - [Clips](#clips)
   - [`GET /api/episodes/{id}/parts/{part}/clips`](#get-apiepisodesidpartspartclips)
   - [`POST /api/episodes/{id}/parts/{part}/clips`](#post-apiepisodesidpartspartclips)
@@ -119,6 +126,45 @@ Both modes probe the resulting file with `probe_mod.probe_audio` and return the 
 - `422 Unprocessable Entity`: missing `file`/`path`, or a JSON `path` that is not absolute.
 - `404 Not Found`: JSON `path` does not exist.
 - `415 Unsupported Media Type`: multipart upload has a disallowed extension, or the stored/registered file fails to probe as audio.
+
+---
+
+## Loudness presets
+
+### `GET /api/loudness/presets`
+
+The delivery targets a profile may name in `loudness.preset`. Static policy: no episode, no project state, no
+lock. These are the numbers `clean`, `assemble`, `plan.render` and the QC targets are all resolved from, so a
+picker built on this table is showing what a render will actually do.
+
+#### Response (200 OK)
+
+```json
+{
+  "presets": [
+    {"name": "podcast", "i": -16.0, "tp": -1.5, "note": "Podcast default: Apple/Spotify-safe with 0.5 dB of extra true-peak headroom"},
+    {"name": "spotify", "i": -14.0, "tp": -1.0, "note": "Spotify / Amazon Music normalisation target"},
+    {"name": "apple",   "i": -16.0, "tp": -1.0, "note": "Apple Podcasts recommended delivery target"},
+    {"name": "youtube", "i": -14.0, "tp": -1.0, "note": "YouTube playback normalisation target"},
+    {"name": "ebu",     "i": -23.0, "tp": -1.0, "note": "EBU R128 broadcast target"},
+    {"name": "custom",  "i": -16.0, "tp": -1.5, "note": "Explicit loudness_target_i / loudness_target_tp from the profile"}
+  ],
+  "dual_mono_compensation_lu": 3.0
+}
+```
+
+- An explicit `loudness_target_i` / `loudness_target_tp` in the profile overrides the preset (that is what
+  `custom` is for); anything the profile leaves unset the preset fills in.
+- **EBU R128 s1 true-peak rule**: an integrated target above -23 LUFS may not peak above -1 dBTP, and one at or
+  below -24 LUFS not above -2 dBTP. The rule only ever *tightens*: it clamps a preset's ceiling down, and an
+  explicit ceiling looser than it is refused at profile-load time with a message naming the rule.
+- **Dual-mono compensation** (`loudness.dual_mono_compensation`, **default `false`**, opt-in): `ebur128`
+  measures a mono file as if it were dual-mono, ~3 LU louder than the same programme in stereo. Turn it on and
+  a mono part or episode is rendered to a target lowered by `dual_mono_compensation_lu` (-16 -> -19), which is
+  the Auphonic convention. Most episodes do not need it: Spotify and Apple measure the delivered file, and a
+  mono file is measured as mono. Stereo output is never compensated, on or off. The `clean` and `assemble`
+  receipts record `loudness.preset`, `target_i`, `target_i_effective` and `dual_mono_compensated` (`false`
+  unless the profile opted in).
 
 ---
 
@@ -493,7 +539,8 @@ A job started by `.../editor/preview` (async) or `.../editor/export` carries
     "path": "out/ep5-ep09/parts/EP5/previews/9f2c81aa40bd.wav",
     "url": "/api/media/ep5-ep09/parts/EP5/previews/9f2c81aa40bd.wav",
     "duration_s": 3894.21,
-    "joins_flagged": 3
+    "joins_flagged": 3,
+    "measured": false
   }
 }
 ```
@@ -501,6 +548,9 @@ A job started by `.../editor/preview` (async) or `.../editor/export` carries
 - `path` is project-relative; `url` is a media URL that supports `Range`, so an
   `<audio>` element can seek without downloading the file.
 - `joins_flagged` is how many joins the splice engine flagged for a listen.
+- `measured` says whether the post-render join QC ran. An export always
+  measures; a preview only does with `?measure=true` (see below). When it is
+  `false`, `joins_flagged: 0` means *none known*, not *none found*.
 - Cancelling a render job kills the ffmpeg process tree and removes the partial
   output file; the job ends as `cancelled`. An export renders to a scratch path
   and is only moved onto `<part>.edited.wav` when it is complete, so a cancel
@@ -974,12 +1024,14 @@ and the reviewer CLIs through the same helper the Review page uses.
     "mode": "assist",
     "source_sha256": "...",
     "policy": {"mode": "assist", "filler_min_probability": 0.85, "repeat_min_similarity": 0.85,
-               "ai_max_cut_s": 20.0, "ai_require_unanimous": true},
+               "ai_max_cut_s": 20.0, "ai_require_unanimous": true, "join_guard": true},
     "decisions": [
       {"item_id": "filler-0003", "kind": "filler", "start": 12.31, "end": 12.62,
        "reason": "filler:嗯 p=0.91", "confidence": 0.91, "tier": "auto",
        "rules": ["confidence 0.91 >= 0.85"], "consensus": null, "reviews": [],
-       "origin": null, "severity": null}
+       "origin": null, "severity": null,
+       "join": {"refined": [12.24, 12.71], "gap_ms": 90.0, "gap_source": "natural",
+                "crossfade_ms": 5.0, "predicted_flags": []}}
     ],
     "declined": ["filler-0007"],
     "summary": {"auto": 1, "review": 0, "rejected": 0, "seconds_auto": 0.31,
@@ -997,9 +1049,37 @@ rule -- a model-supplied severity must never widen what a machine may enable on 
 are otherwise tiered exactly like `ai-suggest` ones: `assist` keeps them in the human queue, and `full` enables
 one only when the reviewers unanimously approved it with actual votes.
 
+**Splice-quality guard** (`autopilot.join_guard`, default `true`): an `auto` decision must also *sound* right.
+Before the mode gate the engine runs the splice engine **once** over the whole candidate plan -- every
+candidate that cleared the tiering rules enabled together, in the mode it would be enabled in -- and reads each
+candidate's predicted join. The guard only ever demotes `auto` to `review`; it never promotes, never rejects,
+and never touches an edit a human already enabled. A demoted decision's last rule is
+`join quality: <reason>`, one of:
+
+| reason | what the splice engine found |
+|---|---|
+| `speech runs up to both sides of the cut` | no silence within the analysis window before *and* after the span |
+| `the refined span was clamped to a neighbouring cut` | the refinement could not extend without erasing the keep fragment next to it |
+| `no pause at the join` | a non-filler cut whose join leaves no gap at all (`gap_source: "none"`) |
+| `the pause left at the join <n> ms exceeds gap_max_ms <m> ms` | a filler join whose leftover pause could not be trimmed back to the policy's ceiling, because the word guard or a protected region blocked the extension |
+| `join analysis unavailable (<error>)` | the analysis itself failed; the candidate goes to the human rather than being enabled unheard |
+
+Every guarded decision (demoted or not) carries `join`: the `refined` span, `gap_ms`, `gap_source`,
+`crossfade_ms` and `predicted_flags` the export is expected to produce. The key is absent on decisions made
+before the guard ran (protected, invalid, already enabled). With `splice.enabled: false` there is nothing to
+predict with: the guard is skipped and every affected decision carries the rule `join guard off`.
+
+The prediction is of *the candidate set*, not of one edit in isolation: the guard analyses every surviving
+candidate enabled together (as the spec requires), and each join is refined against its neighbours. A
+candidate can therefore be demoted because of a neighbour that the mode gate or the removal budget later
+sends to `review` itself, and the join the export finally produces can differ from the predicted one. This
+is deterministic -- the candidate set is a pure function of the plan -- but `join` on an `auto` decision is
+a prediction, not a promise.
+
 #### Error Responses
-- `400 Bad Request`: `autopilot.mode` is `off` for the profile, the profile's `autopilot`/`ai_suggest` block is
-  invalid, or `run_ai: true` without `ai_suggest.command` configured.
+- `400 Bad Request`: `autopilot.mode` is `off` for the profile, the profile's `autopilot`/`ai_suggest`/
+  `loudness` block is invalid (including a true-peak ceiling the EBU R128 s1 rule forbids), or `run_ai: true`
+  without `ai_suggest.command` configured.
 - `404 Not Found`: the part, its `plan.json`/clean audio, or (with `run_ai: true`) `transcript.json` is missing.
 - `409 Conflict`: `revision` is not the current plan revision; nothing was saved.
 - `422 Unprocessable Entity`: the tiered plan would fail `audit_plan`; `plan.json` is left byte-identical.
@@ -1120,6 +1200,16 @@ Renders the draft in the request body. Two forms:
   part are kept and older ones are deleted when a new render finishes.
 
 A preview never touches `<part>.edited.wav`, `plan.json` or `receipt.json`.
+
+| Query | Values | Default |
+|---|---|---|
+| `measure` | `true` \| `false` | `false` |
+
+`measure=true` adds the post-render join QC (scores and flags, splice rule 8).
+It is off by default because an audition is not an export: scoring decodes a
+window around every join and the preview player shows none of it. The job's
+`result.measured` says which it was. An export always measures and ignores the
+parameter.
 
 #### Request body
 
@@ -1303,6 +1393,160 @@ not rewritten).
 #### Error Responses
 - `404 Not Found`: Episode/part not found, or no clean or source audio exists yet for the part.
 - `422 Unprocessable Entity`: `buckets` is not a positive integer.
+
+---
+
+### `PUT /api/episodes/{id}/parts/{part}/editor/draft-backups`
+
+Backs the editor's current draft up into the project (`out/<episode>/parts/<part>/editor-drafts/<sha256>.json`)
+so an unsaved draft survives a reload, a crash or a change of browser. The snapshot is content-addressed: the
+returned `revision` is the sha256 of its bytes, and backing the identical draft up twice returns the same one.
+`plan.json` is never touched.
+
+#### Request body
+
+```json
+{
+  "revision": "<saved plan sha256>",
+  "items": [ /* PlanItem[] */ ],
+  "history": {
+    "past": [ [ /* PlanItem[] */ ] ],
+    "future": [ [ /* PlanItem[] */ ] ]
+  }
+}
+```
+
+`history` is optional and is the editor's undo stack: `past[-1]` is the next Undo, `future[0]` the next Redo.
+The server keeps the newest **30** `past` and **10** `future` snapshots and drops the rest -- truncation, never
+refusal, because losing the oldest undo steps is a much better outcome than losing the backup. It is stored
+*inside* the same snapshot as the items (no second file, no sidecar that could be restored on its own) and
+counts against the same 4 MB cap. A body without `history` produces a byte-identical snapshot to one written
+before this field existed.
+
+#### Response (200 OK)
+
+```json
+{ "revision": "<sha256 of the draft snapshot>" }
+```
+
+#### Error responses
+- `400 Bad Request`: `editor-drafts/` is a symbolic link.
+- `409 Conflict`: `revision` is not the saved plan's revision. The local draft is kept; nothing was written.
+- `413 Payload Too Large`: the snapshot (items **and** history) exceeds 4 MB.
+- `422 Unprocessable Entity`: duplicate edit ids, or a non-finite timestamp.
+- `507 Insufficient Storage`: the part has reached 1000 backups / 256 MB.
+
+---
+
+### `GET /api/episodes/{id}/parts/{part}/editor/history/{version}`
+
+Loads one archived version: a saved plan from `editor-history/` by default, or a draft snapshot from
+`editor-drafts/` with `?drafts=true`. `version` is the archive's sha256 and `revision` (query) must be the
+current plan revision.
+
+#### Response (200 OK)
+
+```json
+{ "items": [ /* PlanItem[] */ ], "revision": "<current plan revision>",
+  "history": { "past": [], "future": [] } }
+```
+
+`history` is present only for a draft (`drafts=true`) that was backed up with one, so restoring a draft
+restores the ability to undo the restore. It is re-validated and re-bounded on the way out, and a snapshot
+whose history cannot be read is served without it rather than refused.
+
+#### Error responses
+- `400 Bad Request`: `version` is not a 64-character hex digest.
+- `404 Not Found`: no such archived version.
+- `409 Conflict`: `revision` is stale, or the archive belongs to different source audio.
+- `422 Unprocessable Entity`: the archive is larger than 4 MB, unreadable, or fails its integrity check
+  (its content does not hash to the name it is stored under).
+
+---
+
+## Audio QC
+
+### `GET /api/episodes/{id}/parts/{part}/qc`
+
+Measures loudness, true peak, sample peak, RMS, DC offset, clipping and long silence for one part. Read-only
+and lock-free. See `docs/AUDIO-QC.md` for what each measurement does and does not prove.
+
+| Query | Values | Default |
+|---|---|---|
+| `variant` | `source` \| `edited` | `source` |
+| `min_silence_sec` | number > 0 | `3.0` |
+| `target_loudness_lufs` | number | the part's profile target, dual-mono compensated |
+| `max_true_peak_dbtp` | number | the part's profile ceiling |
+
+The default targets come from the profile named in the part's `plan.json` (falling back to `default`), resolved
+through `loudness.preset` and the EBU R128 s1 true-peak rule, and lowered by 3 LU on a mono file only when
+the profile opted into `loudness.dual_mono_compensation` (off by default). The response repeats what was used:
+
+```json
+{
+  "integrated_loudness_lufs": -15.9, "true_peak_dbtp": -1.8, "loudness_range_lu": 5.2,
+  "target_loudness_lufs": -16.0, "max_true_peak_dbtp": -1.5,
+  "loudness_preset": "podcast", "dual_mono_compensated": false,
+  "compliant": true, "warnings": [],
+  "analyzed_audio": {"variant": "source", "filename": "EP5.clean.wav", "sha256": "..."}
+}
+```
+
+Passing `target_loudness_lufs` explicitly switches compensation off: the caller has named the number it wants.
+`variant=edited` also returns `render_receipt.status` (`current` | `stale` | `unverified`).
+
+#### Error responses
+- `404 Not Found`: no audio for the part, or `variant=edited` with no export rendered.
+- `409 Conflict`: the file changed while it was being measured.
+- `422 Unprocessable Entity`: unknown `variant`, or a non-finite/non-positive setting.
+
+---
+
+### `GET /api/episodes/{id}/parts/{part}/loudness`
+
+EBU R128 loudness **over time** for the part's source or export: one `ffmpeg -af ebur128=peak=true` pass,
+parsed into a series a meter can draw. Read-only and lock-free.
+
+| Query | Values | Default |
+|---|---|---|
+| `variant` | `source` \| `edited` | `source` |
+
+#### Response (200 OK)
+
+```json
+{
+  "points": [{"t": 0.1, "m": -23.4, "s": -24.1, "i": -70.0, "tp": -6.2}],
+  "point_count": 2000, "frames": 39412, "duration_s": 3941.2,
+  "integrated": -18.9, "lra": 5.2, "true_peak": -1.8,
+  "variant": "source", "filename": "EP5.clean.wav", "sha256": "...",
+  "target_i": -16.0, "target_tp": -1.5,
+  "loudness_preset": "podcast", "dual_mono_compensated": false
+}
+```
+
+- Per point: `t` seconds, `m` momentary (400 ms), `s` short-term (3 s), `i` the running integrated value, and
+  `tp` the frame's true peak (the loudest channel). Every point value is a number a chart can plot: `-120.7`
+  is the filter's floor, i.e. "nothing measured here", not a real level.
+- `integrated`, `lra` and `true_peak` are the final figures from the filter's summary block, and are `null`
+  only when ffmpeg did not produce them.
+- `frames` is how many 100 ms lines the filter printed; `points` is those downsampled to at most **2000**,
+  keeping each bucket's *loudest* sample for `m`/`s`/`tp` so an overshoot survives the downsampling, and its
+  last sample for the cumulative `i`.
+- `target_i` / `target_tp` are the profile's delivery targets -- dual-mono compensated only if the profile
+  opted in, exactly as the QC endpoint reports them -- not `ebur128`'s own -23 LUFS reference, which is
+  deliberately not returned.
+- Cached as `out/<episode>/parts/<part>/loudness-<variant>.json`, keyed by the sha256 of the file measured: a
+  re-render invalidates it, and nothing else can. Symbolic links are refused, as in every other reader. Only
+  the *measurement* is cached: `target_i`, `target_tp`, `loudness_preset` and `dual_mono_compensated` come
+  from the profile and are re-resolved on every response, so editing the part's profile moves the target line
+  without re-measuring the audio.
+
+#### Error responses
+- `400 Bad Request`: the part audio (or its directory) is a symbolic link.
+- `404 Not Found`: no audio for the part, or `variant=edited` with no export rendered.
+- `409 Conflict`: the file changed during the pass.
+- `422 Unprocessable Entity`: unknown `variant`.
+- `500 Internal Server Error`: ffmpeg failed, or produced no measurements.
 
 ---
 

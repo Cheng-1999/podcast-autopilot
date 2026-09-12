@@ -239,8 +239,13 @@ def test_run_episode_changing_model_invalidates_transcribe_cache_only(tmp_path: 
 
 
 def test_run_report_records_loudness_before_and_after_clean(tmp_path: Path):
+    from podcast_autopilot.config import LoudnessConfig
+
     episode_yaml = _make_episode(tmp_path)
-    config = AppConfig()
+    # Mono parts: dual-mono compensation is switched off explicitly so the
+    # target asserted below stays the profile's nominal -16 LUFS rather than
+    # the compensated -19 (tests/test_loudness_presets.py covers both).
+    config = AppConfig(loudness=LoudnessConfig(dual_mono_compensation=False))
     out_dir = tmp_path / "out"
 
     report = run_mod.run_episode(
@@ -704,7 +709,10 @@ def _run_autopilot_stage(source: Path, parts_dir: Path, mode: str, force: bool =
     return run_mod.run_part(
         source=source,
         parts_dir=parts_dir,
-        config=AppConfig(autopilot=AutopilotConfig(mode=mode)),
+        # The fixture is a continuous synthetic tone: the splice-quality guard
+        # would demote its one candidate for having no pause at the join, which
+        # is not what these stage-plumbing tests are about.
+        config=AppConfig(autopilot=AutopilotConfig(mode=mode, join_guard=False)),
         profile_sha="profile-sha",
         model_size="small",
         skip=set(AUTOPILOT_SKIP),
@@ -738,7 +746,7 @@ def test_episode_autopilot_uses_selected_profiles_archive(tmp_path, monkeypatch)
             ],
         }]}), encoding="utf-8")
     run_mod.run_episode(
-        episode, AppConfig(autopilot=AutopilotConfig(mode="full")),
+        episode, AppConfig(autopilot=AutopilotConfig(mode="full", join_guard=False)),
         profile_name="broadcast", profile_config_path=None, model_size="small",
         out_dir=tmp_path / "out", skip=sorted(AUTOPILOT_SKIP | {"assemble"}),
     )

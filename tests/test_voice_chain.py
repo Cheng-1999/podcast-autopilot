@@ -1,7 +1,7 @@
 from pathlib import Path
 import pytest
 
-from podcast_autopilot.config import AppConfig, VoiceChainConfig, load_config
+from podcast_autopilot.config import AppConfig, LoudnessConfig, VoiceChainConfig, load_config
 from podcast_autopilot.ffmpeg import generate_synthetic_audio
 from podcast_autopilot.voice_chain import build_filtergraph, clean_audio
 
@@ -48,7 +48,11 @@ def test_filtergraph_contains_tunable_cleanup_chain():
 def test_afftdn_fallback_produces_loudness_and_receipt(tmp_path: Path):
     source = tmp_path / "synthetic.wav"
     generate_synthetic_audio(source, duration=30)
-    config = AppConfig(voice_chain=VoiceChainConfig(denoise_engine="afftdn"))
+    # A mono fixture: dual-mono compensation is switched off explicitly so the
+    # assertion below stays the -16 LUFS one it has always been, rather than
+    # being loosened to cover both targets.
+    config = AppConfig(voice_chain=VoiceChainConfig(denoise_engine="afftdn"),
+                       loudness=LoudnessConfig(dual_mono_compensation=False))
     output, receipt = clean_audio(source, tmp_path / "out", config)
     assert output.is_file()
     data = __import__("json").loads(receipt.read_text(encoding="utf-8"))
@@ -87,7 +91,8 @@ def test_quiet_take_with_full_scale_transient_hits_targets(tmp_path: Path):
         "[quiet][bump]amix=inputs=2:duration=first:normalize=0[out]",
         "-map", "[out]", "-ar", "44100", "-ac", "1", "-c:a", "pcm_f32le", str(source),
     ])
-    config = AppConfig(voice_chain=VoiceChainConfig(denoise_engine="off"))
+    config = AppConfig(voice_chain=VoiceChainConfig(denoise_engine="off"),
+                       loudness=LoudnessConfig(dual_mono_compensation=False))
     output, receipt = clean_audio(source, tmp_path / "out", config)
     data = __import__("json").loads(receipt.read_text(encoding="utf-8"))
     assert -40 <= float(data["input_loudness"]["input_i"]) <= -30

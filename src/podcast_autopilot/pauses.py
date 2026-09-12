@@ -7,9 +7,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .audit import audit_plan, sha256_of_file
-from .config import AppConfig, PauseConfig, relative_level_offset
+from .config import (
+    AppConfig,
+    LoudnessConfig,
+    PauseConfig,
+    effective_loudness_target_i,
+    part_loudness_targets,
+    relative_level_offset,
+)
 from .ffmpeg import run_ffmpeg, run_ffprobe_json
-from .plan import EditPlan, PlanItem, ProfileInfo, SourceInfo, SCHEMA_ID, save_plan
+from .plan import EditPlan, PlanItem, ProfileInfo, RenderSettings, SourceInfo, SCHEMA_ID, save_plan
 from .probe import probe_audio, probe_audio_format
 
 _TIMESTAMP = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)"
@@ -147,8 +154,23 @@ def build_pause_plan(
     predicted = duration - sum(item.end-item.start for item in items)
     if items:
         predicted -= crossfade * len(items)  # complement yields one join per cut
+    # The plan carries the delivery targets its profile resolved (preset, true
+    # peak rule, dual-mono compensation for a mono source), so every later
+    # reader -- the editor, the QC tab, a render from a saved plan -- sees the
+    # same pair of numbers `clean` rendered this part to. That is the voice
+    # chain's pair, which a profile may point somewhere other than the episode
+    # master; quoting the top-level pair here would report the part off-target
+    # by the size of that override.
+    loudness_policy = config.loudness or LoudnessConfig()
+    part_target_i, part_target_tp = part_loudness_targets(config)
+    render_target_i, _compensated = effective_loudness_target_i(
+        part_target_i, channels=channels,
+        dual_mono_compensation=loudness_policy.dual_mono_compensation,
+    )
     plan = EditPlan(schema=SCHEMA_ID, created=datetime.now(timezone.utc).isoformat(), source=source,
-                    profile=profile, items=items, predicted_duration=max(0.0, predicted))
+                    profile=profile, items=items, predicted_duration=max(0.0, predicted),
+                    render=RenderSettings(loudness_target_i=render_target_i,
+                                          loudness_target_tp=part_target_tp))
     result = audit_plan(plan, audio_path)
     if not result.ok:
         raise ValueError("pause plan failed audit: " + "; ".join(result.errors))
