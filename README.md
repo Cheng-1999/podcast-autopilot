@@ -152,6 +152,29 @@ profile 的 `autopilot:` 區塊（`profiles/default.example.yaml` 有註解範�
 門檻：`filler_min_probability`（預設 0.85）、`repeat_min_similarity`（0.85）、
 `ai_max_cut_s`（20 秒，更長的 AI 剪輯一律進 queue）、`ai_require_unanimous`（true）。
 
+接點品質守衛（`autopilot.join_guard`，預設 `true`）：`auto` 不只要合規，還要好聽。在 mode
+gate 之前，引擎把通過前面規則的候選**全部一起啟用**，用 splice engine 跑**一次**分析，
+讀每個候選預測出來的接點；出現下面任一種情況就降級成 `review`，最後一條規則寫成
+`join quality: <原因>`：
+
+| 原因 | splice engine 看到的狀況 |
+|---|---|
+| `speech runs up to both sides of the cut` | 這一段的前後分析窗裡都找不到靜音，等於剪在句子中間 |
+| `the refined span was clamped to a neighbouring cut` | 修飾被相鄰的剪輯夾住，再延伸就會吃掉中間的保留片段 |
+| `no pause at the join` | 非 filler 的剪輯接起來完全沒有間隔（`gap_source: "none"`） |
+| `the pause left at the join <n> ms exceeds gap_max_ms <m> ms` | filler 接點剩下的停頓被逐字稿字邊界守衛或 protect 區段擋住修不掉，超過 `gap_max_ms` |
+| `join analysis unavailable (<錯誤>)` | 分析本身失敗；候選交給人工，而不是沒聽過就啟用 |
+
+guard 只會降級（`auto` → `review`），不會升級、不會改判 `rejected`，也不碰人類已經啟用的
+項目。每個被 guard 看過的決定都帶一個 `join` 摘要：`refined`、`gap_ms`、`gap_source`、
+`crossfade_ms`、`predicted_flags`；guard 沒看到的決定（protect、無效、已啟用）沒有這個欄位。
+`splice.enabled: false` 時沒有東西可以預測，guard 跳過，受影響的決定寫上 `join guard off`。
+
+這是對**整個候選集合**的預測，不是對單一剪輯的保證：所有存活候選是一起分析的，每個接點都
+對著鄰居修飾，所以某個候選可能因為一個之後才被 mode gate 或移除上限降級的鄰居而被降級，
+匯出時真正產生的接點也可能和預測不同。結果是確定性的（候選集合是 plan 的純函數），但
+`auto` 決定上的 `join` 是預測，不是承諾。
+
 ```powershell
 python -m podcast_autopilot autopilot examples\episode.example.yaml
 python -m podcast_autopilot autopilot examples\episode.example.yaml --part part-1 --ai
@@ -163,7 +186,9 @@ pipeline 裡呼叫任何 CLI。每個 part 印一行 JSON 摘要，任何 part �
 
 編輯器（Audio editor 右側 **Queue** 分頁）：按 `Run autopilot` 重跑政策，逐項
 `Accept`（寫進 draft，可以 Undo）或 `Skip`（只記在這個瀏覽器的 `sessionStorage`，
-不動 plan），最後按 `Save` 才會寫回 `plan.json`。沒有 Save 就不會影響輸出。
+不動 plan），最後按 `Save` 才會寫回 `plan.json`。沒有 Save 就不會影響輸出。每列展開的
+規則區塊裡，若這個候選被 guard 看過，會多一行預測接點（修飾後的範圍、gap 與它的來源、
+crossfade、預期的 flags）；那是渲染前的預測而不是量測，所以不帶分數。
 
 安全邊界：啟用中的 `protect` 區段永遠不會被剪；每個候選都要通過 `audit_plan`，
 過不了就 `rejected`；總剪除比例受 `pauses.max_removed_fraction` 限制，超過就降級
@@ -350,6 +375,38 @@ render**。取消是真的停下來：ffmpeg 行程樹會被砍掉、半成品�
 它只和同一集的 `run`／`clips` 互斥，而且同一個 part 一次只能有一個渲染工作（否則回
 409，訊息會指出正在跑的 job id）。
 
+## 編輯器：跨 session undo、Revert 與響度圖
+
+- **Undo 跨重新載入與換瀏覽器**：記憶體裡的 undo 堆疊從 100 步提高到 200 步，而最新的
+  30 步 undo 與 10 步 redo 會跟著草稿一起存：存進這個分頁的本地復原草稿，也存進專案草稿
+  備份（放在同一份 content-addressed 快照裡，共用同一個 4 MB 上限）。按 **Restore draft**，
+  或對專案草稿備份按 **Load into draft**，會把堆疊一起帶回來，所以重新載入頁面、重啟
+  伺服器或換一個瀏覽器之後 Undo 仍然可用。還原之後的第一次 Undo 一定是還原「還原」這個
+  動作本身，後面才是上一個 session 留下的步驟。已儲存的 plan 版本不帶堆疊，載入它仍然只
+  是一次普通的可 undo 編輯。草稿加上堆疊超過大小上限時，伺服器會退回只存項目、放棄堆疊：
+  畫面上的內容才是不能弄丟的東西。代價是每份專案快照變大約一個數量級，每個 part 的備份
+  額度（1000 份／256 MB）也就消耗得快很多。
+- **逐列 Revert**：**Edits** 清單每一列多一個 **Revert**，把該列在磁碟上 plan 裡的狀態
+  （enabled、移除模式、clip gain、fade、splice 覆寫）還原回來，算一次可 undo 的變更。它
+  不會移動範圍也不會改寫 reason，因為那是關於音訊的決定，不是關於這一列的。已儲存 plan
+  裡不存在的列（手動剪輯、剛接受的 AI 建議）以及已經和儲存狀態相同的列沒有東西可還原，
+  按鈕是停用的。Revert 一樣要過 protect 檢查：會把剪輯重新啟用在啟用中的 protect 區段上
+  的還原會被擋下來。
+- **QC 分頁的 Loudness 圖**：按 **Measure loudness** 會對整個 part 另外跑一趟量測再畫出來：
+  short-term（3 秒）是主線，momentary（400 毫秒）在後面淡色，整合目標畫成一條線並帶 ±2 LU
+  的帶狀範圍，真峰值超過上限的窗在時間軸上標成紅點。圖是刻意畫平的：1 px 線條、8% 透明度
+  的格線、資料下方不填色（目標線後面的 ±2 LU 帶是唯一有底色的區塊）。它有自己的來源選單
+  （clean 過的來源檔或已儲存的匯出檔，還沒匯出時該選項停用）；掛載時不會量，跑 QC 也不會
+  順便量，因為那是另一趟 ffmpeg，量完依檔案雜湊快取，第二次按不用再跑。圖下方一排四格
+  等寬數字是整合響度、響度範圍（LRA）、最大真峰值與距離目標的差，後面接著有幾個量測窗超過
+  上限（算的是每一個窗，不是紅點數；連續超標落在同一個像素欄位時只會畫成一個紅點）。量的
+  是 clean 過的來源檔時，點圖會把播放頭移到那一秒；量的是匯出檔時不會 seek，因為匯出的
+  時間軸是來源扣掉所有已套用的剪輯，而 transport 播的是來源。輸出是 mono 且這次有做雙聲道
+  單音補償時，面板會在目標旁邊註明。
+- **狀態列的渲染工作**：預覽或匯出在跑的時候，狀態列多一列 `Rendering <part> NN%` 與
+  **Stop render**，停的就是同一個 job，所以離開 Preview 分頁也看得到、停得掉。part 名稱
+  太長會截斷，完整名稱放在那一列的 tooltip 裡。
+
 ## 剪輯清單（cut list）匯出
 
 `GET /api/episodes/{id}/parts/{part}/cutlist?format=json|edl` 從**已儲存**的 plan 產生
@@ -436,8 +493,45 @@ audit 卻切掉超過上限」的情況。
 
 ## 響度目標
 
--16 LUFS 整合響度 / -1.5 dBTP 真峰值（mono），對應 `render` 設定裡的
-`loudness_target_i` / `loudness_target_tp`。
+-16 LUFS 整合響度 / -1.5 dBTP 真峰值，對應 `render` 設定裡的
+`loudness_target_i` / `loudness_target_tp`，也就是 `loudness.preset: podcast` 的那一組數字。
+要換投遞平台或自訂目標，見下一節。
+
+## 響度預設與雙聲道單音補償
+
+profile 新增 `loudness:` 區塊。`preset` 說出這集要送去哪裡，並把兩個數字一起填好：
+
+| `loudness.preset` | 整合響度 i | 真峰值 tp | 說明 |
+|---|---|---|---|
+| `podcast` | -16 LUFS | -1.5 dBTP | **預設值**：Apple／Spotify 都安全，真峰值多留 0.5 dB 餘裕 |
+| `spotify` | -14 | -1 | Spotify／Amazon Music 正規化目標 |
+| `apple` | -16 | -1 | Apple Podcasts 建議投遞目標 |
+| `youtube` | -14 | -1 | YouTube 播放正規化目標 |
+| `ebu` | -23 | -1 | EBU R128 廣播目標 |
+| `custom` | -16 | -1.5 | 直接用 profile 裡寫的 `loudness_target_i` / `loudness_target_tp` |
+
+profile 裡明確寫出的 `loudness_target_i` / `loudness_target_tp` 一律蓋過 preset（`custom`
+就是為此存在），沒寫的才由 preset 補上，所以 `clean`、`assemble`、`plan.render` 與 QC 目標
+看到的是同一組數字。
+
+**EBU R128 s1 真峰值規則**：整合目標高於 -23 LUFS 時，真峰值上限最多 -1 dBTP；在 -24 LUFS
+或更低時最多 -2 dBTP（中間那一段不受限，R128 自己的 -23 就在那裡）。規則只會收緊：它把
+preset 的上限往下夾，而 profile 若寫了比規則更寬的上限，載入 profile 當下就會被拒絕，錯誤
+訊息會指名這條規則以及它來自哪個區塊；更嚴格的明確值永遠勝出。
+
+**雙聲道單音補償**（`loudness.dual_mono_compensation`，**預設 `false`，要自己打開**）：
+`ebur128` 量 mono 檔時當成 dual-mono，讀數比同樣素材的 stereo 高約 3 LU。打開之後，**輸出
+是 mono** 時整合目標下修 3 LU（-16 變 -19，Auphonic 的慣例），stereo 輸出永遠不補償。預設
+關掉是因為各平台量的是你交出去的那個檔案，多數節目並不需要這個補償；打開它會讓 mono 的成品
+聽起來比平台目標小聲 3 LU。`clean` 與 `assemble` 的 receipt 會記下 `loudness.preset`、
+`target_i`、`target_i_effective` 與 `dual_mono_compensated`。
+
+`GET /api/loudness/presets` 回傳整張表（`name`、`i`、`tp`、`note`）以及
+`dual_mono_compensation_lu`；Deliverables 頁面則從該集的 receipt 顯示這次實際用到的 preset。
+
+`voice_chain.loudness_target_i` / `_tp` 若有設定，就是每個 **part** 的那一組數字：`clean`、
+`plan.render`、QC 分頁與響度圖都讀它，而 `assemble` 仍然用上面那組整集目標。沒有特別理由就
+讓兩邊相等。
 
 ## 轉錄 CPU 速度（實測）
 

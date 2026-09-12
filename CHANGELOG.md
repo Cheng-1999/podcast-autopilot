@@ -3,9 +3,92 @@
 ## Unreleased — 2026-09-12
 
 Autopilot policy engine, one-screen editor workspace, the splice engine that
-makes approved cuts sound right, the AI editorial pass, and Part C: async
+makes approved cuts sound right, the AI editorial pass, Part C (async
 cancellable render jobs, mute mode, per-span tighten recovery, an honest
-benchmark and cut-list export. pytest 883, vitest 387, Playwright 8/8.
+benchmark and cut-list export) and Part D (a splice-quality guard in the
+autopilot, loudness presets with the EBU true-peak rule, cross-session undo,
+a loudness meter, decode clustering and a render row in the status bar).
+pytest 968 (1 skipped), vitest 438, Playwright 8/8.
+
+- `5e9fe26` feat(quality): an `auto` autopilot decision must now also *sound*
+  right. Before the mode gate the engine runs the splice engine **once** over
+  the whole candidate plan (every candidate that cleared the tiering rules,
+  enabled together in the mode it would be enabled in) and demotes a candidate
+  to `review` with the rule `join quality: <reason>` when the predicted join
+  cuts inside a phrase (speech on both sides), was clamped to a neighbouring
+  cut, leaves no pause at all on a non-filler cut, leaves a filler pause above
+  `gap_max_ms` that the word guard or a protected region blocked from being
+  trimmed, or could not be analysed at all. The guard only ever demotes, never
+  touches a human's own edit, and every decision it looked at carries a `join`
+  summary (`refined`, `gap_ms`, `gap_source`, `crossfade_ms`,
+  `predicted_flags`). `autopilot.join_guard: true` by default;
+  `splice.enabled: false` stamps `join guard off` instead.
+  Profiles gain `loudness.preset: podcast|spotify|apple|youtube|ebu|custom`
+  (`podcast` -16 LUFS / -1.5 dBTP by default), resolved into the one pair of
+  numbers `clean`, `assemble`, `plan.render` and the QC targets all read, with
+  explicit `loudness_target_*` values still winning; the EBU R128 s1 true-peak
+  rule (above -23 LUFS at most -1 dBTP, at or below -24 LUFS at most -2 dBTP)
+  only ever tightens and refuses a looser explicit ceiling by name;
+  `loudness.dual_mono_compensation` (**off by default, opt-in**) lowers a mono
+  output's integrated target by 3 LU, the Auphonic convention, and receipts
+  record `preset` / `target_i_effective` / `dual_mono_compensated`;
+  `GET /api/loudness/presets` publishes the table.
+  `GET .../parts/{part}/loudness?variant=source|edited` parses one
+  `ebur128=peak=true` pass into at most 2000 momentary/short-term/integrated/
+  true-peak points, cached per file sha. `splice.analyze_joins` now clusters
+  windows within 4 s into one decode (200 synthetic cuts on a 60 minute file in
+  under 40 decodes), preview jobs skip `measure_joins` unless `?measure=true`
+  (an export always measures and reports `measured`), and `probe_audio` is
+  memoized per (path, size, mtime). Draft backups accept a bounded
+  `history: {past, future}` (30 past / 10 future) inside the same
+  content-addressed snapshot. Limits: the true-peak ceiling QC compares against
+  is now the profile's ceiling rather than a hardcoded -1.0 dBTP, so a part on
+  the `podcast` preset is judged at -1.5; with dual-mono compensation switched
+  on, a newly written `plan.json` records the compensated target (-19) for a
+  mono source, where an older file recorded -16; the guard still pays a full
+  analysis pass under `autopilot.mode: review` even though every decision is
+  demoted anyway (the spec puts the guard before the mode gate); and
+  `docs/PART-D-SPEC.md:21` still describes the filler rule as "room tone
+  insertion > `gap_max_ms`", a state `analyze_joins` cannot emit, while the
+  shipped rule reads the leftover `natural` pause instead, so the spec owes a
+  one-line amendment. pytest 968 (883 before), 1 skipped: the loudness-meter
+  symlink-refusal test needs a symlink privilege this machine's account does
+  not have.
+- `a937e01` feat(editor): undo survives the session. The in-memory stack holds
+  200 steps instead of 100, and the newest 30 undo plus 10 redo steps travel
+  with the draft into both the tab-local recovery draft and the project draft
+  backup, so **Restore draft** and **Load into draft** bring the stack back
+  after a reload, a restarted server or a different browser; a draft that would
+  break the 4 MB cap is stored without its stack rather than not stored at all.
+  Every **Edits** row gains **Revert**, which restores that row's saved state
+  (enabled, mode, gain, fades, splice overrides) as one undoable change and is
+  refused when it would re-enable a cut inside protected audio. The QC tab gains
+  a **Loudness** section: short-term and momentary loudness over time on a flat
+  canvas chart with the target rule, its +/-2 LU band and red ticks for
+  true-peak overshoots, a four-cell mono stat row (integrated, LRA, max true
+  peak, delta from target) and click-to-seek; it is measured on demand only,
+  never on mount and never alongside a QC check. The status bar shows a running
+  render as `Rendering <part> NN%` with **Stop render**, so a render is visible
+  and stoppable away from the Preview tab, and the SSE stage lists gain
+  `plan-repeats`, `autopilot` and `render`. Limits: a chart measured on the
+  export does not seek, because the exported timeline is the source minus every
+  applied cut; a project snapshot now carries up to 30 past and 10 future item
+  arrays, so the per-part backup budget (1000 snapshots / 256 MB) is spent about
+  an order of magnitude faster; and no unit test asserts that `App.tsx` wires
+  `subscribeActiveRender` into the status bar, which stays covered only by the
+  Playwright queue scenario. vitest 438 (387 before), Playwright 8/8.
+- `(docs commit)` docs: `docs/PART-D-SPEC.md`, the contract both lanes were built
+  against; `docs/API.md` gains `GET /api/loudness/presets`, the loudness-meter
+  endpoint, the splice-guard reason table and the note that a guarded `join` is
+  a prediction of the *candidate set* rather than a promise about the export;
+  `docs/AUDIO-QC.md` explains which target the numbers are compared against when
+  a `voice_chain` pair overrides the delivery pair; `docs/AUDIO-EDITOR.md` gains
+  the cross-session undo, Revert, loudness-graph and status-bar render sections;
+  `profiles/default.example.yaml` documents the `loudness:` block and
+  `autopilot.join_guard`; and the Part D backend implementation report, both
+  lane reviews and both fix reports land under `ops/reports/2026-09-12-*` (the
+  frontend lane never filed an implementation report). README and
+  `docs/PRO-EDITOR-ROADMAP.md` updated to match.
 
 - `bbc5489` feat(render-jobs): preview and export are cancellable background
   jobs (`kind: "render"`). `POST .../editor/preview` with `Prefer:
