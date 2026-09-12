@@ -19,6 +19,14 @@ export interface UnitMark {
   itemId: string | null;
 }
 
+/** One occurrence of the search query: the units it covers and the time span
+ * they span, which is what the playhead and the selection move to. */
+export interface TranscriptHit {
+  units: number[];
+  start: number;
+  end: number;
+}
+
 const PROPOSAL_KINDS = ["cut", "filler", "repeat"];
 /** `plan-pauses` writes this prefix; such a cut only shortens silence between
  * words, so it never means the words around it are gone. */
@@ -108,6 +116,55 @@ export function markFor(start: number, end: number, items: PlanItem[]): UnitMark
   return { className: "", itemId: null };
 }
 
+/** Every occurrence of the query, in time order. The needle is matched against
+ * the segment's own text rather than one token at a time, so a match that runs
+ * across two Whisper tokens (" care" + "er" = " career") is still one hit; the
+ * units it covers are the ones whose characters fall inside it. Case
+ * insensitive, and a plain substring for Chinese, which has no word breaks. */
+export function findHits(segments: TranscriptSegment[], query: string): TranscriptHit[] {
+  const needle = query.trim().toLowerCase();
+  const hits: TranscriptHit[] = [];
+  if (!needle) return hits;
+  let base = 0;
+  for (const segment of segments) {
+    const units = segmentUnits(segment);
+    // Character range of each unit inside the segment text: unit texts
+    // concatenate back to it exactly, separators included.
+    const spans: Array<{ from: number; to: number }> = [];
+    let cursor = 0;
+    for (const unit of units) { spans.push({ from: cursor, to: cursor + unit.text.length }); cursor += unit.text.length; }
+    const haystack = segment.text.toLowerCase();
+    for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length)) {
+      const stop = at + needle.length;
+      const covered: number[] = [];
+      spans.forEach((span, position) => { if (span.from < stop && span.to > at) covered.push(position); });
+      if (!covered.length) continue;
+      hits.push({
+        units: covered.map(position => base + position),
+        start: units[covered[0]].start,
+        end: units[covered[covered.length - 1]].end,
+      });
+    }
+    base += units.length;
+  }
+  return hits;
+}
+
+/** Unit index -> index of the hit covering it, for decorating the words. */
+export function hitIndexByUnit(hits: TranscriptHit[]): Map<number, number> {
+  const map = new Map<number, number>();
+  hits.forEach((hit, at) => { for (const unit of hit.units) map.set(unit, at); });
+  return map;
+}
+
+/** Where a fresh query starts: the first hit at or after the playhead, so
+ * searching runs forward from where you are, wrapping to the top when every
+ * hit is behind it. */
+export function hitAfter(hits: TranscriptHit[], time: number): number {
+  const at = hits.findIndex(hit => hit.start >= time);
+  return at >= 0 ? at : 0;
+}
+
 /** Selection spanning two units in either drag direction. */
 export function rangeBetween(units: TranscriptUnit[], from: number, to: number): Selection | null {
   const a = units[Math.min(from, to)], b = units[Math.max(from, to)];
@@ -148,11 +205,9 @@ export function EditorTranscript({ segments, items, currentTime, disabled, viewS
   const programmatic = useRef(false);
 
   const units = useMemo(() => flattenUnits(segments), [segments]);
-  const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    if (!needle) return segments;
-    return segments.filter(segment => segment.text.toLowerCase().includes(needle));
-  }, [segments, query]);
+  const hits = useMemo(() => findHits(segments, query), [segments, query]);
+  const hitOfUnit = useMemo(() => hitIndexByUnit(hits), [hits]);
+  const [cursor, setCursor] = useState(0);
   const marks = useMemo(() => units.map(unit => markFor(unit.start, unit.end, items)), [units, items]);
   const keepClasses = useMemo(() => keepMarks(units, keeps ?? []), [units, keeps]);
   const boundaries = useMemo(() => structureBoundaries(segments, structure ?? []), [segments, structure]);
@@ -186,6 +241,39 @@ export function EditorTranscript({ segments, items, currentTime, disabled, viewS
     element.scrollIntoView?.({ block: "nearest" });
   }, [viewMoveId]);
 
+  // Search is navigation, not a filter: the whole transcript stays on screen
+  // and the current hit pulls the pane, the playhead and the selection to it.
+  // Reassigned every render so the query effect below always calls the latest
+  // hits and callbacks while staying keyed to the query alone.
+  const jump = useRef((_index: number) => {});
+  jump.current = (index: number) => {
+    const hit = hits[index];
+    if (!hit) return;
+    setCursor(index);
+    const element = body.current?.querySelector<HTMLElement>(`[data-unit="${hit.units[0]}"]`);
+    // This scroll is ours, so it must not start the three second window that
+    // keeps the playhead from stealing the view after a manual scroll.
+    if (element) { programmatic.current = true; element.scrollIntoView?.({ block: "nearest" }); }
+    onSeek(hit.start);
+    onSelect({ start: hit.start, end: hit.end });
+    onSelectItem(null);
+  };
+  const playhead = useRef(currentTime);
+  playhead.current = currentTime;
+  // Keyed to the query and the transcript length, never to the hit array
+  // identity: an identity that changes every render would re-seek every render.
+  const queryKey = `${query.trim().toLowerCase()} ${units.length}`;
+  useEffect(() => {
+    if (!hits.length) { setCursor(0); return; }
+    jump.current(hitAfter(hits, playhead.current));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queryKey]);
+
+  function step(delta: number) {
+    if (!hits.length) return;
+    jump.current((cursor + delta + hits.length) % hits.length);
+  }
+
   useEffect(() => {
     const stop = () => { dragging.current = false; };
     window.addEventListener("pointerup", stop);
@@ -205,8 +293,25 @@ export function EditorTranscript({ segments, items, currentTime, disabled, viewS
   return <div className="editor-transcript-pane">
     <div className="tx-head">
       <span className="label-caps">{t("transcript.heading")}</span>
-      <input type="text" className="dense-input" aria-label={t("transcript.search")} placeholder={t("transcript.search")}
-        value={query} onChange={event => setQuery(event.target.value)} />
+      <div className="tx-search">
+        <input type="text" className="dense-input" aria-label={t("transcript.search")} placeholder={t("transcript.search")}
+          value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+            // Enter walks the hits the way a browser find bar does; Escape
+            // gives the words back without touching the plan.
+            if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); step(event.shiftKey ? -1 : 1); }
+            else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setQuery(""); }
+          }} />
+        <span className="tx-count mono" role="status"
+          aria-label={t("transcript.matchCount", { current: hits.length ? cursor + 1 : 0, total: hits.length })}>
+          {hits.length ? cursor + 1 : 0} / {hits.length}
+        </span>
+        <button type="button" className="dense-btn tx-step" aria-label={t("transcript.previous")}
+          disabled={!hits.length} onClick={() => step(-1)}>‹</button>
+        <button type="button" className="dense-btn tx-step" aria-label={t("transcript.next")}
+          disabled={!hits.length} onClick={() => step(1)}>›</button>
+        {query !== "" && <button type="button" className="dense-btn tx-step" aria-label={t("transcript.clear")}
+          onClick={() => setQuery("")}>×</button>}
+      </div>
     </div>
     <div className="tx-body" ref={body} onScroll={() => {
       if (programmatic.current) { programmatic.current = false; return; }
@@ -217,7 +322,7 @@ export function EditorTranscript({ segments, items, currentTime, disabled, viewS
       const index = target ? Number(target.getAttribute("data-unit")) : NaN;
       if (Number.isInteger(index)) pick(index, true);
     }}>
-      {filtered.map(segment => {
+      {segments.map(segment => {
         const base = offsets.get(segment.id) ?? 0;
         return <Fragment key={segment.id}>
         {(boundaries.get(segment.id) ?? []).map(section => <p className="tx-structure" key={`structure-${section.start}`}>
@@ -233,8 +338,10 @@ export function EditorTranscript({ segments, items, currentTime, disabled, viewS
             // separator inside the token (" career"), and Chinese has none at
             // all. `.tx-seg` preserves those spaces with `white-space: pre-wrap`.
             const keepClass = keepClasses[index] ?? "";
+            const hit = hitOfUnit.get(index);
+            const hitClass = hit === undefined ? "" : hit === cursor ? " tx-hit tx-hit-current" : " tx-hit";
             return <span key={index} data-unit={index} ref={active ? activeRef : undefined}
-              className={`tx-word${mark.className ? ` ${mark.className}` : ""}${keepClass ? ` ${keepClass}` : ""}${active ? " tx-active" : ""}`}
+              className={`tx-word${mark.className ? ` ${mark.className}` : ""}${keepClass ? ` ${keepClass}` : ""}${active ? " tx-active" : ""}${hitClass}`}
               role="button" tabIndex={disabled ? -1 : 0}
               onPointerDown={event => {
                 if (disabled) return;
@@ -254,7 +361,6 @@ export function EditorTranscript({ segments, items, currentTime, disabled, viewS
         </p>
         </Fragment>;
       })}
-      {filtered.length === 0 && <p className="tx-empty">{t("transcript.noResults")}</p>}
     </div>
   </div>;
 }

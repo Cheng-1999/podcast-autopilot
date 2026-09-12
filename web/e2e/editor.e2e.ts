@@ -740,6 +740,31 @@ test("the transcript, the window and the marks all follow the same timeline", as
   await expect(position).toHaveValue("0");
   const source = page.locator(".editor-transport audio");
   await expect.poll(() => source.evaluate((audio: HTMLAudioElement) => audio.readyState)).toBeGreaterThan(0);
+
+  // Search navigates, it does not filter: the whole transcript stays on screen
+  // and the counter walks the hits. "th" occurs twice, in "The" (29 s) and in
+  // "thing" (40.6 s), and each jump takes the window and the selection with it.
+  const box = page.locator(".editor-transcript-pane .tx-head input");
+  const counter = page.locator(".tx-count");
+  await box.fill("th");
+  await expect(counter).toHaveText("1 / 2");
+  await expect(lines).toHaveCount(3);
+  await expect(page.locator(".tx-hit")).toHaveCount(2);
+  await expect(page.locator(".tx-hit-current")).toHaveText("The");
+  expect(Number(await page.getByLabel("Start (seconds)").inputValue())).toBeCloseTo(29, 2);
+  await page.getByRole("button", { name: "Next match", exact: true }).click();
+  await expect(counter).toHaveText("2 / 2");
+  await expect(page.locator(".tx-hit-current")).toHaveText("thing");
+  expect(Number(await page.getByLabel("Start (seconds)").inputValue())).toBeCloseTo(40.6, 2);
+  expect(Number(await position.inputValue())).toBeCloseTo(35.6, 2);
+  await box.press("Escape");
+  await expect(counter).toHaveText("0 / 0");
+  await expect(page.locator(".tx-hit")).toHaveCount(0);
+  // Back to the top of the timeline, so the click below still starts far
+  // outside the window it has to move.
+  await lines.first().locator(".tx-word").first().click();
+  await expect(position).toHaveValue("0");
+
   await lines.nth(2).locator(".tx-word").nth(1).click();
   expect(Number(await page.getByLabel("Start (seconds)").inputValue())).toBeCloseTo(40, 2);
   await expect(position).toHaveValue("35");

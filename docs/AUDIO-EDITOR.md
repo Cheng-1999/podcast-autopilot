@@ -223,7 +223,13 @@ segment is one span and everything below still works at segment resolution.
   the window edge, and moving the window yourself (minimap, Previous/Next
   window, Timeline position, Zoom to selection) scrolls the transcript to the
   window start and stops playback from stealing the view for three seconds.
-- The search box filters segments; it does not change the plan.
+- The search box navigates, it does not filter: the whole transcript stays on
+  screen, every occurrence is highlighted (`.tx-hit`, the current one
+  `.tx-hit-current`), the counter reads `3 / 17`, and Next/Previous, Enter and
+  Shift+Enter cycle through the hits, each jump scrolling the pane and moving
+  the playhead, the window and the selection to that occurrence. A new query
+  starts at the first hit after the playhead; Escape clears it. Nothing here
+  changes the plan.
 
 ## Editing walkthrough
 

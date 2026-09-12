@@ -3,7 +3,7 @@ import { act, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PlanItem, TranscriptSegment } from "../src/api/types";
-import { EditorTranscript, coversUnit, flattenUnits, keepMarks, markFor, rangeBetween, segmentUnits, structureBoundaries } from "../src/editor/EditorTranscript";
+import { EditorTranscript, coversUnit, findHits, flattenUnits, hitAfter, hitIndexByUnit, keepMarks, markFor, rangeBetween, segmentUnits, structureBoundaries } from "../src/editor/EditorTranscript";
 
 vi.mock("../src/i18n", () => ({
   useLocale: () => ({ locale: "en", t: (key: string) => key }),
@@ -41,6 +41,29 @@ function render(node: ReactElement) {
 
 function words() {
   return [...container.querySelectorAll<HTMLSpanElement>("[data-unit]")];
+}
+
+function search() {
+  return container.querySelector<HTMLInputElement>(".tx-head input")!;
+}
+
+/** Type into the search box the way React reads it: the native value setter,
+ * then the input event its onChange listens for. */
+function type(value: string) {
+  const box = search();
+  act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(box, value);
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  return box;
+}
+
+function counter() {
+  return container.querySelector(".tx-count")!.textContent;
+}
+
+function navButton(label: string) {
+  return container.querySelector<HTMLButtonElement>(`.tx-step[aria-label="${label}"]`)!;
 }
 
 function fire(element: Element, type: string, init: MouseEventInit = {}) {
@@ -184,26 +207,98 @@ describe("EditorTranscript", () => {
     expect(selectItem).toHaveBeenLastCalledWith(null);
   });
 
-  it("keeps the global word index while a search filters the transcript", () => {
+  it("keeps the whole transcript on screen while a search marks its hits", () => {
     const seek = vi.fn(), select = vi.fn(), selectItem = vi.fn();
     render(<EditorTranscript segments={segments} items={items} currentTime={0} disabled={false}
       onSeek={seek} onSelect={select} onSelectItem={selectItem} />);
-    const search = container.querySelector("input")!;
-    act(() => {
-      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(search, "second");
-      search.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    const visible = words();
-    expect(visible).toHaveLength(4);
-    // The first visible word is unit 4 ("um"), not unit 0: its time and its
-    // mark both come from the second segment.
-    fire(visible[0], "pointerdown");
-    expect(select).toHaveBeenLastCalledWith({ start: 3, end: 3.4 });
-    expect(selectItem).toHaveBeenLastCalledWith("filler-1");
-    expect(visible[0].className).toContain("tx-proposal");
-    fire(visible[2], "pointerdown");
-    expect(select).toHaveBeenLastCalledWith({ start: 3.8, end: 4.6 });
-    expect(seek).toHaveBeenLastCalledWith(3.8);
+    type("th");
+    // Nothing is hidden: every word of both segments is still printed, and the
+    // two hits ("this", "the") are the only decorated ones.
+    expect(words()).toHaveLength(8);
+    expect([...container.querySelectorAll(".tx-seg")].map(line =>
+      [...line.querySelectorAll(".tx-word")].map(word => word.textContent).join(""),
+    )).toEqual(segments.map(segment => segmentUnits(segment).map(unit => unit.text).join("")));
+    expect(container.querySelectorAll(".tx-hit")).toHaveLength(2);
+    expect([...container.querySelectorAll(".tx-hit")].map(word => word.textContent)).toEqual(["this", "the"]);
+    expect(container.querySelectorAll(".tx-hit-current")).toHaveLength(1);
+    expect(container.querySelector(".tx-hit-current")!.textContent).toBe("this");
+    // Words keep their own index and mark: unit 4 is still the filler proposal.
+    expect(words()[4].className).toContain("tx-proposal");
+  });
+
+  it("counts the hits and walks them with the buttons, wrapping at the ends", () => {
+    const seek = vi.fn(), select = vi.fn(), selectItem = vi.fn();
+    render(<EditorTranscript segments={segments} items={items} currentTime={0} disabled={false}
+      onSeek={seek} onSelect={select} onSelectItem={selectItem} />);
+    expect(counter()).toBe("0 / 0");
+    type("th");
+    expect(counter()).toBe("1 / 2");
+    // A fresh query jumps to its first hit: playhead, selection and inspector
+    // all move to the words it covers.
+    expect(seek).toHaveBeenLastCalledWith(1.8);
+    expect(select).toHaveBeenLastCalledWith({ start: 1.8, end: 3 });
+    expect(selectItem).toHaveBeenLastCalledWith(null);
+    act(() => { navButton("transcript.next").click(); });
+    expect(counter()).toBe("2 / 2");
+    expect(seek).toHaveBeenLastCalledWith(3.4);
+    expect(select).toHaveBeenLastCalledWith({ start: 3.4, end: 3.8 });
+    expect(container.querySelector(".tx-hit-current")!.textContent).toBe("the");
+    act(() => { navButton("transcript.next").click(); });
+    expect(counter()).toBe("1 / 2");
+    expect(seek).toHaveBeenLastCalledWith(1.8);
+    act(() => { navButton("transcript.previous").click(); });
+    expect(counter()).toBe("2 / 2");
+    expect(seek).toHaveBeenLastCalledWith(3.4);
+  });
+
+  it("walks the hits from the keyboard: Enter forward, Shift+Enter back", () => {
+    const seek = vi.fn();
+    render(<EditorTranscript segments={segments} items={items} currentTime={0} disabled={false}
+      onSeek={seek} onSelect={() => {}} onSelectItem={() => {}} />);
+    const box = type("th");
+    expect(counter()).toBe("1 / 2");
+    key(box, "Enter");
+    expect(counter()).toBe("2 / 2");
+    expect(seek).toHaveBeenLastCalledWith(3.4);
+    key(box, "Enter", { shiftKey: true });
+    expect(counter()).toBe("1 / 2");
+    expect(seek).toHaveBeenLastCalledWith(1.8);
+    // Shift+Enter at the first hit wraps back to the last one.
+    key(box, "Enter", { shiftKey: true });
+    expect(counter()).toBe("2 / 2");
+  });
+
+  it("starts a new query at the first hit after the playhead", () => {
+    const seek = vi.fn();
+    // The playhead sits at 2 s, past "this" (1.8) and before "the" (3.4).
+    render(<EditorTranscript segments={segments} items={items} currentTime={2} disabled={false}
+      onSeek={seek} onSelect={() => {}} onSelectItem={() => {}} />);
+    type("th");
+    expect(counter()).toBe("2 / 2");
+    expect(seek).toHaveBeenLastCalledWith(3.4);
+    expect(hitAfter(findHits(segments, "th"), 2)).toBe(1);
+    // Every hit behind the playhead wraps to the first one.
+    expect(hitAfter(findHits(segments, "th"), 59)).toBe(0);
+    expect(hitAfter([], 0)).toBe(0);
+  });
+
+  it("disables the navigation when nothing matches, and Escape clears the query", () => {
+    const seek = vi.fn();
+    render(<EditorTranscript segments={segments} items={items} currentTime={0} disabled={false}
+      onSeek={seek} onSelect={() => {}} onSelectItem={() => {}} />);
+    const box = type("nothing here matches");
+    expect(counter()).toBe("0 / 0");
+    expect(navButton("transcript.next").disabled).toBe(true);
+    expect(navButton("transcript.previous").disabled).toBe(true);
+    expect(container.querySelectorAll(".tx-hit")).toHaveLength(0);
+    // A dead query moves nothing, and Enter on it is a no-op.
+    key(box, "Enter");
+    expect(seek).not.toHaveBeenCalled();
+    expect(words()).toHaveLength(8);
+    key(box, "Escape");
+    expect(search().value).toBe("");
+    expect(counter()).toBe("0 / 0");
+    expect(container.querySelectorAll(".tx-hit")).toHaveLength(0);
   });
 
   it("selects and extends word ranges from the keyboard", () => {
@@ -237,19 +332,18 @@ describe("EditorTranscript", () => {
     expect(select).toHaveBeenLastCalledWith({ start: 0.5, end: 4.6 });
   });
 
-  it("filters segments by the search box and ignores pointer input while disabled", () => {
+  it("ignores pointer input while disabled, and still searches the words", () => {
     const select = vi.fn();
     render(<EditorTranscript segments={segments} items={items} currentTime={0} disabled={true}
       onSeek={() => {}} onSelect={select} onSelectItem={() => {}} />);
     fire(words()[0], "pointerdown");
-    expect(select).not.toHaveBeenCalled();
-    const search = container.querySelector("input")!;
-    act(() => {
-      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(search, "second");
-      search.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    expect(container.querySelectorAll(".tx-seg")).toHaveLength(1);
-    expect(words()).toHaveLength(4);
+    expect(select).toHaveBeenCalledTimes(0);
+    type("second");
+    // Reading is never disabled: both lines stay, and the one hit is marked.
+    expect(container.querySelectorAll(".tx-seg")).toHaveLength(2);
+    expect(words()).toHaveLength(8);
+    expect(counter()).toBe("1 / 1");
+    expect(container.querySelector(".tx-hit-current")!.textContent).toBe("second");
   });
 });
 
@@ -281,12 +375,43 @@ const english: TranscriptSegment = {
   ],
 };
 
+describe("transcript search hits", () => {
+  it("finds every occurrence in time order, across word tokens and without spaces", () => {
+    // Whisper splits " career" into " care" + "er": the needle is matched
+    // against the segment text, so the hit still covers both tokens.
+    expect(findHits([english], "career")).toEqual([{ units: [3, 4], start: 0.9, end: 1.4 }]);
+    // Case insensitive, and Chinese matches as a plain substring.
+    expect(findHits([english], "SALES")).toEqual([{ units: [0], start: 0, end: 0.5 }]);
+    expect(findHits([chinese], "\u4eca\u5929\u6211\u5011")).toEqual([{ units: [3, 4], start: 1.9, end: 2.5 }]);
+    expect(findHits([chinese, english], "e")).toEqual([
+      { units: [8], start: 0, end: 0.5 }, { units: [11], start: 0.9, end: 1.2 },
+      { units: [12], start: 1.2, end: 1.4 }, { units: [14], start: 1.8, end: 2.4 },
+    ]);
+    expect(findHits([english], "")).toEqual([]);
+    expect(findHits([english], "   ")).toEqual([]);
+    expect(findHits([english], "nothing")).toEqual([]);
+  });
+
+  it("matches a whole segment when the transcript carries no word timings", () => {
+    const plain = { id: 3, start: 2, end: 8, text: "no timings here" };
+    expect(findHits([plain], "timings")).toEqual([{ units: [0], start: 2, end: 8 }]);
+    expect(hitIndexByUnit(findHits([chinese, english], "e"))).toEqual(new Map([[8, 0], [11, 1], [12, 2], [14, 3]]));
+  });
+});
+
 describe("transcript text and edit coverage", () => {
   it("prints every word exactly as transcribed, adding no separators of its own", () => {
     for (const segment of [chinese, english])
       expect(segmentUnits(segment).map(unit => unit.text).join("")).toBe(segment.text);
     render(<EditorTranscript segments={[chinese, english]} items={[]} currentTime={0} disabled={false}
       onSeek={() => {}} onSelect={() => {}} onSelectItem={() => {}} />);
+    expect([...container.querySelectorAll(".tx-seg")].map(line =>
+      [...line.querySelectorAll(".tx-word")].map(word => word.textContent).join(""),
+    )).toEqual([chinese.text, english.text]);
+    // A search navigates, it never filters: with a query live the lines still
+    // read back word for word.
+    type("career");
+    expect(counter()).toBe("1 / 1");
     expect([...container.querySelectorAll(".tx-seg")].map(line =>
       [...line.querySelectorAll(".tx-word")].map(word => word.textContent).join(""),
     )).toEqual([chinese.text, english.text]);
