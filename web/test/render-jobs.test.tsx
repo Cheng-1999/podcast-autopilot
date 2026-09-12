@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as client from "../src/api/client";
 import type { JobEventPayload, JobStateResponse } from "../src/api/types";
 import { cutlistUrl, startExportJob, startPreviewJob, useRenderJob, type RenderJobHandle } from "../src/editor/renderJobs";
+import { clearActiveRender, getActiveRender, setActiveRender } from "../src/api/activeRender";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -92,6 +93,78 @@ describe("useRenderJob", () => {
     // A finished job stops costing anything: the stream is closed, the poll
     // timer with it.
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("publishes the live render to the status bar and retires it when it ends", async () => {
+    const fetchJob = vi.spyOn(client, "fetchJob").mockResolvedValue(jobState({ status: "running" }));
+    await mount();
+    expect(getActiveRender()).toBeNull();
+    await act(async () => { handle.start("job-1", "preview", "voice"); });
+    await settle();
+    expect(getActiveRender()).toMatchObject({ jobId: "job-1", part: "voice", mode: "preview", progress: null });
+
+    emit({ seq: 1, event: "progress", stage: "render", part: "voice", progress: 0.42 });
+    await settle();
+    expect(getActiveRender()?.progress).toBeCloseTo(0.42);
+
+    // The status bar's Stop is the editor's Cancel: the same job, ended once.
+    const cancel = vi.spyOn(client, "cancelJob").mockResolvedValue(jobState({ status: "cancelled" }));
+    await act(async () => { getActiveRender()!.cancel(); });
+    await settle();
+    expect(cancel).toHaveBeenCalledWith("job-1");
+    expect(getActiveRender()).toBeNull();
+
+    // A finished render leaves no row behind either.
+    fetchJob.mockResolvedValue(jobState({ id: "job-2", status: "running" }));
+    await act(async () => { handle.start("job-2", "export", "intro"); });
+    await settle();
+    expect(getActiveRender()).toMatchObject({ jobId: "job-2", part: "intro", mode: "export" });
+    fetchJob.mockResolvedValue(jobState({ id: "job-2", status: "done", result: { ...doneResult, mode: "export" } }));
+    emit({ seq: 2, event: "job_finished" });
+    await settle();
+    expect(getActiveRender()).toBeNull();
+  });
+
+  it("clears the status-bar row when the editor unmounts mid-render", async () => {
+    vi.spyOn(client, "fetchJob").mockResolvedValue(jobState({ status: "running" }));
+    await mount();
+    await act(async () => { handle.start("job-1", "preview", "voice"); });
+    await settle();
+    expect(getActiveRender()).not.toBeNull();
+    act(() => root.unmount());
+    expect(getActiveRender()).toBeNull();
+    container.remove();
+    // The afterEach unmount must not double-unmount this root.
+    root = undefined as unknown as ReturnType<typeof createRoot>;
+  });
+
+  // Finding 8: an idle hook used to clear whichever render was published,
+  // because a reset drops the job id before the effect runs. It now retires
+  // the id it published and nothing else -- and still retires its own row
+  // when a refused cancel resets it mid-render.
+  it("retires only the render it published", async () => {
+    vi.spyOn(client, "fetchJob").mockResolvedValue(jobState({ status: "running" }));
+    await mount();
+
+    // An idle hook: another publisher's row survives its effects.
+    const foreign = { jobId: "job-elsewhere", part: "outro", mode: "export" as const, progress: 0.5, cancel: vi.fn() };
+    setActiveRender(foreign);
+    await settle();
+    expect(getActiveRender()).toMatchObject({ jobId: "job-elsewhere" });
+    act(() => root.unmount());
+    expect(getActiveRender()).toMatchObject({ jobId: "job-elsewhere" });
+    container.remove();
+    root = undefined as unknown as ReturnType<typeof createRoot>;
+    clearActiveRender("job-elsewhere");
+
+    // Its own row, dropped by a reset that clears the job id first.
+    await mount();
+    await act(async () => { handle.start("job-1", "preview", "voice"); });
+    await settle();
+    expect(getActiveRender()).toMatchObject({ jobId: "job-1" });
+    await act(async () => { handle.reset(); });
+    await settle();
+    expect(getActiveRender()).toBeNull();
   });
 
   it("reports a failed job with the server's reason", async () => {

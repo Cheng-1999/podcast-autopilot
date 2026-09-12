@@ -28,6 +28,22 @@ export interface AutopilotDecision {
   severity?: number | null;
   /** Removal mode the run decided on; absent records read as "cut". */
   mode?: PlanItemMode | null;
+  /** What the splice guard predicted for this candidate's join, before any
+   * render. Absent on records written before the guard existed, and on a run
+   * with `autopilot.join_guard: false`. */
+  join?: DecisionJoin | null;
+}
+
+/** The join the splice engine expects to make for a candidate. Predicted, not
+ * measured: there are flags but never a score. */
+export interface DecisionJoin {
+  /** Span actually removed after snapping, breath and gap rules. */
+  refined: [number, number];
+  gap_ms: number | null;
+  /** "natural" | "room_tone" | "none" */
+  gap_source: string | null;
+  crossfade_ms: number | null;
+  predicted_flags: string[];
 }
 
 export interface AutopilotSummary {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { cancelJob, createJobEventSource, fetchJob } from "../api/client";
+import { clearActiveRender, setActiveRender } from "../api/activeRender";
 import type { JobStateResponse, PlanItem, RenderJobResult } from "../api/types";
 import { checked } from "./api";
 
@@ -63,6 +64,8 @@ export type RenderJobMode = "preview" | "export";
 export interface RenderJobState {
   jobId: string | null;
   mode: RenderJobMode | null;
+  /** Part stem the render belongs to; the status bar names it. */
+  part: string | null;
   status: RenderJobStatus;
   /** 0–1 while the render reports progress, null before the first report. */
   progress: number | null;
@@ -74,14 +77,14 @@ export interface RenderJobHandle extends RenderJobState {
   /** True while the job can still finish: the buttons that would start a
    * second render read this. */
   active: boolean;
-  start: (jobId: string, mode: RenderJobMode) => void;
+  start: (jobId: string, mode: RenderJobMode, part?: string) => void;
   cancel: () => void;
   /** Stops following the job and returns to idle, optionally keeping a message
    * to show. The buttons a live job disables come back. */
   reset: (error?: string | null) => void;
 }
 
-const IDLE: RenderJobState = { jobId: null, mode: null, status: "idle", progress: null, result: null, error: null };
+const IDLE: RenderJobState = { jobId: null, mode: null, part: null, status: "idle", progress: null, result: null, error: null };
 
 const TERMINAL = ["done", "failed", "cancelled"];
 
@@ -107,6 +110,8 @@ export function useRenderJob(pollMs = 2000): RenderJobHandle {
   const stop = useRef<(() => void) | null>(null);
   const live = useRef(true);
   const current = useRef<string | null>(null);
+  /** The job id this hook last published to the status bar, or null. */
+  const published = useRef<string | null>(null);
 
   const halt = useCallback(() => {
     stop.current?.();
@@ -122,10 +127,10 @@ export function useRenderJob(pollMs = 2000): RenderJobHandle {
     };
   }, []);
 
-  const start = useCallback((jobId: string, mode: RenderJobMode) => {
+  const start = useCallback((jobId: string, mode: RenderJobMode, part = "") => {
     halt();
     current.current = jobId;
-    setState({ jobId, mode, status: "queued", progress: null, result: null, error: null });
+    setState({ jobId, mode, part, status: "queued", progress: null, result: null, error: null });
 
     const apply = (job: JobStateResponse) => {
       if (!live.current || current.current !== jobId) return;
@@ -133,6 +138,7 @@ export function useRenderJob(pollMs = 2000): RenderJobHandle {
       setState(previous => ({
         jobId,
         mode,
+        part: job.result?.part || part,
         status,
         progress: status === "done" ? 1 : previous.progress,
         result: job.result ?? null,
@@ -201,9 +207,34 @@ export function useRenderJob(pollMs = 2000): RenderJobHandle {
       });
   }, [halt, reset]);
 
+  const active = state.status === "queued" || state.status === "running";
+
+  // The status bar lives outside this tree, so a live render is published to a
+  // module-level pointer rather than lifted through the page. Only a job that
+  // can still finish is published, and only this hook's own job is retired:
+  // the id it published is remembered, because a reset drops `state.jobId`
+  // first and an idle hook must never clear a row it does not own.
+  useEffect(() => {
+    if (!active || !state.jobId || !state.mode) {
+      clearActiveRender(published.current);
+      published.current = null;
+      return;
+    }
+    published.current = state.jobId;
+    setActiveRender({
+      jobId: state.jobId,
+      part: state.part ?? "",
+      mode: state.mode,
+      progress: state.progress,
+      cancel,
+    });
+  }, [active, state.jobId, state.mode, state.part, state.progress, cancel]);
+
+  useEffect(() => () => { clearActiveRender(published.current); }, []);
+
   return {
     ...state,
-    active: state.status === "queued" || state.status === "running",
+    active,
     start,
     cancel,
     reset,

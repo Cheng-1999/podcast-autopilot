@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
-import type { QcReport, QcVariant } from "./qcApi";
-import { fetchQc } from "./qcApi";
+import { useEffect, useMemo, useState } from "react";
+import type { LoudnessSeries, QcReport, QcVariant } from "./qcApi";
+import { fetchLoudness, fetchQc } from "./qcApi";
+import { LoudnessChart } from "./LoudnessChart";
 import type { Join } from "./splicesApi";
 import { fetchLastJoins, joinFlagTitle, listenFirst } from "./splicesApi";
 import { useLocale } from "../i18n";
@@ -18,6 +19,9 @@ export interface QCPanelProps {
   refreshKey?: number;
   onSelect: (range: { start: number; end: number }, itemId?: string) => void;
   onAudition: (mode: "cut" | "original", itemId: string) => void;
+  /** Move the playhead. The loudness chart seeks on click; a caller that has
+   * no transport can leave it out and the chart simply does not seek. */
+  onSeek?: (seconds: number) => void;
 }
 
 type Dot = "green" | "amber" | "red" | "muted";
@@ -33,7 +37,7 @@ interface MetricRow {
 
 const MISMATCH = ["output", "plan", "source"] as const;
 
-export function QCPanel({ id, part, disabled, editedAvailable, refreshKey = 0, auditionable, onSelect, onAudition }: QCPanelProps) {
+export function QCPanel({ id, part, disabled, editedAvailable, refreshKey = 0, auditionable, onSelect, onAudition, onSeek }: QCPanelProps) {
   const { t, locale } = useLocale();
   const [variant, setVariant] = useState<QcVariant | null>(null);
   const [report, setReport] = useState<QcReport | null>(null);
@@ -41,6 +45,12 @@ export function QCPanel({ id, part, disabled, editedAvailable, refreshKey = 0, a
   const [error, setError] = useState<string | null>(null);
   const [joins, setJoins] = useState<Join[]>([]);
   const [joinsError, setJoinsError] = useState<string | null>(null);
+  // The loudness meter is its own measurement with its own variant: it is a
+  // second ffmpeg pass, so it never rides along with a QC check.
+  const [loudnessVariant, setLoudnessVariant] = useState<QcVariant>("source");
+  const [loudness, setLoudness] = useState<LoudnessSeries | null>(null);
+  const [loudnessLoading, setLoudnessLoading] = useState(false);
+  const [loudnessError, setLoudnessError] = useState<string | null>(null);
 
   // The joins come from the last render receipt, not from a measurement: they
   // are read once per part and never trigger any analysis.
@@ -55,6 +65,8 @@ export function QCPanel({ id, part, disabled, editedAvailable, refreshKey = 0, a
     // that report is retired with the joins it was read beside.
     setReport(null);
     setVariant(null);
+    setLoudness(null);
+    setLoudnessError(null);
     return () => { cancelled = true; };
   }, [id, part, refreshKey]);
 
@@ -71,6 +83,28 @@ export function QCPanel({ id, part, disabled, editedAvailable, refreshKey = 0, a
       setLoading(false);
     }
   }
+
+  async function measureLoudness() {
+    setLoudnessLoading(true);
+    setLoudnessError(null);
+    try {
+      setLoudness(await fetchLoudness(id, part, loudnessVariant));
+    } catch (failure) {
+      setLoudness(null);
+      setLoudnessError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setLoudnessLoading(false);
+    }
+  }
+
+  // How many measured windows went over the ceiling. Counted from the series,
+  // never from the ticks: the chart collapses a run of overshoots that share a
+  // pixel column into one mark, so the drawing depends on the inspector's width
+  // and this number must not.
+  const overshoots = useMemo(
+    () => (loudness ? loudness.points.filter(point => Number.isFinite(point.tp) && point.tp > loudness.target_tp).length : 0),
+    [loudness],
+  );
 
   const unknown = t("editor.qc.unknown");
   const advisory = t("editor.qc.advisory");
@@ -247,6 +281,75 @@ export function QCPanel({ id, part, disabled, editedAvailable, refreshKey = 0, a
           )}
         </>
       )}
+
+      {/* Loudness over time: a second ffmpeg pass, so nothing happens until the
+          button is pressed. The chart is flat by design -- one line for
+          short-term, a muted one for momentary, the target on a blue rule
+          inside its tolerance band, overshoots as red ticks on the axis. */}
+      <div className="qc-loudness">
+        <div className="qc-head">
+          <span className="label-caps">{t("editor.qc.loudness.title")}</span>
+          <label>
+            <select
+              aria-label={t("editor.qc.loudness.variant")}
+              value={loudnessVariant}
+              disabled={disabled || loudnessLoading}
+              onChange={event => { setLoudnessVariant(event.target.value as QcVariant); setLoudness(null); setLoudnessError(null); }}
+            >
+              <option value="source">{t("editor.qc.variant.source")}</option>
+              <option value="edited" disabled={!editedAvailable}>{t("editor.qc.variant.edited")}</option>
+            </select>
+          </label>
+          <button className="dense-btn" disabled={disabled || loudnessLoading} onClick={() => void measureLoudness()}>
+            {t("editor.qc.loudness.measure")}
+          </button>
+        </div>
+        <p>{t("editor.qc.loudness.hint")}</p>
+        {loudnessLoading && <p role="status">{t("editor.qc.loudness.measuring")}</p>}
+        {loudnessError && <p role="alert">{loudnessError}</p>}
+        {!loudness && !loudnessLoading && !loudnessError && <p>{t("editor.qc.loudness.idle")}</p>}
+        {loudness && !loudnessLoading && (loudness.points.length === 0
+          ? <p>{t("editor.qc.loudness.empty")}</p>
+          : <>
+            <LoudnessChart
+              points={loudness.points}
+              targetI={loudness.target_i}
+              targetTp={loudness.target_tp}
+              label={t("editor.qc.loudness.chart", { target: formatDecimal(loudness.target_i, locale, 1) })}
+              formatTime={seconds => formatTimeTenths(seconds, locale)}
+              /* The transport plays the source, so only a source series can
+                 seek it: the export's timeline is the source minus every
+                 applied cut, and a click at 20:00 there is minutes away in the
+                 file the playhead moves through. The select is disabled while a
+                 measurement runs and drops the series when it changes, so this
+                 variant is always the one on screen. */
+              onSeek={loudnessVariant === "source" ? onSeek : undefined}
+            />
+            <p className="qc-loudness-legend">{t("editor.qc.loudness.legend", { target: formatDecimal(loudness.target_i, locale, 1) })}{loudnessVariant === "source" && ` ${t("editor.qc.loudness.seekHint")}`}</p>
+            <div className="qc-loudness-stats" data-overshoots={overshoots}>
+              {([
+                ["integrated", t("editor.qc.loudness.integrated"), number(loudness.integrated, 1)],
+                ["lra", t("editor.qc.loudness.lra"), number(loudness.lra, 1)],
+                ["truePeak", t("editor.qc.loudness.maxTruePeak"), number(loudness.true_peak, 1)],
+                ["delta", t("editor.qc.loudness.delta"), loudness.integrated === null || !Number.isFinite(loudness.integrated)
+                  ? unknown
+                  : formatDecimal(loudness.integrated - loudness.target_i, locale, 1)],
+              ] as const).map(([key, label, value]) => (
+                <span className="qc-loudness-stat" key={key} data-stat={key}>
+                  <span className="label-caps">{label}</span>
+                  <span className="mono tabular-nums">{value}</span>
+                </span>
+              ))}
+            </div>
+            <p className="qc-loudness-overshoots" role="status">
+              {t("editor.qc.loudness.overshoots", {
+                count: overshoots,
+                ceiling: formatDecimal(loudness.target_tp, locale, 1),
+              })}
+            </p>
+            {loudness.dual_mono_compensated && <p>{t("editor.qc.loudness.dualMono")}</p>}
+          </>)}
+      </div>
 
       {/* Joins are evidence from the last export, so they stand on their own:
           no measurement has to be run to read them. */}

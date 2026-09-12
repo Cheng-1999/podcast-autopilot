@@ -46,6 +46,12 @@ export const DeliverablesPage: React.FC = () => {
   const duration = receipt?.duration ?? episode?.duration ?? null;
   const lufs = receipt?.loudness.input_i ?? episode?.lufs ?? null;
   const truePeak = receipt?.loudness.input_tp ?? null;
+  // Which loudness preset this episode was normalised to, straight from the
+  // receipt it was written with. A receipt from before presets has none, and
+  // the line is left out rather than guessed at.
+  const preset = receipt?.loudness.preset ?? null;
+  const presetTarget = receipt?.loudness.target_i_effective ?? null;
+  const dualMono = receipt?.loudness.dual_mono_compensated === true;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
@@ -107,6 +113,15 @@ export const DeliverablesPage: React.FC = () => {
               {t("deliverables.downloadMp3")}
             </a>
           </div>
+          {preset && (
+            <div className="mono tabular-nums" data-testid="deliverables-loudness-preset" style={{ fontSize: "var(--font-size-sm)", color: "var(--text-muted)" }}>
+              {t("deliverables.loudnessPreset", {
+                preset,
+                target: presetTarget !== null ? `${formatDecimal(presetTarget, locale, 1)} LUFS` : "-",
+              })}
+              {dualMono && ` · ${t("deliverables.dualMono")}`}
+            </div>
+          )}
         </div>
       )}
 

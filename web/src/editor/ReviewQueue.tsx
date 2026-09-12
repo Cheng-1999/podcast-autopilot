@@ -31,6 +31,9 @@ export interface ReviewQueueProps {
 }
 
 const TIERS: AutopilotTier[] = ["auto", "review", "rejected"];
+/** Where a predicted join's gap comes from. An unknown source is shown as the
+ * backend wrote it rather than hidden. */
+const GAP_SOURCES = ["natural", "room_tone", "none"] as const;
 const TIER_DOT: Record<AutopilotTier, string> = { auto: "green", review: "amber", rejected: "red" };
 const VOTES = ["approve", "reject", "abstain", "error", "unconfigured"] as const;
 
@@ -389,6 +392,32 @@ export function ReviewQueue(props: ReviewQueueProps) {
                     <summary>{reviews.length > 0 ? t("editor.queue.votes") : t("editor.queue.rules")}</summary>
                     {!item && <p>{t("editor.queue.notInPlan")}</p>}
                     {decision && decision.rules.length > 0 && <p>{t("editor.queue.rules")}: {decision.rules.join(" · ")}</p>}
+                    {/* What the splice guard predicted for this join before any
+                        render: the gap it would need and where from, and the
+                        crossfade. Flags here are predictions, not measurements,
+                        so they read beside the numbers instead of as a score. */}
+                    {decision?.join && (
+                      <p className="queue-join-summary mono">
+                        {t("editor.queue.joinSummary", {
+                          gap: decision.join.gap_ms === null ? t("editor.queue.joinGapNone") : formatDecimal(decision.join.gap_ms, locale, 0),
+                          source: decision.join.gap_source
+                            ? (GAP_SOURCES.includes(decision.join.gap_source as (typeof GAP_SOURCES)[number])
+                              ? t(`editor.queue.joinGap.${decision.join.gap_source as (typeof GAP_SOURCES)[number]}`)
+                              : decision.join.gap_source)
+                            : t("editor.queue.joinGapNone"),
+                          crossfade: decision.join.crossfade_ms === null ? "-" : formatDecimal(decision.join.crossfade_ms, locale, 0),
+                          refined: `${formatTimeTenths(decision.join.refined[0], locale)} – ${formatTimeTenths(decision.join.refined[1], locale)}`,
+                        })}
+                        {decision.join.predicted_flags.length > 0 && (
+                          <>
+                            {" · "}
+                            <span className="queue-join-flags" data-flags={decision.join.predicted_flags.join(" ")}>
+                              {t("editor.queue.joinPredictedFlags", { flags: joinFlagTitle(decision.join.predicted_flags, t) })}
+                            </span>
+                          </>
+                        )}
+                      </p>
+                    )}
                     {!decision && <p>{t("editor.queue.noDecision")}</p>}
                     {reviews.length > 0 && <p>{t("editor.reviewAdvisory")}</p>}
                     {reviews.map(review => (

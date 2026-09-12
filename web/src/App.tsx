@@ -1,8 +1,9 @@
-import React, { lazy, Suspense, useEffect, useReducer, useRef, useState } from "react";
+import React, { lazy, Suspense, useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { fetchHealth, fetchEpisodes, fetchJob, createJobEventSource } from "./api/client";
 import { runStateReducer, INITIAL_RUN_STATE, findActiveStage } from "./api/sse";
+import { getActiveRender, getServerActiveRender, subscribeActiveRender } from "./api/activeRender";
 import { StatusBar } from "./components/StatusBar";
 import { EpisodesPage } from "./pages/EpisodesPage";
 import { EpisodeDetailPage } from "./pages/EpisodeDetailPage";
@@ -75,6 +76,10 @@ export const App: React.FC = () => {
       }
     : null;
 
+  // A render started in the editor keeps its line in the status bar wherever
+  // the user navigates next; the editor publishes it, this only reads it.
+  const renderJob = useSyncExternalStore(subscribeActiveRender, getActiveRender, getServerActiveRender);
+
   // Global keyboard sequence handler: "g" followed by "e" -> navigate to /episodes
   const lastKeyRef = useRef<{ key: string; time: number }>({ key: "", time: 0 });
 
@@ -140,7 +145,7 @@ export const App: React.FC = () => {
         backgroundColor: "var(--surface-bg)",
       }}
     >
-      <StatusBar health={health} activeJob={activeJob} onShutdown={() => setShutDown(true)} />
+      <StatusBar health={health} activeJob={activeJob} renderJob={renderJob} onShutdown={() => setShutDown(true)} />
 
       <main
         style={{

@@ -117,6 +117,8 @@ export const editorEn = {
   "editor.shortcutOut": "Selection end at playhead",
   "editor.shortcutAuditionCut": "Audition cut",
   "editor.shortcutAuditionOriginal": "Audition original",
+  "editor.revert": "Revert",
+  "editor.revertHint": "Restore this row from the saved plan: enabled state, removal mode, clip gain, fades and splice overrides. One undo step.",
 };
 
 type EditorMessages = { [K in keyof typeof editorEn]: string };
@@ -240,6 +242,8 @@ export const editorZhTW: EditorMessages = {
   "editor.shortcutOut": "以播放頭設定選取終點",
   "editor.shortcutAuditionCut": "試聽剪除後",
   "editor.shortcutAuditionOriginal": "試聽原始",
+  "editor.revert": "還原此列",
+  "editor.revertHint": "從已儲存的計畫還原此列：啟用狀態、移除模式、片段增益、淡入淡出與接點覆寫。算一次復原步驟。",
 };
 
 export const editorZhCN: EditorMessages = {
@@ -359,6 +363,8 @@ export const editorZhCN: EditorMessages = {
   "editor.shortcutOut": "以播放头设定选取终点",
   "editor.shortcutAuditionCut": "试听剪除后",
   "editor.shortcutAuditionOriginal": "试听原始",
+  "editor.revert": "还原此行",
+  "editor.revertHint": "从已保存的计划还原此行：启用状态、移除模式、片段增益、淡入淡出与接点覆盖。算一次撤销步骤。",
 };
 
 export const editorJa: EditorMessages = {
@@ -478,6 +484,8 @@ export const editorJa: EditorMessages = {
   "editor.shortcutOut": "再生ヘッドで選択終了",
   "editor.shortcutAuditionCut": "カットを試聴",
   "editor.shortcutAuditionOriginal": "元音声を試聴",
+  "editor.revert": "この行を戻す",
+  "editor.revertHint": "保存済みプランからこの行を復元します：有効状態、削除モード、クリップゲイン、フェード、スプライス上書き。取り消し 1 ステップ分です。",
 };
 
 export const editorKo: EditorMessages = {
@@ -597,6 +605,8 @@ export const editorKo: EditorMessages = {
   "editor.shortcutOut": "재생 헤드를 선택 끝으로",
   "editor.shortcutAuditionCut": "잘라낸 부분 미리 듣기",
   "editor.shortcutAuditionOriginal": "원본 미리 듣기",
+  "editor.revert": "이 행 되돌리기",
+  "editor.revertHint": "저장된 계획에서 이 행을 복원합니다: 사용 여부, 제거 모드, 클립 게인, 페이드, 스플라이스 재정의. 실행 취소 한 단계입니다.",
 };
 
 export const editorEs: EditorMessages = {
@@ -736,4 +746,6 @@ export const editorEs: EditorMessages = {
   "editor.shortcutOut": "Fin de selección en el cursor",
   "editor.shortcutAuditionCut": "Escuchar el corte",
   "editor.shortcutAuditionOriginal": "Escuchar el original",
+  "editor.revert": "Revertir fila",
+  "editor.revertHint": "Restaura esta fila desde el plan guardado: estado activo, modo de eliminación, ganancia del clip, fundidos y ajustes de empalme. Un paso de deshacer.",
 };

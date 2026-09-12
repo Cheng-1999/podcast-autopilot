@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { acceptRows, change, crossfadeCurveOf, cutSelection, isDirty, protectSelection, toggleEdit, undo, redo, updateItem } from "../src/editor/draft";
+import { acceptRows, boundHistory, canRevertItem, change, crossfadeCurveOf, cutSelection, HISTORY_LIMIT, isDirty, protectSelection, restoreHistory, revertItem, STORED_FUTURE_LIMIT, STORED_PAST_LIMIT, toggleEdit, undo, redo, updateItem, type History } from "../src/editor/draft";
 import type { PlanItem } from "../src/api/types";
 
 const keep: PlanItem = { id: "keep", kind: "keep", start: 0, end: 60, enabled: true, reason: "" };
@@ -93,6 +93,130 @@ describe("editor draft", () => {
       { ...keep, id: "filler-1", kind: "filler", start: 1, end: 2, enabled: false, reason: "filler:um p=0.91" },
     ];
     expect(() => acceptRows(items, [{ id: "filler-1", mode: "mute" }])).toThrow("protected");
+  });
+
+  it("keeps 200 undo steps in memory instead of 100", () => {
+    expect(HISTORY_LIMIT).toBe(200);
+    let history: History = { past: [], present: [], future: [] };
+    for (let step = 1; step <= 250; step += 1) history = change(history, [{ ...keep, id: `step-${step}` }]);
+    expect(history.past).toHaveLength(HISTORY_LIMIT);
+    // The oldest steps fall off the bottom; the newest 200 are all still there.
+    expect(history.past[0][0].id).toBe("step-50");
+    expect(history.past.at(-1)![0].id).toBe("step-249");
+  });
+
+  it("bounds the stack that travels with a draft to 30 past and 10 future", () => {
+    expect([STORED_PAST_LIMIT, STORED_FUTURE_LIMIT]).toEqual([30, 10]);
+    let history: History = { past: [], present: [], future: [] };
+    // 31 changes leave 31 past snapshots in memory; only the newest 30 are sent.
+    for (let step = 1; step <= 31; step += 1) history = change(history, [{ ...keep, id: `step-${step}` }]);
+    expect(history.past).toHaveLength(31);
+    const stored = boundHistory(history);
+    expect(stored.past).toHaveLength(30);
+    expect(stored.past[0][0].id).toBe("step-1");
+    expect(stored.past.at(-1)![0].id).toBe("step-30");
+    expect(stored.future).toEqual([]);
+
+    // The newest future entries are the ones a Redo reaches first.
+    let undone = history;
+    for (let step = 0; step < 12; step += 1) undone = undo(undone);
+    expect(undone.future).toHaveLength(12);
+    const storedUndone = boundHistory(undone);
+    expect(storedUndone.future).toHaveLength(10);
+    expect(storedUndone.future[0]).toEqual(undone.future[0]);
+  });
+
+  it("restores a draft's stack so Undo returns the pre-restore items", () => {
+    const onScreen = [{ ...keep, id: "on-screen" }];
+    const older = [{ ...keep, id: "older" }];
+    const restored = [{ ...keep, id: "restored" }];
+    const redoable = [{ ...keep, id: "redoable" }];
+    const history = restoreHistory(
+      { past: [[{ ...keep, id: "discarded" }]], present: onScreen, future: [] },
+      restored,
+      { past: [older], future: [redoable] },
+    );
+    expect(history.present).toEqual(restored);
+    // First Undo undoes the restore itself...
+    expect(undo(history).present).toEqual(onScreen);
+    // ...and the next walks the restored session.
+    expect(undo(undo(history)).present).toEqual(older);
+    expect(redo(history).present).toEqual(redoable);
+  });
+
+  it("keeps this session's own stack when the restored version carried none", () => {
+    const earlier = [{ ...keep, id: "earlier" }];
+    const onScreen = [{ ...keep, id: "on-screen" }];
+    const restored = [{ ...keep, id: "restored" }];
+    const before: History = { past: [earlier], present: onScreen, future: [[{ ...keep, id: "dropped" }]] };
+    for (const stored of [null, undefined]) {
+      // A saved plan version has no stack of its own: loading one is an
+      // ordinary undoable edit, exactly as it was before cross-session undo.
+      expect(restoreHistory(before, restored, stored)).toEqual(change(before, restored));
+      expect(restoreHistory(before, restored, stored)).toEqual({ past: [earlier, onScreen], present: restored, future: [] });
+    }
+  });
+
+  it("reverts one row to the saved plan as a single undoable change", () => {
+    const saved: PlanItem[] = [
+      { ...keep, id: "filler-1", kind: "filler", start: 1, end: 2, enabled: false, reason: "filler:um p=0.91" },
+      { ...keep, id: "cut-1", kind: "cut", start: 5, end: 6, enabled: true, gain_db: -2, reason: "manual" },
+    ];
+    const edited = updateItem(
+      updateItem(saved, "filler-1", { enabled: true, mode: "mute", gain_db: 3, fade_in_s: 0.2, splice: { gap_ms: 320 } }),
+      "cut-1", { enabled: false },
+    );
+    expect(canRevertItem(edited, saved, "filler-1")).toBe(true);
+
+    const reverted = revertItem(edited, saved, "filler-1");
+    expect(reverted[0]).toMatchObject({ enabled: false });
+    expect(reverted[0].mode).toBeUndefined();
+    expect(reverted[0].gain_db).toBeUndefined();
+    expect(reverted[0].fade_in_s).toBeUndefined();
+    expect(reverted[0].splice).toBeUndefined();
+    // The span and the reason are decisions about audio, not about this row:
+    // Revert never moves them.
+    expect([reverted[0].start, reverted[0].end, reverted[0].reason]).toEqual([1, 2, "filler:um p=0.91"]);
+    // Only the named row moves; the other edit stands.
+    expect(reverted[1].enabled).toBe(false);
+    expect(JSON.stringify(reverted[0])).toBe(JSON.stringify({ ...saved[0] }));
+
+    const history = change({ past: [], present: edited, future: [] }, reverted);
+    expect(history.past).toHaveLength(1);
+    expect(undo(history).present).toEqual(edited);
+    // A reverted row is no longer revertible, and neither is a row the saved
+    // plan never had.
+    expect(canRevertItem(reverted, saved, "filler-1")).toBe(false);
+    expect(canRevertItem([...reverted, { ...keep, id: "manual-1", kind: "cut" }], saved, "manual-1")).toBe(false);
+    expect(revertItem(edited, saved, "manual-1")).toBe(edited);
+  });
+
+  // Finding 2: Revert restores `enabled` from the saved plan, so it is another
+  // way of enabling a row and answers to the same protected-region rule the
+  // checkbox does -- otherwise the draft holds a cut inside protected audio and
+  // the apply audit only refuses it at save time.
+  it("refuses a revert that would re-enable a cut inside protected audio", () => {
+    const saved: PlanItem[] = [
+      { ...keep, id: "cut-1", kind: "cut", start: 10, end: 12, enabled: true, reason: "manual" },
+    ];
+    const disabled = toggleEdit(saved, "cut-1");
+    const protectedDraft = protectSelection(disabled, { start: 10, end: 12 }, 60, "protect-1", "human");
+    expect(protectedDraft.find(row => row.id === "protect-1")?.enabled).toBe(true);
+
+    expect(() => revertItem(protectedDraft, saved, "cut-1")).toThrow("protected");
+    // The same states the checkbox refuses, refused the same way.
+    expect(() => toggleEdit(protectedDraft, "cut-1")).toThrow("protected");
+    // Nothing was mutated on the way out.
+    expect(protectedDraft.find(row => row.id === "cut-1")?.enabled).toBe(false);
+
+    // Disable the protection and the revert goes through again.
+    const released = toggleEdit(protectedDraft, "protect-1");
+    expect(revertItem(released, saved, "cut-1").find(row => row.id === "cut-1")?.enabled).toBe(true);
+
+    // A revert that leaves `enabled` false is never blocked by a protection.
+    const gained = updateItem(protectedDraft, "cut-1", { gain_db: -3 });
+    expect(revertItem(gained, saved.map(row => ({ ...row, enabled: false })), "cut-1")
+      .find(row => row.id === "cut-1")?.gain_db).toBeUndefined();
   });
 
   it("updates item properties such as clip gain and fades", () => {

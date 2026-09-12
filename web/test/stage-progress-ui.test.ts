@@ -181,6 +181,68 @@ describe("StatusBar live progress", () => {
     }
   });
 
+  it("shows a running render as its own row, named by part, with a Stop that cancels it", () => {
+    const cancel = vi.fn();
+    const { container, unmount } = mount(
+      React.createElement(StatusBar, {
+        renderJob: { jobId: "job-9", part: "voice", mode: "preview" as const, progress: 0.42, cancel },
+      })
+    );
+    try {
+      const row = container.querySelector('[data-testid="status-bar-render"]');
+      expect(row).not.toBeNull();
+      expect(row!.textContent).toContain("Rendering voice 42%");
+      const stop = row!.querySelector("button") as HTMLButtonElement;
+      expect(stop.textContent).toBe("Stop render");
+      stop.click();
+      expect(cancel).toHaveBeenCalledTimes(1);
+      // The render is not a pipeline run: the idle badge still describes the
+      // server, and no job badge is invented for it.
+      expect(container.textContent).toContain("Idle");
+    } finally { unmount(); }
+  });
+
+  it("reads a render with no progress report yet as 0%", () => {
+    const { container, unmount } = mount(
+      React.createElement(StatusBar, {
+        renderJob: { jobId: "job-9", part: "intro", mode: "export" as const, progress: null, cancel: () => {} },
+      })
+    );
+    try {
+      expect(container.querySelector('[data-testid="status-bar-render"]')!.textContent).toContain("Rendering intro 0%");
+    } finally { unmount(); }
+  });
+
+  // Finding 6: an unbounded part stem widened the whole bar at phone width.
+  it("clips a long part stem to keep the bar narrow, keeping the full name in the tooltip", () => {
+    const part = "2026-09-12-interview-with-a-very-long-guest-name";
+    const { container, unmount } = mount(
+      React.createElement(StatusBar, {
+        renderJob: { jobId: "job-9", part, mode: "export" as const, progress: 0.5, cancel: () => {} },
+      })
+    );
+    try {
+      const row = container.querySelector('[data-testid="status-bar-render"]') as HTMLElement;
+      const label = row.querySelector(".mono") as HTMLElement;
+      expect(label.textContent).toContain("… 50%");
+      expect(label.textContent).not.toContain(part);
+      // Short enough that the bar keeps its shape at 390 px.
+      expect(label.textContent!.length).toBeLessThanOrEqual(40);
+      expect(label.title).toBe(part);
+      // The row wears the same pill as the job badge beside it.
+      expect(row.style.borderRadius).toBe("var(--radius-max)");
+    } finally { unmount(); }
+  });
+
+  it("shows no render row when this tab is following no render", () => {
+    const { container, unmount } = mount(
+      React.createElement(StatusBar, { activeJob: { id: "job1", episodeId: "ep1", status: "running", startedAt: Date.now() / 1000 } })
+    );
+    try {
+      expect(container.querySelector('[data-testid="status-bar-render"]')).toBeNull();
+    } finally { unmount(); }
+  });
+
   it("omits the substep badge when the active job has no stage/progress info", () => {
     const { container, unmount } = mount(
       React.createElement(StatusBar, {

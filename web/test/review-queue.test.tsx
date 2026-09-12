@@ -553,6 +553,50 @@ describe("ReviewQueue", () => {
     expect(block.textContent).toContain("editor.editorial.empty");
   });
 
+  it("shows the predicted join beside the rules, with its gap, crossfade and flags", async () => {
+    const withJoin: AutopilotRecord = {
+      ...record,
+      decisions: record.decisions.map(decision => decision.item_id === "ai-0001"
+        ? { ...decision, join: { refined: [29.968, 40.018] as [number, number], gap_ms: 200, gap_source: "room_tone", crossfade_ms: 25, predicted_flags: ["speech_at_boundary", "future_flag"] } }
+        : decision),
+    };
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue(withJoin);
+    await renderQueue();
+    const summary = row("ai-0001")!.querySelector(".queue-join-summary")!;
+    expect(summary.textContent).toContain(
+      "editor.queue.joinSummary[gap=200,source=editor.queue.joinGap.room_tone,crossfade=25,refined=00:30.0 – 00:40.0]",
+    );
+    // Predicted flags, not measured ones: translated where known, passed
+    // through where not.
+    const flags = summary.querySelector(".queue-join-flags") as HTMLElement;
+    expect(flags.dataset.flags).toBe("speech_at_boundary future_flag");
+    expect(flags.textContent).toBe("editor.queue.joinPredictedFlags[flags=editor.qc.joinFlag.speech_at_boundary · future_flag]");
+    // The summary lives inside the rules details, not on the row itself.
+    expect(summary.closest("details")?.className).toContain("queue-why");
+  });
+
+  it("reads a join the guard could not fill as no gap at all", async () => {
+    vi.spyOn(autopilotApi, "fetchAutopilot").mockResolvedValue({
+      ...record,
+      decisions: record.decisions.map(decision => decision.item_id === "filler-1"
+        ? { ...decision, join: { refined: [12.3, 12.63] as [number, number], gap_ms: null, gap_source: null, crossfade_ms: null, predicted_flags: [] } }
+        : decision),
+    });
+    await renderQueue();
+    const summary = row("filler-1")!.querySelector(".queue-join-summary")!;
+    expect(summary.textContent).toContain("gap=editor.queue.joinGapNone");
+    expect(summary.textContent).toContain("source=editor.queue.joinGapNone");
+    expect(summary.textContent).toContain("crossfade=-");
+    expect(summary.querySelector(".queue-join-flags")).toBeNull();
+  });
+
+  it("shows no join line for a decision the guard never analysed", async () => {
+    await renderQueue();
+    expect(container.querySelector(".queue-join-summary")).toBeNull();
+    // A row with no decision at all still renders its details.
+    expect(row("repeat-1")).not.toBeNull();
+  });
+
   it("disables the action buttons when the editor is busy", async () => {
     await renderQueue({ disabled: true });
     expect(buttons("editor.queue.run")[0].disabled).toBe(true);

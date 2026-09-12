@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QCPanel } from "../src/editor/QCPanel";
-import type { QcReport } from "../src/editor/qcApi";
+import type { LoudnessSeries, QcReport } from "../src/editor/qcApi";
 import * as qcApi from "../src/editor/qcApi";
 import type { Join } from "../src/editor/splicesApi";
 import * as splicesApi from "../src/editor/splicesApi";
@@ -48,6 +48,23 @@ const editedReport: QcReport = {
   analyzed_audio: { variant: "edited", filename: "part1.edited.wav", sha256: "def456" },
   render_receipt: { status: "stale", mismatches: ["plan", "source"] },
 };
+
+const series: LoudnessSeries = {
+  points: [
+    { t: 0, m: -18.2, s: -17.9, i: -17.9, tp: -3.1 },
+    { t: 10, m: -15.4, s: -16.1, i: -16.8, tp: -0.4 },
+    { t: 20, m: -16.8, s: -16.4, i: -16.5, tp: -1.6 },
+  ],
+  integrated: -16.5, lra: 5.8, true_peak: -0.4, target_i: -16, target_tp: -1,
+};
+
+function stat(key: string): string {
+  return (container.querySelector(`[data-stat="${key}"] .mono`) as HTMLElement).textContent ?? "";
+}
+
+async function measureLoudness() {
+  await click(buttons("editor.qc.loudness.measure")[0]);
+}
 
 function buttons(text: string): HTMLButtonElement[] {
   return Array.from(container.querySelectorAll("button")).filter(b => b.textContent === text);
@@ -236,6 +253,138 @@ describe("QCPanel", () => {
     await click(buttons("editor.qc.checkExport")[0]);
     expect(container.querySelector('[role="alert"]')?.textContent).toBe("404 export missing");
     expect(container.querySelector(".qc-table")).toBeNull();
+  });
+});
+
+describe("QCPanel loudness", () => {
+  it("measures nothing until asked, then keeps the series", async () => {
+    const fetchSeries = vi.spyOn(qcApi, "fetchLoudness").mockResolvedValue(series);
+    vi.spyOn(qcApi, "fetchQc").mockResolvedValue(sourceReport);
+    await renderPanel();
+    expect(fetchSeries).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("editor.qc.loudness.idle");
+    expect(container.querySelector(".qc-loudness-canvas")).toBeNull();
+
+    // A QC check is a different measurement: it must not pull the series in.
+    await click(buttons("editor.qc.checkSource")[0]);
+    expect(fetchSeries).not.toHaveBeenCalled();
+
+    await measureLoudness();
+    expect(fetchSeries).toHaveBeenCalledWith("ep1", "part1", "source");
+    expect(container.querySelector(".qc-loudness-canvas")).not.toBeNull();
+  });
+
+  it("renders the four-cell stat row from the series", async () => {
+    vi.spyOn(qcApi, "fetchLoudness").mockResolvedValue(series);
+    await renderPanel();
+    await measureLoudness();
+    expect(stat("integrated")).toBe("-16.5");
+    expect(stat("lra")).toBe("5.8");
+    expect(stat("truePeak")).toBe("-0.4");
+    // The delta is measured against the target the server reported.
+    expect(stat("delta")).toBe("-0.5");
+    // One window went over the -1 dBTP ceiling, and the line says so.
+    expect(container.querySelector(".qc-loudness-stats")?.getAttribute("data-overshoots")).toBe("1");
+    expect(container.textContent).toContain("editor.qc.loudness.overshoots[count=1,ceiling=-1.0]");
+  });
+
+  // Finding 3: the chart collapses a run of overshooting windows that share a
+  // pixel column into one tick, and its width depends on the viewport. The
+  // sentence counts windows in the series, so 40 consecutive overshoots never
+  // read as "1".
+  it("counts every overshooting window, not the ticks the chart collapses", async () => {
+    const run: LoudnessSeries = {
+      ...series,
+      // Forty windows 10 ms apart inside a 40 s part: a handful of pixels on
+      // any width, so the ticks collapse; the count must not.
+      points: Array.from({ length: 40 }, (_, index) => ({ t: 10 + index * 0.01, m: -14, s: -14, i: -15, tp: -0.2 }))
+        .concat([{ t: 30, m: -18, s: -18, i: -16, tp: -4 }, { t: 40, m: -18, s: -18, i: -16, tp: Number.NaN }]),
+    };
+    vi.spyOn(qcApi, "fetchLoudness").mockResolvedValue(run);
+    await renderPanel();
+    await measureLoudness();
+    expect(container.querySelector(".qc-loudness-stats")?.getAttribute("data-overshoots")).toBe("40");
+    expect(container.textContent).toContain("editor.qc.loudness.overshoots[count=40,ceiling=-1.0]");
+  });
+
+  // Finding 4: the transport plays the source, so a click on a chart measured
+  // on the export would land minutes away once cuts are applied.
+  it("seeks from a source chart only, never from the edited one", async () => {
+    vi.spyOn(qcApi, "fetchLoudness").mockResolvedValue(series);
+    const onSeek = vi.fn();
+    await renderPanel({ onSeek, editedAvailable: true });
+    await measureLoudness();
+    expect(container.querySelector(".qc-loudness-canvas")?.getAttribute("data-seekable")).toBe("true");
+    expect(container.querySelector(".qc-loudness-legend")?.textContent).toContain("editor.qc.loudness.seekHint");
+
+    const select = container.querySelector('[aria-label="editor.qc.loudness.variant"]') as HTMLSelectElement;
+    await act(async () => {
+      select.value = "edited";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await measureLoudness();
+    const canvas = container.querySelector(".qc-loudness-canvas") as HTMLCanvasElement;
+    expect(canvas.getAttribute("data-seekable")).toBe("false");
+    // The copy does not promise a seek the chart will not do.
+    expect(container.querySelector(".qc-loudness-legend")?.textContent).not.toContain("editor.qc.loudness.seekHint");
+    await act(async () => { canvas.click(); });
+    expect(onSeek).not.toHaveBeenCalled();
+  });
+
+  it("reports an unmeasurable integrated value instead of a delta", async () => {
+    vi.spyOn(qcApi, "fetchLoudness").mockResolvedValue({ ...series, integrated: null, lra: null, true_peak: null });
+    await renderPanel();
+    await measureLoudness();
+    expect(stat("integrated")).toBe("editor.qc.unknown");
+    expect(stat("delta")).toBe("editor.qc.unknown");
+  });
+
+  it("measures the export when the variant is switched, and forgets the source series", async () => {
+    const fetchSeries = vi.spyOn(qcApi, "fetchLoudness").mockResolvedValue(series);
+    await renderPanel();
+    await measureLoudness();
+    expect(container.querySelector(".qc-loudness-canvas")).not.toBeNull();
+    const select = container.querySelector('[aria-label="editor.qc.loudness.variant"]') as HTMLSelectElement;
+    await act(async () => {
+      select.value = "edited";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    // The chart on screen described the source: it goes with the choice.
+    expect(container.querySelector(".qc-loudness-canvas")).toBeNull();
+    await measureLoudness();
+    expect(fetchSeries).toHaveBeenLastCalledWith("ep1", "part1", "edited");
+  });
+
+  it("offers the export variant only once an export exists", async () => {
+    await renderPanel({ editedAvailable: false });
+    const select = container.querySelector('[aria-label="editor.qc.loudness.variant"]') as HTMLSelectElement;
+    expect((select.querySelector('option[value="edited"]') as HTMLOptionElement).disabled).toBe(true);
+    expect((select.querySelector('option[value="source"]') as HTMLOptionElement).disabled).toBe(false);
+  });
+
+  it("says when the measurement came back empty, and shows a failure as an alert", async () => {
+    vi.spyOn(qcApi, "fetchLoudness").mockResolvedValue({ ...series, points: [] });
+    await renderPanel();
+    await measureLoudness();
+    expect(container.textContent).toContain("editor.qc.loudness.empty");
+    expect(container.querySelector(".qc-loudness-canvas")).toBeNull();
+
+    vi.spyOn(qcApi, "fetchLoudness").mockRejectedValue(new Error("404 export missing"));
+    await measureLoudness();
+    expect(container.querySelector('.qc-loudness [role="alert"]')?.textContent).toBe("404 export missing");
+    expect(container.querySelector(".qc-loudness-stats")).toBeNull();
+  });
+
+  it("names the dual-mono compensation when the server applied it", async () => {
+    vi.spyOn(qcApi, "fetchLoudness").mockResolvedValue({ ...series, target_i: -19, dual_mono_compensated: true });
+    await renderPanel();
+    await measureLoudness();
+    expect(container.textContent).toContain("editor.qc.loudness.dualMono");
+  });
+
+  it("is disabled while the editor is busy", async () => {
+    await renderPanel({ disabled: true });
+    expect(buttons("editor.qc.loudness.measure")[0].disabled).toBe(true);
   });
 });
 

@@ -26,6 +26,7 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   let items = [{ id: "keep", kind: "keep", start: 0, end: 60, reason: "identity", enabled: true }];
   const originalItems = structuredClone(items);
   let backedUpItems = structuredClone(items);
+  let backedUpHistory: { past: unknown[][]; future: unknown[][] } | null = null;
   let renderConf: Record<string, unknown> | undefined;
   const plan = () => ({ schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels }, profile: { name: "default" }, items, render: renderConf });
   const episode = { id: "editor-test", title: "The conversation worth keeping", episode: 1, parts: ["voice.wav"], parts_detail: [{ stem: "voice" }], status: "done", reapply_command: null };
@@ -50,7 +51,9 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
     if (path.endsWith("/editor/preview")) return route.fulfill({ contentType: "audio/wav", body: wav(3) });
     if (path.endsWith("/editor/splice-preview")) return route.fulfill({ contentType: "audio/wav", body: wav(3) });
     if (path.endsWith("/editor/draft-backups")) {
-      backedUpItems = route.request().postDataJSON().items;
+      const body = route.request().postDataJSON();
+      backedUpItems = body.items;
+      backedUpHistory = body.history ?? null;
       return route.fulfill({ json: { revision: "b".repeat(64) } });
     }
     if (path.endsWith("/editor/history")) return route.fulfill({ json: { versions: [{ revision: "a".repeat(64), archived_at: "2026-09-09T00:00:00Z", compatible: true, readable: true, edits: 0 }], has_more: false } });
@@ -179,6 +182,26 @@ for (const channels of [1, 2]) test(`editor ${channels}ch selects, cuts, undoes,
   await expect(page.getByRole("button", { name: "Restore draft", exact: true })).toBeEnabled();
   await page.getByRole("button", { name: "Restore draft", exact: true }).click();
   await expect(page.locator(".editor-item")).toHaveCount(1);
+  // Cross-session undo: the draft backup carried a bounded undo stack, and the
+  // restored draft brings it back. The first Undo undoes the restore itself;
+  // the stack behind it is what makes a second Undo possible at all, which it
+  // would not be if only the items had come back.
+  expect(backedUpHistory).not.toBeNull();
+  expect(backedUpHistory!.past.length).toBeGreaterThan(0);
+  expect(backedUpHistory!.past.length).toBeLessThanOrEqual(30);
+  expect(backedUpHistory!.future.length).toBeLessThanOrEqual(10);
+  // Two steps deep, on a page that has just been reloaded: one for the restore
+  // itself, one from the session before the reload. Without the round trip the
+  // restore would be the only thing left to undo.
+  const actions = page.locator(".editor-actions");
+  await expect(actions).toHaveAttribute("data-undo-depth", "2");
+  const undoButton = page.getByRole("button", { name: "Undo", exact: true });
+  await undoButton.click();
+  await expect(page.locator(".editor-item")).toHaveCount(0);
+  await expect(actions).toHaveAttribute("data-undo-depth", "1");
+  await page.getByRole("button", { name: "Redo", exact: true }).click();
+  await expect(page.locator(".editor-item")).toHaveCount(1);
+  await expect(actions).toHaveAttribute("data-undo-depth", "2");
   page.once("dialog", dialog => dialog.dismiss());
   await page.getByRole("link", { name: /^Episodes/ }).click();
   await expect(page).toHaveURL(/\/editor$/);
@@ -357,6 +380,23 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
     target_loudness_lufs: -16, max_true_peak_dbtp: -1, compliant: true, warnings: [], pcm: null,
     analyzed_audio: { variant: "source", filename: "voice.clean.wav", sha256: "abc123" },
   };
+  // The loudness meter is a second ffmpeg pass on the server; mocked here so
+  // the chart can be drawn without one. One window goes over the ceiling.
+  let loudnessRequests = 0;
+  const loudnessSeries = {
+    points: Array.from({ length: 120 }, (_, index) => ({
+      t: index * 0.5,
+      m: -16 + Math.sin(index / 6) * 3,
+      s: -16 + Math.sin(index / 9) * 2,
+      i: -16.5,
+      tp: index === 40 ? -0.4 : -3.2,
+    })),
+    integrated: -16.5, lra: 5.8, true_peak: -0.4, target_i: -16, target_tp: -1,
+    dual_mono_compensated: false,
+  };
+  // A preview render answered asynchronously: the status bar has to show it
+  // while it runs, wherever the human is on the page.
+  const previewJob: { status: string } = { status: "running" };
   await page.route("**/api/**", async route => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/health")) return route.fulfill({ json: { ffmpeg_ok: true, whisper_models: {}, free_disk_bytes: 10000000000, lan_ip: "127.0.0.1" } });
@@ -386,6 +426,34 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
       return route.fulfill({ json: { plan: plan(), revision, autopilot: { ...record, declined } } });
     }
     if (path.endsWith("/qc")) return route.fulfill({ json: qcReport });
+    if (path.endsWith("/loudness")) {
+      loudnessRequests++;
+      expect(new URL(route.request().url()).searchParams.get("variant")).toBe("source");
+      return route.fulfill({ json: loudnessSeries });
+    }
+    if (path.endsWith("/editor/preview")) {
+      expect(route.request().headers()["prefer"]).toBe("respond-async");
+      return route.fulfill({ status: 202, json: { job_id: "job-preview" } });
+    }
+    if (path.endsWith("/events")) {
+      return route.fulfill({
+        contentType: "text/event-stream",
+        body: `retry: 60000
+
+data: ${JSON.stringify({ seq: 1, event: "job_started" })}
+
+data: ${JSON.stringify({ seq: 2, event: "progress", stage: "render", part: "voice", progress: 0.42 })}
+
+`,
+      });
+    }
+    if (path.endsWith("/cancel")) {
+      previewJob.status = "cancelled";
+      return route.fulfill({ json: { id: "job-preview", episode_id: "queue-test", status: "cancelled", error: null, kind: "render" } });
+    }
+    if (/\/api\/jobs\/[^/]+$/.test(path)) {
+      return route.fulfill({ json: { id: "job-preview", episode_id: "queue-test", kind: "render", status: previewJob.status, error: null, result: null } });
+    }
     if (path.endsWith("/editor/joins")) {
       joinRequests++;
       lastJoinRequest = route.request().postDataJSON();
@@ -467,6 +535,26 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
   await expect(page.locator(".editor-status")).toContainText("Unsaved");
   expect(saves).toBe(0); // Accepting a tiered decision only changes the draft.
   await expect(page.locator('.editor-items input[type="checkbox"]:checked')).toHaveCount(2);
+
+  // Per-row Revert: one row back to what the saved plan says about it --
+  // enabled state and removal mode together -- as a single undoable step. The
+  // other accepted row is untouched.
+  await tab("Edits").click();
+  const fillerRow = page.locator(".editor-items .editor-item").filter({ hasText: "filler:um p=0.91" });
+  await expect(fillerRow.locator(".editor-badge")).toHaveText("MUTE");
+  const revert = fillerRow.getByRole("button", { name: "Revert", exact: true });
+  await expect(revert).toBeEnabled();
+  await revert.click();
+  await expect(fillerRow.locator(".editor-badge")).toHaveCount(0);
+  await expect(fillerRow.getByRole("checkbox")).not.toBeChecked();
+  // Nothing left to revert to, and the other row kept its acceptance.
+  await expect(revert).toBeDisabled();
+  await expect(page.locator('.editor-items input[type="checkbox"]:checked')).toHaveCount(1);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(fillerRow.locator(".editor-badge")).toHaveText("MUTE");
+  await expect(page.locator('.editor-items input[type="checkbox"]:checked')).toHaveCount(2);
+  await tab("Queue").click();
+
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await expect(page.locator('.editor-items input[type="checkbox"]:checked')).toHaveCount(1);
   // The editorial pass: read what the AI makes of the episode before deciding
@@ -526,6 +614,40 @@ test("autopilot queue tiers proposals and QC measures the source without saving"
   await page.getByLabel("Gap (ms)").fill("320");
   await expect.poll(() => lastJoinRequest?.items?.find(item => item.id === "ai-0001")?.splice).toEqual({ gap_ms: 320 });
   expect(joinRequests).toBeGreaterThan(1);
+
+  // Loudness over time is a second measurement pass: nothing ran until now.
+  expect(loudnessRequests).toBe(0);
+  const loudnessChart = page.getByRole("img", { name: /Short-term and momentary loudness/ });
+  await expect(loudnessChart).toHaveCount(0);
+  await page.getByRole("button", { name: "Measure loudness", exact: true }).click();
+  await expect(loudnessChart).toBeVisible();
+  expect(loudnessRequests).toBe(1);
+  const stats = page.locator(".qc-loudness-stats");
+  await expect(stats.locator('[data-stat="integrated"] .mono')).toHaveText("-16.5");
+  await expect(stats.locator('[data-stat="lra"] .mono')).toHaveText("5.8");
+  await expect(stats.locator('[data-stat="truePeak"] .mono')).toHaveText("-0.4");
+  await expect(stats.locator('[data-stat="delta"] .mono')).toHaveText("-0.5");
+  // One window went over the -1 dBTP ceiling, and it is marked as one tick.
+  await expect(stats).toHaveAttribute("data-overshoots", "1");
+  await expect(page.locator(".qc-loudness-overshoots")).toContainText("Windows over the -1.0 dBTP ceiling: 1");
+  // The chart is sized by the column it sits in, not by a fixed width.
+  expect(await loudnessChart.evaluate((canvas: HTMLCanvasElement) => canvas.width)).toBeGreaterThan(0);
+  await page.screenshot({ path: testInfo.outputPath("queue-loudness.png"), fullPage: true });
+
+  // An async preview keeps its line in the status bar while it runs, with the
+  // part it is rendering and the Stop that ends it.
+  const renderRow = page.locator('[data-testid="status-bar-render"]');
+  await expect(renderRow).toHaveCount(0);
+  await tab("Preview").click();
+  await page.getByRole("button", { name: "Render edited preview", exact: true }).click();
+  await expect(renderRow).toContainText("Rendering voice 42%");
+  // The status bar's Stop is the editor's Cancel: one job, ended once.
+  await renderRow.getByRole("button", { name: "Stop render", exact: true }).click();
+  await expect(page.getByText("Render cancelled. Nothing was written.", { exact: true })).toBeVisible();
+  await expect(renderRow).toHaveCount(0);
+  expect(previewJob.status).toBe("cancelled");
+  expect(saves).toBe(0);
+  await tab("QC").click();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("queue-mobile.png"), fullPage: true });

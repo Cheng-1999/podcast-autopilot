@@ -35,8 +35,34 @@ Concurrent tabs retain different snapshots; identical content deduplicates.
 Writes are revision-checked and atomically replaced after flushing to disk.
 Limits are 4 MB per snapshot and 1000 snapshots/256 MB per part; nothing is
 automatically deleted. Limit failures require archiving old backup files.
-Full undo stacks, in-flight edits before backup confirmation, and server-crash
-termination of active jobs are not covered by this recovery mechanism.
+A project snapshot carries the undo stack too (up to 30 past and 10 future item
+arrays), so it is roughly an order of magnitude larger than a snapshot of the
+items alone and the per-part budget is spent that much faster. A backup whose
+stack would break the 4 MB cap is retried without the stack: the items are
+always saved, and only cross-session undo is given up.
+In-flight edits before backup confirmation and server-crash termination of
+active jobs are not covered by this recovery mechanism.
+
+Update (2026-09-12): undo now survives the session. The in-memory undo stack
+holds 200 steps instead of 100, and the newest 30 undo steps plus the newest 10
+redo steps travel with the draft: into the tab-local recovery draft, and into
+the project draft backup, inside the same content-addressed snapshot and the
+same 4 MB cap. **Restore draft**, and **Load into draft** on a project draft
+backup, bring that stack back, so Undo keeps working after a reload, a restarted
+server, or a different browser. The first Undo after a restore always undoes the
+restore itself; the steps behind it are the ones the earlier session took.
+A saved plan version carries no stack, and loading one stays an ordinary
+undoable edit. A draft that would exceed the size cap is stored without its
+stack rather than not stored at all: the items on screen are what must not be
+lost, and a stack that cannot be read is dropped the same way.
+
+Each row in the **Edits** list has **Revert**: it restores that row's saved
+state (enabled, removal mode, clip gain, fades, splice overrides) from the plan
+on disk, as one undoable change. It never moves the span or rewrites the reason,
+because those are decisions about audio rather than about the row. A row the
+saved plan never had, such as a manual cut or an accepted AI suggestion, and a
+row that already matches the saved plan, have nothing to revert to and the
+button is disabled.
 
 Open an episode, then choose **Audio Editor** (音訊編輯器). Run the episode
 first: the editor uses its cleaned WAV, existing plan, waveform peaks and transcript.
@@ -240,7 +266,11 @@ Text, number and select fields keep their normal keyboard behaviour.
 server answers with a job id; the browser follows that job over the existing
 event stream and falls back to polling `GET /jobs/{id}` when the stream drops.
 While it runs the Preview tab shows a thin progress bar, the percent in tabular
-figures, and **Cancel render**, which ends the job and writes nothing. A finished
+figures, and **Cancel render**, which ends the job and writes nothing. The same
+render also gets its own row in the status bar — `Rendering <part> NN%` with a
+**Stop render** button that ends the very same job — so a render stays visible
+and stoppable from any page, not only from the Preview tab. A long part stem is
+clipped there and kept in full in the row's tooltip. A finished
 preview is loaded into the player from its own media URL, so nothing is held as
 a blob in the browser and the file can be played with Range requests. A server
 that does not understand the async header still answers with the WAV in the
@@ -307,6 +337,12 @@ kind, reason (one line, full text on hover), confidence as a flat bar and a
 number, the review consensus badge when there is one, then A, B and **Accept**
 or **Skip**. Tier rules, missing-decision notes and reviewer votes sit in the
 collapsed block under the row; a tier with no rows is not rendered at all.
+When the splice guard analysed the candidate, that block also carries the join
+it predicts: the refined span, the gap it would need and where the gap comes
+from, the crossfade, and any flags the guard expects. These are predictions made
+before any render, not measurements, so they never carry a score; a decision
+recorded before the guard existed, or a run with `autopilot.join_guard: false`,
+simply has no such line.
 Accept enables that item in the draft as one undoable step; **Accept all auto**
 enables every still-disabled auto-tier item that has not been skipped, in a
 single step.
@@ -399,6 +435,27 @@ advisory. An amber DC offset reads as a warning, never as a failure: the dot and
 the words say the same thing. Long silence spans are listed and clickable: choosing one moves the
 selection and the playhead to that span. Export freshness reports `current`,
 `stale` with the mismatching inputs, or `unverified` when there is no receipt.
+
+### Loudness over time
+
+**Measure loudness** runs a second measurement pass over the whole part and
+plots it: short-term (3 s) as the primary line, momentary (400 ms) muted behind
+it, the integrated target on a blue rule inside its plus/minus 2 LU band, and
+every window whose true peak went over the ceiling as a red tick on the time
+axis. The chart is flat by design: 1 px lines, gridlines at 8 % opacity, no fills
+under the data (the plus/minus 2 LU band behind the target rule is the one tinted
+area). Its own source select chooses the cleaned source or the saved export, and
+the export option stays disabled until an export exists. Nothing is measured on
+mount and nothing rides along with a QC check: this is a separate ffmpeg pass,
+cached per file so a second press is free. Under the chart a four-cell mono stat
+row reads integrated, loudness range, max true peak and the delta from target,
+followed by how many measured windows went over the ceiling — every window, not
+the ticks, which collapse a run of overshoots that share a pixel column into one
+mark. Clicking the chart moves the playhead to that second while the cleaned
+source is the measured file; a chart measured on the export does not seek,
+because the exported timeline is the source minus every applied cut and the
+transport plays the source. When the output is mono and the run compensated for
+dual-mono measurement, the panel says so beside the target it used.
 
 ### Joins
 

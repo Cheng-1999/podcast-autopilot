@@ -1,4 +1,5 @@
 import type { PlanResponse, PlanItem, AISuggestedCut } from "../api/types";
+import { boundHistory, type History, type StoredHistory } from "./draft";
 
 export interface EditorSnapshot { plan: PlanResponse & { profile: { name: string } }; revision: string }
 export interface SavedVersion { revision: string; archived_at: string; compatible: boolean; readable: boolean; edits: number | null }
@@ -26,14 +27,36 @@ export async function listSavedVersions(episode: string, part: string, offset: n
   return (await checked(await fetch(`${endpoint(episode, part)}/history?offset=${offset}&drafts=${drafts}`))).json();
 }
 
-export async function loadSavedVersion(episode: string, part: string, version: string, revision: string, drafts = false): Promise<{ items: PlanItem[]; revision: string }> {
+/** A restored version. `history` comes back only for a project draft backup
+ * that carried one (`drafts=true`); a saved plan version never has one. */
+export async function loadSavedVersion(episode: string, part: string, version: string, revision: string, drafts = false): Promise<{ items: PlanItem[]; revision: string; history?: StoredHistory | null }> {
   return (await checked(await fetch(`${endpoint(episode, part)}/history/${encodeURIComponent(version)}?revision=${encodeURIComponent(revision)}&drafts=${drafts}`))).json();
 }
 
-export async function backupProjectDraft(episode: string, part: string, revision: string, items: PlanItem[], render?: unknown): Promise<void> {
+/** The project backup carries the undo stack beside the items, bounded here so
+ * a long session never grows the request: Undo then survives a reload, a
+ * restarted server, or a different browser.
+ *
+ * The stack is the expendable half. A plan long enough that 30 snapshots blow
+ * the server's 4 MB cap answers 413, and the retry drops `history` and keeps
+ * the items -- the same trade the tab-local sessionStorage draft makes, so a
+ * big part keeps the crash recovery it had before the stack rode along.
+ * Resolves true when the stack was stored, false when only the items were. */
+export async function backupProjectDraft(episode: string, part: string, revision: string, items: PlanItem[], render?: unknown, history?: History | null): Promise<boolean> {
   const payload: Record<string, unknown> = { revision, items };
   if (render) payload.render = render;
-  await checked(await fetch(`${endpoint(episode, part)}/draft-backups`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }));
+  const put = (body: Record<string, unknown>) => fetch(`${endpoint(episode, part)}/draft-backups`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  if (history) {
+    const response = await put({ ...payload, history: boundHistory(history) });
+    if (response.status !== 413) {
+      await checked(response);
+      return true;
+    }
+  }
+  await checked(await put(payload));
+  return !history;
 }
 
 export async function loadEditor(episode: string, part: string): Promise<EditorSnapshot> {

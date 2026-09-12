@@ -49,12 +49,16 @@ export const INITIAL_RUN_STATE: RunState = {
   logs: [],
 };
 
+/** The per-part pipeline, in the order `run.py` executes it. The stage grid
+ * draws one column per entry, so the order here is the order on screen. */
 export const ALL_PART_STAGES = [
   "probe",
   "clean",
   "plan-pauses",
   "transcribe",
   "plan-fillers",
+  "plan-repeats",
+  "autopilot",
   "audit",
   "apply",
 ] as const;

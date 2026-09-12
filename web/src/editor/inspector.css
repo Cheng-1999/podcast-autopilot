@@ -307,6 +307,59 @@
   background: var(--semantic-blue);
 }
 
+/* Loudness over time. The chart is the only picture in the inspector, so it
+   carries no frame of its own: a 1 px rule under the plot and mono stats. */
+.editor-qc .qc-loudness {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: var(--border-subtle);
+}
+
+.editor-qc .qc-loudness-plot {
+  width: 100%;
+  min-width: 0;
+}
+
+.editor-qc .qc-loudness-canvas {
+  display: block;
+  width: 100%;
+  height: 140px;
+}
+
+/* The crosshair is a promise the plot can keep only when a click seeks. */
+.editor-qc .qc-loudness-canvas[data-seekable="true"] {
+  cursor: crosshair;
+}
+
+.editor-qc .qc-loudness-legend,
+.editor-qc .qc-loudness-overshoots {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  margin: 0;
+}
+
+.editor-qc .qc-loudness-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px 8px;
+  border-top: var(--border-subtle);
+  padding-top: 6px;
+}
+
+.editor-qc .qc-loudness-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.editor-qc .qc-loudness-stat .mono {
+  color: var(--text-primary);
+  text-align: right;
+}
+
 /* The join score is evidence from the last export, not this row's decision:
    it sits behind the confidence number in muted ink. */
 .editor-queue .queue-join {
@@ -321,6 +374,8 @@
 
 @media (max-width: 760px) {
   .editor-qc .qc-table-wrap { overflow-x: auto; }
+  /* Four narrow cells become two rows of two rather than four unreadable ones. */
+  .editor-qc .qc-loudness-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   /* No room for six columns: the row wraps and keeps its reading order. */
   .editor-queue .queue-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
   /* Flex, not grid: an unbadged row would otherwise spend a gap on nothing.

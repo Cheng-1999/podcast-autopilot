@@ -22,10 +22,26 @@ interface StatusBarProps {
     stageCurrent?: number | null;
     stageTotal?: number | null;
   } | null;
+  /** A preview or export render this tab is following. It is not a pipeline
+   * run, so it gets its own row rather than sharing the job badge. */
+  renderJob?: {
+    jobId: string;
+    part: string;
+    mode: "preview" | "export";
+    progress: number | null;
+    cancel: () => void;
+  } | null;
   onShutdown?: () => void;
 }
 
-export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutdown }) => {
+/** Longest part stem shown in the status bar before it is clipped. */
+const RENDER_PART_MAX = 24;
+
+function shortPart(part: string): string {
+  return part.length > RENDER_PART_MAX ? `${part.slice(0, RENDER_PART_MAX - 1)}…` : part;
+}
+
+export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, renderJob, onShutdown }) => {
   const { t, locale } = useLocale();
   const tour = useTourOptional();
   const [now, setNow] = useState(() => Date.now());
@@ -135,7 +151,39 @@ export const StatusBar: React.FC<StatusBarProps> = ({ health, activeJob, onShutd
       </div>
 
       {/* Center: Active job monitor */}
-      <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+        {/* A render is the editor's job, not the pipeline's: its own line, with
+            the Cancel that ends it, so leaving the editor never hides it. */}
+        {renderJob && (
+          <div
+            data-testid="status-bar-render"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "6px",
+              padding: "2px 8px",
+              border: "1px solid rgba(76, 141, 255, 0.3)",
+              backgroundColor: "var(--surface-elevated)",
+              // Same pill as the pipeline-job badge beside it: one bar, one shape.
+              borderRadius: "var(--radius-max)",
+            }}
+          >
+            <span className="status-dot blue" />
+            <span className="mono tabular-nums" title={renderJob.part}
+              style={{ color: "var(--semantic-blue)", whiteSpace: "nowrap" }}>
+              {t("status.render", {
+                // A part stem is a file name and can be long: it is clipped
+                // here rather than allowed to widen the bar at 390 px, and the
+                // full stem stays in the tooltip.
+                part: shortPart(renderJob.part),
+                percent: formatDecimal(Math.max(0, Math.min(1, renderJob.progress ?? 0)) * 100, locale, 0),
+              })}
+            </span>
+            <button type="button" className="dense-btn" onClick={() => renderJob.cancel()}>
+              {t("status.renderCancel")}
+            </button>
+          </div>
+        )}
         {activeJob && activeJob.status === "running" ? (
           <div
             style={{

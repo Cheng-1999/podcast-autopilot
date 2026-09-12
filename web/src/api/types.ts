@@ -280,6 +280,13 @@ export interface ReceiptData {
     // -inf LUFS); both receipt writers serialise those as null, never NaN.
     input_i: number | null;
     input_tp: number | null;
+    /** Loudness preset the run normalised to: podcast, spotify, apple,
+     * youtube, ebu or custom. Absent in receipts written before presets. */
+    preset?: string | null;
+    /** The integrated target actually used, after any dual-mono compensation. */
+    target_i_effective?: number | null;
+    /** True when a mono output lowered the target by 3 LU. */
+    dual_mono_compensated?: boolean | null;
   };
   output: { path: string; sha256: string };
 }

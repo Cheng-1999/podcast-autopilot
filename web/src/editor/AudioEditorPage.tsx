@@ -10,7 +10,7 @@ import { cutlistUrl, startExportJob, startPreviewJob, useRenderJob } from "./ren
 import { SavedVersions } from "./SavedVersions";
 import { AIReviewHistory } from "./AIReviewHistory";
 import { ChannelMonitor, type MonitorMode } from "./channelMonitor";
-import { acceptRows, change, crossfadeCurveOf, isDirty, undo, redo, cutSelection, protectSelection, toggleEdit, updateItem, type History, type Selection } from "./draft";
+import { acceptRows, boundHistory, canRevertItem, change, crossfadeCurveOf, isDirty, undo, redo, cutSelection, protectSelection, restoreHistory, revertItem, toggleEdit, updateItem, type History, type Selection } from "./draft";
 import { Timeline } from "./Timeline";
 import { Overview } from "./Overview";
 import { EditorTranscript } from "./EditorTranscript";
@@ -166,7 +166,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     const timer = window.setTimeout(() => {
       setProjectBackupItems(backupIdentity);
       setProjectBackup("pending");
-      void backupProjectDraft(id, part, snapshot.revision, history.present, { ...((snapshot.plan.render as Record<string, unknown>) ?? {}), crossfade_curve: crossfadeCurve })
+      void backupProjectDraft(id, part, snapshot.revision, history.present, { ...((snapshot.plan.render as Record<string, unknown>) ?? {}), crossfade_curve: crossfadeCurve }, history)
         .then(() => { if (!cancelled) setProjectBackup("saved"); })
         .catch(err => { if (!cancelled) { setProjectBackup("failed"); setProjectBackupError((err as Error).message); } });
     }, 1500);
@@ -206,8 +206,11 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     try {
       if (dirty) {
         keepDraft.current = false;
-        const data: StoredDraft = { version: 1, revision: snapshot.revision, sourceHash: snapshot.plan.source.sha256, items: history.present, render: { crossfade_curve: crossfadeCurve } };
-        const raw = JSON.stringify(data);
+        const data: StoredDraft = { version: 1, revision: snapshot.revision, sourceHash: snapshot.plan.source.sha256, items: history.present, render: { crossfade_curve: crossfadeCurve }, history: boundHistory(history) };
+        let raw = JSON.stringify(data);
+        // The items are what must not be lost: an undo stack that would push
+        // the draft past the cap is dropped before the draft itself is.
+        if (raw.length > 4_000_000) raw = JSON.stringify({ ...data, history: undefined });
         if (raw.length > 4_000_000) throw new Error("Draft storage limit reached");
         sessionStorage.setItem(draftKey(id, part), raw);
       } else if (!keepDraft.current) sessionStorage.removeItem(draftKey(id, part));
@@ -405,7 +408,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
       const started = await startPreviewJob(id, part, snapshot.revision, history.present, renderConf());
       if (!mounted.current) return;
       if (started.blob) setPreview({ url: URL.createObjectURL(started.blob), items: itemsKey, blob: true });
-      else job.start(started.jobId, "preview");
+      else job.start(started.jobId, "preview", part);
     } catch (err) { if (mounted.current) setError((err as Error).message); }
     finally { if (mounted.current) { setBusy(false); setRendering(false); } }
   }
@@ -416,7 +419,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     setBusy(true); setError(""); setExportInfo(null); selectTab("preview");
     try {
       const jobId = await startExportJob(id, part, snapshot.revision);
-      if (mounted.current) job.start(jobId, "export");
+      if (mounted.current) job.start(jobId, "export", part);
     } catch (err) { if (mounted.current) setError((err as Error).message); }
     finally { if (mounted.current) setBusy(false); }
   }
@@ -446,7 +449,9 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
   return <>
     <header className="editor-header">
       {identity}
-      <div className="editor-actions">
+      {/* The undo depth is state a human can only infer from a disabled button;
+          naming it here is what lets a test say the restored stack came back. */}
+      <div className="editor-actions" data-undo-depth={history.past.length} data-redo-depth={history.future.length}>
         <button className="dense-btn" disabled={busy || !history.past.length} onClick={() => setHistory(undo)}>{t("editor.undo")}</button>
         <button className="dense-btn" disabled={busy || !history.future.length} onClick={() => setHistory(redo)}>{t("editor.redo")}</button>
         <span className="editor-status" role="status">{dirty ? t("review.unsaved") : saved ? t("editor.saved") : ""}</span>
@@ -473,7 +478,9 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
       <div className="editor-toolbar">
         <button className="dense-btn primary" disabled={busy || !recovery || !canRestore(recovery, snapshot.revision, snapshot.plan.source.sha256)} onClick={() => {
           if (!recovery) return;
-          setHistory(change(history, recovery.items));
+          // The stack comes back with the items, so Undo works across a reload
+          // or a change of browser; the first Undo still undoes the restore.
+          setHistory(current => restoreHistory(current, recovery.items, recovery.history));
           // A draft written before render settings joined the draft keeps the
           // saved plan's own curve.
           if (recovery.render) setCrossfadeCurve(crossfadeCurveOf(recovery.render));
@@ -693,6 +700,22 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
                   <button className="dense-btn" title={t("editor.auditionOriginal")} disabled={busy || auditioning !== null} onClick={() => void handleAudition("original", item.id)}>B</button>
                 </div>
               )}
+              {/* Back to what the saved plan says about this row -- enabled,
+                  mode, gain, fades, splice -- as one undoable change. A row the
+                  saved plan never had has nothing to revert to and shows no
+                  button; one that already matches it shows a disabled one.
+                  Restoring an `enabled` that would now sit under a protected
+                  region is refused the way the checkbox refuses it. */}
+              {snapshot.plan.items.some(saved => saved.id === item.id) && (
+              <button className="dense-btn editor-revert" title={t("editor.revertHint")}
+                disabled={busy || backupPending || !canRevertItem(history.present, snapshot.plan.items, item.id)}
+                onClick={() => {
+                  try {
+                    setHistory(change(history, revertItem(history.present, snapshot.plan.items, item.id)));
+                    setSaved(false); setError("");
+                  } catch { setError(t("editor.protectedError")); }
+                }}>{t("editor.revert")}</button>
+              )}
               <label><input type="checkbox" aria-label={`${t(item.kind === "protect" ? "editor.protectEnabled" : item.kind === "cut" ? "editor.cutEnabled" : "editor.proposal")} ${formatTimeTenths(item.start, locale)}`} checked={item.enabled} disabled={busy || backupPending} onChange={() => {
                 try { setHistory(change(history, toggleEdit(history.present, item.id))); setSaved(false); setError(""); }
                 catch { setError(t("editor.protectedError")); }
@@ -712,7 +735,9 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
             try {
               const result = await loadSavedVersion(id, part, version, snapshot.revision, drafts);
               if (!mounted.current) return;
-              setHistory(current => change(current, result.items)); setSaved(false);
+              // A project draft backup carries its undo stack; a saved plan
+              // version does not, and restores with an empty one as before.
+              setHistory(current => restoreHistory(current, result.items, result.history)); setSaved(false);
             } catch (err) { if (mounted.current) setError((err as Error).message); }
             finally { if (mounted.current) setBusy(false); }
           }} />)}
@@ -721,6 +746,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
           {panel("qc", <QCPanel id={id} part={part} disabled={busy || backupPending} editedAvailable={exported} refreshKey={qcRefresh}
             auditionable={itemId => history.present.some(item => item.id === itemId)}
             onSelect={(range, itemId) => focusRange(range, itemId)}
+            onSeek={seconds => seek(seconds)}
             onAudition={(mode, itemId) => void handleAudition(mode, itemId)} />)}
           {panel("preview", <section className="editor-preview">
             <div><h2>{t("editor.preview")}</h2><p>{t("editor.previewHint")}</p></div>

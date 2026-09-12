@@ -45,7 +45,8 @@
 .editor-panel { min-width: 0; max-height: 480px; overflow: auto; }
 .editor-panel .editor-surface, .editor-panel .editor-preview, .editor-panel .editor-items { border: none; background: none; padding: 0; }
 .editor-panel .editor-preview, .editor-panel .editor-surface { margin-bottom: 12px; }
-.editor-item { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: var(--border-subtle); }
+.editor-item { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 0; border-bottom: var(--border-subtle); }
+.editor-revert { flex: 0 0 auto; }
 .editor-item label { font-size: var(--font-size-sm); display: flex; align-items: center; gap: 5px; }
 .editor-ab { display: flex; gap: 4px; }
 .editor-gain { font-size: var(--font-size-xs); color: var(--text-muted); }
