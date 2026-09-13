@@ -1,9 +1,10 @@
 # Professional podcast editor: architecture and delivery gates
 
-Status: active implementation, not complete. Date: 2026-09-12 (was 2026-09-11).
-Tree at the time of writing: `feat/dashboard` HEAD 77b90d4 plus the uncommitted
-Part D work, pytest 968 passed / 1 skipped, vitest 438 passed, Playwright
-`editor.e2e.ts` 8/8, `tsc -b` clean (Part D for 968 / 438 / 8; Part C for
+Status: active implementation, not complete. Date: 2026-09-13 (was 2026-09-12).
+Tree at the time of writing: `feat/dashboard` HEAD fa7843c plus the uncommitted
+Part E work, pytest 1053 passed / 1 skipped, vitest 486 passed, Playwright
+`editor.e2e.ts` 10/10, `tsc -b` clean (Part E for 1053 / 486 / 10; Part D for
+968 / 438 / 8; Part C for
 883 / 387 / 8; afba1fe for pytest 805 and bc415a6 for vitest 360 and 7/7 before
 it; earlier baseline in ops/reports/2026-09-10-lead-notes.md). The one skip is
 `tests/test_loudness_meter.py::test_symlinked_part_audio_is_refused`, which
@@ -50,7 +51,8 @@ expands deployment risk before resolving current workflow defects.
 |---|---|---|---|
 | Audio foundation | Preserve mono/stereo through cleanup; per-channel waveforms; verified loudness/true peak | Actual stereo fixtures with distinct signals and no cross-channel mixing, mono regression, export inspection | Cleanup: 8 tests pass, including all denoiser paths; old cached audio unchanged; end-to-end export migration unverified |
 | Durable project | Server-side proposals, decisions, autosaved draft revisions, restore/version browser, conflict handling | Restart/browser change/crash recovery and concurrent-write tests | Proposal archives, saved-version browser, immutable project draft snapshots implemented; restart/deduplication/source/revision checks tested. Part D put a bounded undo stack (newest 30 past / 10 future item arrays) inside the same content-addressed draft snapshot, so undo survives a reload, a restarted server and a browser change; the stack is dropped rather than the draft when the 4 MB cap would break. Suggestion dismissals remain browser-local, and the stored stack is bounded, not the full history |
-| Manual editing | Trim/split/ripple delete, restore saved cuts, gain/fades, per-channel audition, transcript seeking, region protection | Interaction tests + actual rendered sample/duration comparisons | Cut revision/recovery, source-channel audition and no-cut protected regions implemented. Clip gain (-12..+12 dB) and fade in/out with tri/qsin/esin/log/hsin curves now actually render: derived keeps inherit the covering keep's gain/fade, fade-in applies to the first carved fragment and fade-out to the last, and gain on a `cut` item is documented as not rendered (e5f6377; real-ffmpeg check: -6 dB lowers output RMS by 6.0 +/- 0.5 dB, `tests/test_apply_gain_fades.py`). Transcript is word-level: click seeks, drag or shift-click selects a word range into the shared selection, so a transcript selection can be cut with the existing cut action (3050821). Undo/redo holds 200 changes in memory and its newest 30/10 steps ride along with the draft backup (Part D), so it survives a reload; dismissals stay browser-local. Each **Edits** row also has **Revert**, restoring that row's saved enabled/mode/gain/fades/splice state as one undoable change, refused when it would re-enable a cut inside protected audio |
+| Manual editing | Trim/split/ripple delete, restore saved cuts, gain/fades, per-channel audition, transcript seeking, region protection | Interaction tests + actual rendered sample/duration comparisons | Cut revision/recovery, source-channel audition and no-cut protected regions implemented. Clip gain (-12..+12 dB) and fade in/out with tri/qsin/esin/log/hsin curves now actually render: derived keeps inherit the covering keep's gain/fade, fade-in applies to the first carved fragment and fade-out to the last, and gain on a `cut` item is documented as not rendered (e5f6377; real-ffmpeg check: -6 dB lowers output RMS by 6.0 +/- 0.5 dB, `tests/test_apply_gain_fades.py`). Transcript is word-level: click seeks, drag or shift-click selects a word range into the shared selection, so a transcript selection can be cut with the existing cut action (3050821). Undo/redo holds 200 changes in memory and its newest 30/10 steps ride along with the draft backup (Part D), so it survives a reload; dismissals stay browser-local. Each **Edits** row also has **Revert**, restoring that row's saved enabled/mode/gain/fades/splice state as one undoable change, refused when it would re-enable a cut inside protected audio. A new removal now **absorbs** the cuts it covers (Part E1, `plan.absorb_for_cut` server-side and `draft.absorbCut` in the browser, one rule): an enabled `cut` wholly inside the range is removed and its id appended to the new item's `reason` as `absorbs: <ids>`, a partly overlapping one is trimmed to the piece outside, a remnant under 10 ms is absorbed instead, a covered `filler`/`repeat` proposal is dropped and named (the audit refuses a proposal outside every keep span, enabled or not), and one Undo takes the whole thing back. Enabled `protect` is still refused as `protected`, a `fade` as `overlap`, and a `mute` absorbs nothing, so it is refused over any cut; `audit_plan` stays the gate and also rejects duplicate item ids. AI candidates use the non-absorbing carve, so the queue never offers a suggestion the autopilot would drop (`tests/test_absorb_cuts.py`, endpoint parity in `tests/test_server.py`, `web/test/editor-draft.test.ts`) |
+| Episode splitting | One recording edited once and published as several episodes: boundaries in source time, per-episode MP3, chapters, receipt and tags | Split validation, source-to-edited mapping, per-episode durations against a real render, chapters filed in the right episode, cache-key and round-trip tests | **done (Part E2)**. `EditPlan.splits` carries `{id, at, title, episode}` in source time, omitted from the document when empty so a pre-Part-E plan round-trips byte-identically; `audit.split_errors` gates strictly increasing order, the 30 s minimum gap, `(0, duration)`, unique ids, a boundary inside an enabled cut/mute or protect, and a unique episode number (another split's or the manifest's own, since both would write the same `ep<NN>.mp3`). The part receipt records a `segments` map and `apply.output_time_for_source` maps source to edited time, snapping a split inside a removed span forward to the next kept sample. `run.render_episode_splits` cuts each range out of the already-rendered part WAVs (`atrim`, 5 ms edge fades) and assembles each into `out/<id>/ep<NN>/ep<NN>.mp3` with its own receipt, `chapters.json` and ID3 tags; chapters are re-based per episode. Surfaces: **Episodes** inspector tab, **Split here** on editorial structure rows, dashed episode rules on the minimap/timeline/transcript, one deliverables row per episode, `RUN_REPORT.md`'s `### Episodes (N)` table, and CLI `splits ... --at/--title/--episode` and `--list`. Evidence: `tests/test_splits.py` + `tests/test_absorb_cuts.py` 51 cases inside pytest 1053 (byte-identical render with and without splits, two episodes assembled for real within 50 ms of their edited-time ranges, a chapter filed across a real 10 s intro, an older plan loading with `splits: []`, the assemble cache key moving with a split, the apply key not), `web/test/episodes-panel.test.tsx` inside vitest 486, and a Playwright split scenario inside 10/10. Not done: no real show has been split, listened to and published (the lead's EP5 two-episode check was still running when this was written), so nothing here carries a quality claim |
 | AI CLI adapters | Claude, Codex, Antigravity health/config/auth diagnostics; bounded structured execution; provenance | Synthetic transcript smoke test for every installed provider, malformed/error/timeout tests | Built-in launchers and ai-check implemented; immutable run evidence and read-only history API added; Claude synthetic round-trip passes; model/vendor identity, Codex/Antigravity runtime and Windows isolation unverified |
 | Cross-checking | Independent review, agreement/disagreement display, abstention/failure distinct from approval | Seeded ambiguous edits, failed provider, contradictory reviewer tests | Optional three-label CLI review path, persisted votes and editor display implemented; synthetic unit tests pass; real providers unverified (ADR-001) |
 | Autopilot | Analysis -> proposed edit plan -> independent review -> policy/audit -> optional auto-apply -> QC | End-to-end fixtures plus curated real-episode evaluation; uncertain edits go to human queue | Policy engine `src/podcast_autopilot/autopilot.py` tiers pause/filler/repeat/AI candidates into `auto` / `review` / `rejected` under protected regions, `audit_plan`, the profile removal budget and a mode gate; contract in docs/AUTOPILOT-SPEC.md (763219b). Profile `autopilot:` block defaults to mode `review`, which enables nothing. Surfaces: CLI `autopilot <episode.yaml> [--part] [--ai]`, run stage between `plan-repeats` and `audit` (archived AI votes only), `POST/GET .../editor/autopilot`, Queue tab in the editor. 31 engine cases in `tests/test_autopilot.py` plus endpoint/stage/CLI cases inside pytest 580. Not done: mode `full` auto-enables an AI cut only on unanimous Claude/Codex/Antigravity approval, and those three providers are still built-in launchers with no qualification run against real CLIs (ADR-001), so `full` has never been exercised end to end; no measured accuracy exists (see benchmark row). Editorial pass added as a second candidate source (afba1fe, `src/podcast_autopilot/ai_editorial.py`): a configured CLI reads the whole transcript and returns typed marks; `cut` and `tighten` become audited candidates carrying `origin: "editorial"` and the mark's severity through the same three-reviewer pass and the same tiers (severity is reported, never an input to a tiering rule), `keep` becomes a disabled `protect` proposal, `chapter`/`flag`/`structure`/`summary` are stored only. On demand only, no new `run` stage. Live contract checks were synthetic: claude 6 s, antigravity 54 s, codex blocked by an exhausted ChatGPT usage limit until 2026-09-15 (afba1fe). Splice-quality guard added (Part D): with `autopilot.join_guard: true` (default) the engine runs the splice engine **once** over the whole surviving candidate set before the mode gate and demotes a candidate to `review` with `join quality: <reason>` when the predicted join cuts inside a phrase (no silence within the window on either side), was clamped to a neighbouring cut, leaves no pause at all on a non-filler cut, leaves a filler pause above `gap_max_ms` that the word guard or a protected region blocked from being trimmed, or could not be analysed. The guard only demotes, never promotes and never touches an edit a human enabled; every decision it looked at carries a `join` prediction (`refined`, `gap_ms`, `gap_source`, `crossfade_ms`, `predicted_flags`), and `splice.enabled: false` stamps `join guard off` instead. The prediction is of the candidate set, not of one edit in isolation, so the export's join can differ (documented in docs/API.md) |
@@ -201,6 +203,50 @@ no implementation report):
   alone by the Part D frontend lane.
 - No real episode has been listened to against the loudness meter, and no human
   has scored a guard demotion, so neither carries an accuracy claim.
+
+Added 2026-09-13 by the Part E lanes (sources:
+`ops/reports/2026-09-13-part-e-backend.md` and `-frontend.md`,
+`ops/reports/2026-09-13-review-part-e-backend.md` and `-frontend.md`,
+`ops/reports/2026-09-13-fix-part-e-backend.md` "Deliberately not fixed",
+`ops/reports/2026-09-13-fix-part-e-frontend.md` "Low findings" and "Open"):
+
+- Every episode of a split recording gets the manifest's intro, outro and BGM,
+  because each range is assembled through `assemble_from_manifest` on its own.
+  That is right for a recording serialized into separate episodes and wrong for
+  one continuous programme cut into parts, and there is no per-episode override.
+- Chapter filing assumes manifest chapter times are on the **finished export's**
+  timeline (`intro + parts + 0.5 s room tone between parts + outro`), so
+  `run.episode_ranges` / `rebase_chapters` shift the selection window by the
+  intro's duration plus `assemble.ROOM_TONE_GAP_S` per preceding part boundary.
+  A manifest that timed its chapters on the edited-parts-only timeline files
+  them in the wrong episode, and nothing detects which convention was used.
+- Carved-piece ids still differ between the browser (`<id>-<newid>-a`) and the
+  server (`<id>-a`), and a cut split inside an older cut takes the first free
+  `<id>-b`, `-b2`, ... Nothing reads those ids, so the divergence is cosmetic,
+  but it means item-id uniqueness is enforced only by `audit_plan`'s
+  duplicate-item-id check at save time, not by either carve. Making the two
+  schemes identical needs an id-uniqueness pass on both sides.
+- `nextEpisodeNumber` is highest + 1 regardless of where the split is inserted,
+  so a boundary added before an existing one is numbered out of source order.
+  The collision refusal (a number another episode or the manifest already
+  carries) removes the harm; renumbering by source order is a behaviour change
+  the spec does not ask for.
+- The persisted undo stack stays item-only: the server's `DraftHistory` model
+  validates `list[list[PlanItem]]`, so undo across a reload walks the items with
+  the draft's current splits attached rather than a per-step split list.
+  Changing it is a backend-lane model change.
+- A stale `out/<id>/ep<NN>/` directory left behind by a renumbering is not
+  pruned. Deleting rendered MP3s has no undo and would have to decide about a
+  directory a human put there; the symptom is an orphan nobody links to. Needs a
+  deliberate policy (prune, or list orphans in `RUN_REPORT.md`).
+- The Episodes tab computes each episode's edited length from the draft, not
+  from the receipt's segment map, so it answers before any render has happened
+  and can differ from what the render measured.
+- The split-inside-a-protected-region 422 text is exercised only through a
+  mocked response (`web/test/editor-api.test.ts`), not against the real endpoint.
+- No real show has been split, assembled, listened to and published. The lead's
+  EP5 two-episode check was running when this was written; until it lands, Part
+  E carries test evidence only and no quality claim.
 
 Visual polish queued by the lead from the e2e screenshots: hide the native
 `<audio controls>` widget behind a custom play/pause plus mono time (keep the

@@ -1,15 +1,108 @@
 # Changelog
 
-## Unreleased — 2026-09-12
+## Unreleased — 2026-09-13
 
 Autopilot policy engine, one-screen editor workspace, the splice engine that
 makes approved cuts sound right, the AI editorial pass, Part C (async
 cancellable render jobs, mute mode, per-span tighten recovery, an honest
-benchmark and cut-list export) and Part D (a splice-quality guard in the
+benchmark and cut-list export), Part D (a splice-quality guard in the
 autopilot, loudness presets with the EBU true-peak rule, cross-session undo,
-a loudness meter, decode clustering and a render row in the status bar).
-pytest 968 (1 skipped), vitest 438, Playwright 8/8.
+a loudness meter, decode clustering and a render row in the status bar) and
+Part E (a cut that absorbs the cuts it covers, and one recording published as
+several episodes). pytest 1053 (1 skipped), vitest 486, Playwright 10.
 
+- `0dcee05` feat(split): a new removal absorbs the enabled cuts it covers, and
+  one recording can be published as several episodes. `plan.absorb_for_cut` is
+  the one rule behind both `POST .../plan/cuts` and the editor: an enabled `cut`
+  wholly inside the new range is removed and its id appended to the new item's
+  `reason` as `absorbs: <ids>`, a partly overlapping one is trimmed to the piece
+  outside the range, a remnant shorter than 10 ms is absorbed instead of left as
+  a sliver, and a `filler`/`repeat` proposal whose audio the range covers is
+  dropped and named in `dropped_proposals` (the audit requires every proposal to
+  sit inside a keep span whether or not it is enabled). Enabled `protect` is
+  still refused as `protected`, a `fade` still as `overlap`, and a
+  `mode: "mute"` never absorbs anything, so it is still refused over any `cut`,
+  enabled or not; the refused path leaves every item untouched so `audit_plan`
+  stays the single gate. AI candidates never absorb: `routes._audit_candidates`
+  and `autopilot._merge_ai_suggestions` share the non-absorbing carve, so the
+  queue never offers a suggestion the autopilot would silently drop.
+  `EditPlan.splits` adds `{id, at, title, episode}` boundaries in **source**
+  time, omitted from the document when empty so a pre-Part-E plan round-trips
+  byte-identically; `audit.split_errors` gates strictly increasing order, the
+  30 s minimum gap (`audit.MIN_SPLIT_GAP_S`), `(0, duration)`, unique ids, a
+  boundary inside an enabled cut/mute or protected region, and a unique episode
+  number (no split may claim another split's number or the manifest's own, since
+  both episodes would be written to the same `ep<NN>.mp3`). The part receipt
+  gains a `segments` map (`source_start/source_end/output_start/output_end`, one
+  row per kept span, additive and omitted when a caller renders without it), and
+  `apply.output_time_for_source` maps a source time into the render, snapping a
+  split inside a removed span forward to the next kept sample.
+  `run.render_episode_splits` cuts each episode's range out of the
+  already-rendered part WAVs (sample-accurate `atrim`, 5 ms edge fades) and
+  assembles each one separately into `out/<id>/ep<NN>/ep<NN>.mp3` with its own
+  receipt, `chapters.json` and ID3 tags; chapters are re-based per episode and a
+  chapter at exactly the split point starts the new one. `apply` still writes
+  exactly one `<part>.edited.wav` per part, byte-identical with and without
+  splits; the `assemble` cache key mixes in the splits only when one exists, and
+  the `apply` key projects them out, so no existing render is invalidated on
+  upgrade. `RUN_REPORT.md` gains an `### Episodes (N)` table, the deliverables
+  response gains `episodes: [{episode, title, mp3, receipt, chapters_json,
+  duration}]` with `final_mp3` still pointing at the first episode, and
+  `python -m podcast_autopilot splits <episode.yaml> [--part] --at <timecode>
+  --title --episode` / `--list` adds and lists boundaries through the same audit
+  and `save_plan_with_history`. Limits: **every episode gets the manifest's
+  intro/outro/BGM**, which is right for a serialized recording and wrong for one
+  continuous programme, and there is no per-episode override; chapter filing
+  assumes manifest chapter times are on the finished export's timeline
+  (`intro + parts + 0.5 s room tone between parts + outro`) and shifts the
+  selection window by the intro duration plus `assemble.ROOM_TONE_GAP_S` per
+  preceding part boundary, so a manifest that timed its chapters some other way
+  files them in the wrong episode; a cut split inside an older cut leaves two
+  remnants whose ids are the original plus the first free `<id>-b`, `-b2`, ...,
+  which is a naming convention, not a stable identity; and a part with splits
+  but no segment map is refused (`re-run the part's apply stage (--force)`)
+  rather than guessed at. A stale `ep<NN>` directory left behind by a renumbering
+  is not pruned. pytest 1053 (1032 before), 1 skipped.
+- `1cd54f7` feat(editor): the workspace draws episodes and absorbs cuts.
+  `draft.absorbCut` applies the same absorption rule client-side, so the status
+  line reports how many smaller cuts a removal took with it and one Undo brings
+  the removal and every cut it swallowed back together; the refusals for
+  protected audio, a fade and a mute are unchanged. `History` now carries
+  `{items, splits}` in one stack, so `change`/`undo`/`redo`, the dirty rule, the
+  tab draft, the project backup and the navigation guard cover splits with the
+  logic they already had. A new **Episodes** inspector tab between Edits and AI
+  lists one row per episode (number, title, source range, edited length),
+  **Add split at playhead**, inline number/title committed on blur or Enter,
+  **Remove split** and click-to-seek; a number another episode already carries,
+  the manifest's own included, is refused where it is typed. A split the plan
+  left unnumbered reads as one past the episode before it, so the browser never
+  shows a blank number, and a split on a cut's first sample is refused in the
+  browser exactly as the server refuses it. The editorial structure rows gained
+  **Split here**, splits draw as a white dashed rule with the episode number on
+  the minimap and detail timeline and as a titled rule in the transcript, and the
+  Deliverables page lists one row per episode. Limits: the persisted undo stack
+  stays item-only (the server's `DraftHistory` model validates
+  `list[list[PlanItem]]`), so undo across a reload walks the items with the
+  draft's current splits attached rather than a per-step split list; the Episodes
+  tab computes each episode's edited length from the draft rather than from the
+  receipt's segment map; and the ids of carved pieces still differ between the
+  browser (`<id>-<newid>-a`) and the server (`<id>-a`), which nothing reads but
+  which means id uniqueness is enforced only by `audit_plan`'s duplicate-item-id
+  check on save. vitest 486 (444 before), Playwright 10 (8 before), `tsc -b`
+  clean, `eslint` 0 errors, `impeccable detect` clean.
+- `(docs commit)` docs: `docs/PART-E-SPEC.md`, the contract both lanes were built
+  against, plus the absorption table and the **Episode Splitting** section in
+  `docs/API.md` (plan splits, draft splits, the receipt segment map, rendering
+  and the CLI), the absorption and **Episodes** sections in
+  `docs/AUDIO-EDITOR.md`, this README's editor and split sections, and the
+  Part E rows in `docs/PRO-EDITOR-ROADMAP.md`. Deliberate deviations from the
+  spec are written down where they landed: a `filler`/`repeat` proposal inside a
+  new removal is **dropped**, not disabled (the audit cannot accept a proposal
+  outside every keep span), and AI suggestions never absorb.
+  **Not verified on a real show yet**: the lead's end-to-end check on EP5 (a
+  two-episode split assembled for real) is still running, and no listening pass
+  has been done on a split export, so no quality claim is made here. Evidence so
+  far is the test suite only.
 - `5e9fe26` feat(quality): an `auto` autopilot decision must now also *sound*
   right. Before the mode gate the engine runs the splice engine **once** over
   the whole candidate plan (every candidate that cleared the tiering rules,

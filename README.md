@@ -375,8 +375,22 @@ render**。取消是真的停下來：ffmpeg 行程樹會被砍掉、半成品�
 它只和同一集的 `run`／`clips` 互斥，而且同一個 part 一次只能有一個渲染工作（否則回
 409，訊息會指出正在跑的 job id）。
 
-## 編輯器：跨 session undo、Revert 與響度圖
+## 編輯器：剪輯吸收、跨 session undo、Revert 與響度圖
 
+- **剪輯吸收（新剪輯吸收範圍內的既有剪輯）**：真實的 part 幾乎每三十秒就有一個停頓剪輯，
+  以前要拉一段更大的移除，得先把裡面每個小剪輯還原。現在選取範圍包含既有剪輯時不再報
+  「此範圍與既有剪輯或淡化重疊」：新的移除會**吸收**完全落在範圍內的啟用剪輯（那些 id
+  寫進新項目 `reason` 的 `absorbs: <ids>` 後綴），只有部分重疊的剪輯修剪成落在範圍外的
+  那一段，修剪後剩不到 10 ms 就一併吸收，不留下接不起來的碎片；停用的剪輯直接移除，
+  因為那段音訊反正被蓋掉了。落在範圍內的 filler／repeat 提案會被**丟棄**並在結果裡列名
+  （`dropped_proposals`）：同一次移除把它們所在的 keep 挖掉了，而 audit 要求提案不論
+  `enabled` 與否都必須完整落在某個 keep 內。整件事是一次可 undo 的變更，一步 Undo 就把
+  移除與被它吞掉的剪輯一起還原，標題列下方的狀態列會說這一刀帶走了幾個小剪輯。
+  仍然拒絕的三種情況：範圍蓋到啟用中的 `protect`（受保護音訊，那是人說不行）、範圍蓋到
+  `fade`（淡化不是移除，沒有東西可以被取代）、以及 `mode: "mute"` 蓋到既有剪輯（mute 的
+  定義就是不動時間軸，所以一律以 overlap 拒絕）。瀏覽器端（`draft.absorbCut`）與
+  `POST /api/episodes/{id}/parts/{part}/plan/cuts`（`plan.absorb_for_cut`）套用同一條
+  規則，audit 仍然是最後的閘門。
 - **Undo 跨重新載入與換瀏覽器**：記憶體裡的 undo 堆疊從 100 步提高到 200 步，而最新的
   30 步 undo 與 10 步 redo 會跟著草稿一起存：存進這個分頁的本地復原草稿，也存進專案草稿
   備份（放在同一份 content-addressed 快照裡，共用同一個 4 MB 上限）。按 **Restore draft**，
@@ -406,6 +420,61 @@ render**。取消是真的停下來：ffmpeg 行程樹會被砍掉、半成品�
 - **狀態列的渲染工作**：預覽或匯出在跑的時候，狀態列多一列 `Rendering <part> NN%` 與
   **Stop render**，停的就是同一個 job，所以離開 Preview 分頁也看得到、停得掉。part 名稱
   太長會截斷，完整名稱放在那一列的 tooltip 裡。
+
+## 一段錄音切成多集
+
+一次錄很長、要分成好幾集發佈時，不必先把錄音切檔再各自剪。錄音只編輯一次、只渲染一次
+（`apply` 仍然只寫出一個 `<part>.edited.wav`，有沒有 split 都逐位元相同），分集發生在
+`assemble` 那一步。
+
+**流程**：先照平常的方式把整段錄音編輯完（停頓、語助詞、重複、手動剪輯、protect），
+再標出每一集從哪裡開始。加 split 有兩個入口：編輯器 inspector 的 **Episodes** 分頁
+（在 Edits 與 AI 之間）按 **Add split at playhead**，或 Queue 上方 Editorial 區塊裡每一個
+段落邊界的 **Split here**。每個 split 帶一個集數與一個標題，兩者都在列上直接改，離開欄位
+或按 Enter 才提交（所以打一個標題是一步 undo，不是每打一個字一步）。第一集永遠從 0 開始，
+用 manifest 自己的集數與標題。最後按 **Save & apply** 跑完整條 pipeline。
+Split 與 items 共用同一個 undo 堆疊，Undo／Redo 會一起走，也一起算進「未儲存的變更」、
+一起存進分頁草稿與專案草稿備份。Split 在 minimap 與詳細時間軸上畫成一條帶集數的白色虛線，
+在逐字稿裡畫成一條帶標題的分隔線。
+
+**規則**（`audit_plan` 是閘門，每一條錯誤訊息都會指名是哪個 split，存檔時伺服器回 422）：
+
+- `at` 是**來源時間**（秒），和 `PlanItem` 的 `start`／`end` 同一條時間軸
+- 必須嚴格遞增，且兩個邊界至少相隔 **30 秒**（`audit.MIN_SPLIT_GAP_S`）
+- 必須落在 `(0, duration)` 之內
+- 不可落在啟用中的 `cut`／`mute` 項目裡，也不可落在啟用中的 `protect` 區段裡：一集若從
+  被渲染移除的音訊開始，它沒有第一個 sample。項目的第一個 sample 算在裡面、最後那個邊界
+  不算，前後端讀法一致
+- 集數不可重複：不能跟另一個 split 相同，也不能是 manifest 自己的集數（沒寫 `episode` 的
+  split 表示「前一集加一」，那個解析出來的號碼一樣算數）。每一集都寫到
+  `out/<id>/ep<NN>/ep<NN>.mp3`，號碼撞號的話第二次渲染會蓋掉第一次
+
+**輸出**：`run.render_episode_splits` 把每一集的範圍從已經渲染好的 part WAV 切出來
+（sample-accurate `atrim`、前後各 5 ms 淡化），再各自跑一次 assemble，所以每一集都有
+`out/<episode>/ep<NN>/ep<NN>.mp3`、自己的 receipt、自己的 `chapters.json` 與自己的 ID3 tag
+（標題取自該 split）。章節依各集重新定基準：落在某一集範圍內的章節換算成那一集自己的
+時間軸，剛好落在 split 點上的章節屬於新的一集；因為 manifest 的章節時間是**成品匯出**的
+時間軸（intro + 各 part + part 之間 0.5 秒 room tone + outro），換算時會先扣掉 intro 長度
+與每個先前 part 邊界的 `assemble.ROOM_TONE_GAP_S`。**每一集都會套上 manifest 的
+intro／outro／BGM**，所以邊界上的章節會落在新一集的 intro 之後。多 part 的 manifest：
+split 是掛在 part 上的，依 part 順序套用，part 2 的 split 開始的那一集接在 part 1 的內容
+之後。`assemble` 的 stage cache key 含每一個 split，所以移動邊界會重新匯出；
+`RUN_REPORT.md` 多一個 `### Episodes (N)` 表列出產出的每一集。
+
+Deliverables 頁面每一集一列，帶集數、標題、長度、MP3、章節與 receipt；沒有 split 的 run
+仍然只顯示 `final_mp3` 指到的那一列。
+
+CLI 也可以加 split 與列出 split：
+
+```powershell
+python -m podcast_autopilot splits <episode.yaml> [--part <stem>] --at 33:00 --title "EP10 券商與投行" --episode 10
+python -m podcast_autopilot splits <episode.yaml> [--part <stem>] --list
+```
+
+`--at` 吃 `mm:ss`、`hh:mm:ss` 或純秒數；`--part` 只有多 part 的 episode 才需要。這個指令走
+和編輯器同一個 `audit_plan` 閘門、透過 `save_plan_with_history` 寫入（被換掉的版本會存進
+`editor-history/`，所以有還原點），成功印一行 JSON，任何拒絕都 exit 1。沒有給 `--episode`
+時該 split 的集數就是「前一集加一」。
 
 ## 剪輯清單（cut list）匯出
 
