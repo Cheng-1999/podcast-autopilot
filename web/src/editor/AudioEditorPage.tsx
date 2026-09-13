@@ -10,9 +10,10 @@ import { cutlistUrl, startExportJob, startPreviewJob, useRenderJob } from "./ren
 import { SavedVersions } from "./SavedVersions";
 import { AIReviewHistory } from "./AIReviewHistory";
 import { ChannelMonitor, type MonitorMode } from "./channelMonitor";
-import { acceptRows, boundHistory, canRevertItem, change, crossfadeCurveOf, isDirty, undo, redo, cutSelection, protectSelection, restoreHistory, revertItem, toggleEdit, updateItem, type History, type Selection } from "./draft";
+import { isSplitError, acceptRows, addSplit, canRevertItem, changeItems, changeSplits, crossfadeCurveOf, cutSelectionResult, editId, isDirty, liftStored, nextEpisodeNumber, numberedSplits, storedHistoryOf, undo, redo, protectSelection, restoreHistory, revertItem, toggleEdit, updateItem, type History, type Selection } from "./draft";
 import { Timeline } from "./Timeline";
 import { Overview } from "./Overview";
+import { EpisodesPanel } from "./EpisodesPanel";
 import { EditorTranscript } from "./EditorTranscript";
 import { AISuggestions } from "./AISuggestions";
 import { ReviewQueue } from "./ReviewQueue";
@@ -47,11 +48,13 @@ export function AudioEditorPage() {
     {error && <p role="alert">{error.message}</p>}
     {!episode ? <><header className="editor-header">{identity}</header><p>{t("editor.loading")}</p></> :
       !active ? <><header className="editor-header">{identity}</header><p>{t("editor.prepare")}</p></> :
-        <EditorSession key={`${id}/${active}`} id={id} part={active} reapply={episode.reapply_command} exported={exported} identity={identity} setGuard={fn => { guard.current = fn; }} />}
+        <EditorSession key={`${id}/${active}`} id={id} part={active} reapply={episode.reapply_command} exported={exported}
+          baseEpisode={episode.episode ?? 1} baseTitle={episode.title ?? ""}
+          identity={identity} setGuard={fn => { guard.current = fn; }} />}
   </section>;
 }
 
-const TABS = ["queue", "edits", "ai", "versions", "qc", "preview"] as const;
+const TABS = ["queue", "edits", "episodes", "ai", "versions", "qc", "preview"] as const;
 type Tab = typeof TABS[number];
 const TAB_STORAGE = "autopilot.editor.tab";
 
@@ -62,11 +65,19 @@ function storedTab(): Tab {
   } catch { return "queue"; }
 }
 
-function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id: string; part: string; reapply: string | null; exported: boolean; identity: ReactNode; setGuard: (fn: () => boolean) => void }) {
+function EditorSession({ id, part, reapply, exported, baseEpisode, baseTitle, identity, setGuard }: { id: string; part: string; reapply: string | null; exported: boolean; baseEpisode: number; baseTitle: string; identity: ReactNode; setGuard: (fn: () => boolean) => void }) {
   const { t, locale } = useLocale();
   const navigate = useNavigate();
   const [snapshot, setSnapshot] = useState<EditorSnapshot | null>(null);
-  const [history, setHistory] = useState<History>({ past: [], present: [], future: [] });
+  const [history, setHistory] = useState<History>({ past: [], present: { items: [], splits: [] }, future: [] });
+  // One stack carries both halves of the draft, so a split is exactly as
+  // undoable as a cut and the dirty rule, the backup and the guard see both.
+  const { items, splits } = history.present;
+  // Every read-only view of the splits takes them with the episode numbers
+  // already resolved, so a CLI-made split (no `episode` key at all) draws its
+  // real number instead of "undefined". The Episodes tab keeps the raw list:
+  // it edits the splits, and must not write a number the human never chose.
+  const drawnSplits = useMemo(() => numberedSplits(splits, baseEpisode), [splits, baseEpisode]);
   const [selection, setSelection] = useState<Selection>({ start: 0, end: 0 });
   const [time, setTime] = useState(0);
   const [zoom, setZoom] = useState(1);
@@ -138,17 +149,20 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
   const editorialKeeps = useMemo(() => marksOfKind(editorial, "keep").map(mark => ({ start: mark.start, end: mark.end })), [editorial]);
   const editorialStructure = useMemo(() => sectionsOf(editorial).map(section => ({ start: section.start, title: section.title })), [editorial]);
   const [chaptersNotice, setChaptersNotice] = useState("");
+  /** What the last cut absorbed, tagged with the draft it describes: the line
+   * belongs to that one click and disappears with the next edit. */
+  const [cutNotice, setCutNotice] = useState<{ key: string; text: string } | null>(null);
   /** The chapter JSON on screen, used whenever the clipboard is unavailable. */
   const [chaptersText, setChaptersText] = useState("");
   const profileName = snapshot?.plan.profile.name ?? "";
   // Same query key as AISuggestions: the status is fetched once and shared.
   const aiStatus = useQuery({ queryKey: ["ai-suggest-status", profileName], queryFn: () => fetchAiSuggestStatus(profileName), enabled: profileName !== "" });
   const aiReady = Boolean(aiStatus.data?.configured && aiStatus.data.executable_available);
-  const itemsKey = JSON.stringify(history.present);
+  const itemsKey = JSON.stringify(items);
   // The chapter notice describes one click, not the session: the next draft
   // change retires it and the JSON box with it.
   useEffect(() => { setChaptersNotice(""); setChaptersText(""); }, [itemsKey]);
-  const backupIdentity = JSON.stringify([snapshot?.revision, itemsKey, crossfadeCurve]);
+  const backupIdentity = JSON.stringify([snapshot?.revision, itemsKey, JSON.stringify(splits), crossfadeCurve]);
   const backupStatus = projectBackupItems === backupIdentity ? projectBackup : "pending";
   // The crossfade curve is exported audio, not a viewing preference: it counts
   // as an unsaved change everywhere items do.
@@ -166,7 +180,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     const timer = window.setTimeout(() => {
       setProjectBackupItems(backupIdentity);
       setProjectBackup("pending");
-      void backupProjectDraft(id, part, snapshot.revision, history.present, { ...((snapshot.plan.render as Record<string, unknown>) ?? {}), crossfade_curve: crossfadeCurve }, history)
+      void backupProjectDraft(id, part, snapshot.revision, items, splits, { ...((snapshot.plan.render as Record<string, unknown>) ?? {}), crossfade_curve: crossfadeCurve }, history)
         .then(() => { if (!cancelled) setProjectBackup("saved"); })
         .catch(err => { if (!cancelled) { setProjectBackup("failed"); setProjectBackupError((err as Error).message); } });
     }, 1500);
@@ -179,7 +193,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     try {
       const result = await loadEditor(id, part);
       if (!mounted.current || generation !== loadingGeneration.current) return;
-      setSnapshot(result); setHistory({ past: [], present: result.plan.items, future: [] }); setSaved(false);
+      setSnapshot(result); setHistory({ past: [], present: { items: result.plan.items, splits: result.plan.splits ?? [] }, future: [] }); setSaved(false);
       setCrossfadeCurve(crossfadeCurveOf(result.plan.render));
       keepDraft.current = false;
       if (!initializedView.current) {
@@ -206,7 +220,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     try {
       if (dirty) {
         keepDraft.current = false;
-        const data: StoredDraft = { version: 1, revision: snapshot.revision, sourceHash: snapshot.plan.source.sha256, items: history.present, render: { crossfade_curve: crossfadeCurve }, history: boundHistory(history) };
+        const data: StoredDraft = { version: 1, revision: snapshot.revision, sourceHash: snapshot.plan.source.sha256, items, splits, render: { crossfade_curve: crossfadeCurve }, history: storedHistoryOf(history) };
         let raw = JSON.stringify(data);
         // The items are what must not be lost: an undo stack that would push
         // the draft past the cap is dropped before the draft itself is.
@@ -283,12 +297,30 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
       const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
       // Computed here, not inside the updater: an updater can run during render,
       // where an overlap throw escapes this catch and tears down the editor.
-      const next = protectSelection(history.present, range, duration, `protect-${token}`, t("editor.protectedRegion"));
-      setHistory(current => change(current, next));
+      const next = protectSelection(items, range, duration, `protect-${token}`, t("editor.protectedRegion"));
+      setHistory(current => changeItems(current, next));
       setSaved(false); setError("");
     } catch (err) {
       const reason = (err as Error).message;
       setError(t(reason === "overlap" ? "editor.overlapError" : reason === "range" ? "editor.rangeError" : "editor.protectedError"));
+    }
+  }
+
+  /** A structure boundary becomes an episode boundary: the next episode number,
+   * an empty title to fill in on the Episodes tab, one undo step. A refused
+   * split says why rather than moving the draft. */
+  function splitAt(at: number) {
+    try {
+      // Computed here, not inside the updater: `addSplit` throws on every
+      // refusal, and an updater can run during render, where the throw escapes
+      // this catch and tears down the editor instead of showing the message.
+      const next = addSplit(splits, items, at, duration, editId("split"), nextEpisodeNumber(splits, baseEpisode));
+      setHistory(current => changeSplits(current, next));
+      setSaved(false); setError(""); setCutNotice(null);
+    } catch (err) {
+      const reason = (err as Error).message;
+      const itemId = (err as { itemId?: string }).itemId ?? "";
+      setError(isSplitError(reason) ? t(`editor.split.${reason}`, { item: itemId }) : reason);
     }
   }
 
@@ -307,12 +339,13 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
   const cut = useCallback(() => {
     if (busy || backupPending) return;
     try {
-      // getRandomValues also works on the dashboard's plain-HTTP LAN URL.
-      const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
-      const next = cutSelection(history.present, selection, duration, `manual-${token}`);
-      setHistory(change(history, next)); setError(""); setSaved(false);
+      // A larger removal supersedes the enabled cuts inside it rather than
+      // being refused by them; the status line says how many it took with it.
+      const next = cutSelectionResult(items, selection, duration, editId("manual"));
+      setHistory(changeItems(history, next.items)); setError(""); setSaved(false);
+      setCutNotice(next.absorbed.length ? { key: JSON.stringify(next.items), text: t(next.absorbed.length === 1 ? "editor.absorbedOne" : "editor.absorbed", { count: next.absorbed.length }) } : null);
     } catch (err) { setError(t((err as Error).message === "protected" ? "editor.protectedError" : (err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); }
-  }, [busy, backupPending, history, selection, duration, t]);
+  }, [busy, backupPending, history, items, selection, duration, t]);
   async function playSource() {
     if (!audio.current) return;
     editedAudio.current?.pause();
@@ -338,7 +371,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
         mode,
         crossfade_ms: (snapshot.plan.render as { crossfade_ms?: number } | undefined)?.crossfade_ms,
         crossfade_curve: crossfadeCurve,
-        items: history.present,
+        items: items,
       });
       if (mounted.current) {
         if (auditionUrl) URL.revokeObjectURL(auditionUrl);
@@ -385,7 +418,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     if (!snapshot || busy || backupPending) return;
     setBusy(true); setError("");
     try {
-      const result = await saveEditor(id, part, snapshot.revision, history.present, renderConf());
+      const result = await saveEditor(id, part, snapshot.revision, items, renderConf(), splits);
       // The echoed canonical items and render settings make dirty=false,
       // clearing the backup effect.
       keepDraft.current = false;
@@ -405,7 +438,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     audio.current?.pause(); editedAudio.current?.pause(); auditionAudio.current?.pause();
     previewItems.current = itemsKey;
     try {
-      const started = await startPreviewJob(id, part, snapshot.revision, history.present, renderConf());
+      const started = await startPreviewJob(id, part, snapshot.revision, items, renderConf());
       if (!mounted.current) return;
       if (started.blob) setPreview({ url: URL.createObjectURL(started.blob), items: itemsKey, blob: true });
       else job.start(started.jobId, "preview", part);
@@ -425,13 +458,13 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
   }
   function acceptSuggestion(suggestion: { start: number; end: number; reason: string }): boolean {
     try {
-      const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
-      setHistory(current => change(current, cutSelection(current.present, suggestion, duration, `ai-${token}`, suggestion.reason)));
+      const id = editId("ai");
+      setHistory(current => changeItems(current, cutSelectionResult(current.present.items, suggestion, duration, id, suggestion.reason).items));
       setSaved(false); setError(""); return true;
     } catch (err) { setError(t((err as Error).message === "protected" ? "editor.protectedError" : (err as Error).message === "overlap" ? "editor.overlapError" : "editor.rangeError")); return false; }
   }
-  const selectedItem = selectedItemId ? history.present.find(it => it.id === selectedItemId) : undefined;
-  const matchedItem = selectedItem ?? (validRange ? (history.present.find(it => Math.abs(it.start - selection.start) < 0.01 && Math.abs(it.end - selection.end) < 0.01) ?? history.present.find(it => it.kind === "keep" && it.start <= selection.start && it.end >= selection.end)) : undefined);
+  const selectedItem = selectedItemId ? items.find(it => it.id === selectedItemId) : undefined;
+  const matchedItem = selectedItem ?? (validRange ? (items.find(it => Math.abs(it.start - selection.start) < 0.01 && Math.abs(it.end - selection.end) < 0.01) ?? items.find(it => it.kind === "keep" && it.start <= selection.start && it.end >= selection.end)) : undefined);
   const editable = ["cut", "filler", "repeat", "protect"];
   const played = duration > 0 ? Math.max(0, Math.min(100, time / duration * 100)) : 0;
   const shortcuts: Array<[string, string]> = [
@@ -467,6 +500,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
     </header>
     {error && <p className="editor-error" role="alert">{error}</p>}
     {chaptersNotice && <p className="editor-notice" role="status">{chaptersNotice}</p>}
+    {cutNotice?.key === itemsKey && <p className="editor-notice" role="status">{cutNotice.text}</p>}
     {/* No clipboard on the LAN's plain-HTTP origin: the JSON has to be readable
         and selectable here, or the action delivers nothing at all. */}
     {chaptersText && <textarea className="editor-chapters-json mono" readOnly rows={8} value={chaptersText}
@@ -480,7 +514,8 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
           if (!recovery) return;
           // The stack comes back with the items, so Undo works across a reload
           // or a change of browser; the first Undo still undoes the restore.
-          setHistory(current => restoreHistory(current, recovery.items, recovery.history));
+          const restored = recovery.splits ?? [];
+          setHistory(current => restoreHistory(current, { items: recovery.items, splits: restored }, liftStored(recovery.history, restored)));
           // A draft written before render settings joined the draft keeps the
           // saved plan's own curve.
           if (recovery.render) setCrossfadeCurve(crossfadeCurveOf(recovery.render));
@@ -550,10 +585,10 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
           </label>}
         </div>
         {peaksError && <p role="alert">{peaksError.message}</p>}
-        <Overview peaks={peaks?.peaks ?? []} duration={duration} items={history.present} offset={offset} span={span} time={time} disabled={busy || backupPending} onOffset={moveView} />
+        <Overview peaks={peaks?.peaks ?? []} duration={duration} items={items} splits={drawnSplits} offset={offset} span={span} time={time} disabled={busy || backupPending} onOffset={moveView} />
         {/* The minimap is the pointer scrubber; this thin range is its keyboard equivalent. */}
         <label className="editor-scroll">{t("editor.position")}<input type="range" min="0" max={Math.max(0, duration - duration / zoom)} step="0.01" value={Math.min(offset, duration - duration / zoom)} onChange={e => moveView(Number(e.target.value))} /></label>
-        <Timeline id={id} part={part} peaks={peaks?.peaks ?? []} duration={duration} items={history.present} selection={selection} time={time} zoom={zoom} offset={offset} disabled={busy || backupPending} label={t("editor.hint")} onSelect={selectRange} onSeek={seek} />
+        <Timeline id={id} part={part} peaks={peaks?.peaks ?? []} duration={duration} items={items} splits={drawnSplits} selection={selection} time={time} zoom={zoom} offset={offset} disabled={busy || backupPending} label={t("editor.hint")} onSelect={selectRange} onSeek={seek} />
         <div className="editor-toolbar editor-selection">
           <label>{t("editor.start")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.start) ? selection.start : ""} disabled={busy} onChange={e => selectRange({ ...selection, start: e.target.valueAsNumber })} /></label>
           <label>{t("editor.end")}<input type="number" min="0" max={duration} step="0.01" value={Number.isFinite(selection.end) ? selection.end : ""} disabled={busy} onChange={e => selectRange({ ...selection, end: e.target.valueAsNumber })} /></label>
@@ -561,7 +596,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
           <button className="dense-btn" disabled={!validRange || busy || backupPending} onClick={() => {
             try {
               const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
-              setHistory(change(history, protectSelection(history.present, selection, duration, `protect-${token}`, t("editor.protectedRegion"))));
+              setHistory(changeItems(history, protectSelection(items, selection, duration, `protect-${token}`, t("editor.protectedRegion"))));
               setSaved(false); setError("");
             } catch { setError(t("editor.protectedError")); }
           }}>{t("editor.protectSelection")}</button>
@@ -586,21 +621,21 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
               <input type="number" min="-12" max="12" step="0.5" value={matchedItem.gain_db ?? 0} disabled={busy || backupPending} onChange={e => {
                 const val = e.target.valueAsNumber;
                 const gain = Number.isFinite(val) ? val : null;
-                setHistory(change(history, updateItem(history.present, matchedItem.id, { gain_db: gain })));
+                setHistory(changeItems(history, updateItem(items, matchedItem.id, { gain_db: gain })));
                 setSaved(false);
               }} />
             </label>
             <label>{t("editor.fadeIn")}
               <input type="number" min="0" max="5" step="0.01" value={matchedItem.fade_in_s ?? 0} disabled={busy || backupPending} onChange={e => {
                 const val = e.target.valueAsNumber;
-                setHistory(change(history, updateItem(history.present, matchedItem.id, { fade_in_s: Number.isFinite(val) && val > 0 ? val : null })));
+                setHistory(changeItems(history, updateItem(items, matchedItem.id, { fade_in_s: Number.isFinite(val) && val > 0 ? val : null })));
                 setSaved(false);
               }} />
             </label>
             <label>{t("editor.fadeOut")}
               <input type="number" min="0" max="5" step="0.01" value={matchedItem.fade_out_s ?? 0} disabled={busy || backupPending} onChange={e => {
                 const val = e.target.valueAsNumber;
-                setHistory(change(history, updateItem(history.present, matchedItem.id, { fade_out_s: Number.isFinite(val) && val > 0 ? val : null })));
+                setHistory(changeItems(history, updateItem(items, matchedItem.id, { fade_out_s: Number.isFinite(val) && val > 0 ? val : null })));
                 setSaved(false);
               }} />
             </label>
@@ -615,7 +650,7 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
                     onClick={() => {
                       // "cut" is the default: it is cleared, not stored, so a
                       // round trip back leaves the plan exactly as it was.
-                      setHistory(change(history, updateItem(history.present, matchedItem.id, { mode: mode === "mute" ? "mute" : undefined })));
+                      setHistory(changeItems(history, updateItem(items, matchedItem.id, { mode: mode === "mute" ? "mute" : undefined })));
                       setSaved(false);
                     }}>{t(`editor.mode.${mode}`)}</button>
                 ))}
@@ -624,10 +659,10 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
             {/* What the splice engine will do to this cut, and the three ways
                 to overrule it. Undefined clears the override without leaving a
                 null behind in the plan. */}
-            <JoinStrip id={id} part={part} revision={snapshot.revision} items={history.present} item={matchedItem}
+            <JoinStrip id={id} part={part} revision={snapshot.revision} items={items} item={matchedItem}
               render={renderConf()} disabled={busy || backupPending}
               onOverride={splice => {
-                setHistory(change(history, updateItem(history.present, matchedItem.id, { splice: splice ?? undefined })));
+                setHistory(changeItems(history, updateItem(items, matchedItem.id, { splice: splice ?? undefined })));
                 setSaved(false);
               }} />
           </div>
@@ -639,8 +674,8 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
       </section>
       <div className="editor-columns">
         <div className="editor-transcript">
-          <EditorTranscript segments={transcript?.segments ?? []} items={history.present} currentTime={time} disabled={busy || backupPending}
-            viewStart={windowStart} viewMoveId={viewMoveId} keeps={editorialKeeps} structure={editorialStructure}
+          <EditorTranscript segments={transcript?.segments ?? []} items={items} currentTime={time} disabled={busy || backupPending}
+            viewStart={windowStart} viewMoveId={viewMoveId} keeps={editorialKeeps} structure={editorialStructure} splits={drawnSplits}
             onSeek={seek} onSelect={selectRange} onSelectItem={setSelectedItemId} />
         </div>
         <div className="editor-inspector">
@@ -648,14 +683,14 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
             {TABS.map(name => <button key={name} type="button" role="tab" id={`editor-tab-${name}`} aria-controls={`editor-panel-${name}`}
               aria-selected={tab === name} className={`dense-btn${tab === name ? " primary" : ""}`} onClick={() => selectTab(name)}>{t(`editor.tab.${name}`)}</button>)}
           </div>
-          {panel("queue", <ReviewQueue id={id} part={part} profile={snapshot.plan.profile.name} revision={snapshot.revision} items={history.present}
+          {panel("queue", <ReviewQueue id={id} part={part} profile={snapshot.plan.profile.name} revision={snapshot.revision} items={items}
             disabled={busy || backupPending} dirty={dirty} aiReady={aiReady}
             onRun={result => {
               // One undo step back to the pre-run draft; the stored recovery
               // draft stays until the next edit or save.
               keepDraft.current = true;
               setSnapshot({ plan: result.plan, revision: result.revision });
-              setHistory(current => change(current, result.plan.items));
+              setHistory(current => changeItems(current, result.plan.items));
               setCrossfadeCurve(crossfadeCurveOf(result.plan.render));
               setPreview(null); setSaved(false); setError("");
             }}
@@ -664,9 +699,9 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
               try {
                 // Accepting from the queue writes the row's mode with the same
                 // change, so one undo takes both back.
-                const toggled = toggleEdit(history.present, itemId);
+                const toggled = toggleEdit(items, itemId);
                 const next = mode ? updateItem(toggled, itemId, { mode: mode === "mute" ? "mute" : undefined }) : toggled;
-                setHistory(current => change(current, next)); setSaved(false); setError("");
+                setHistory(current => changeItems(current, next)); setSaved(false); setError("");
               }
               catch { setError(t("editor.protectedError")); }
             }}
@@ -677,17 +712,18 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
                 // takes the whole bulk accept back. Computed from the closure
                 // for the same reason as onToggle: acceptRows throws on
                 // protected audio and the catch has to see it.
-                const next = acceptRows(history.present, rows);
-                setHistory(current => change(current, next)); setSaved(false); setError("");
+                const next = acceptRows(items, rows);
+                setHistory(current => changeItems(current, next)); setSaved(false); setError("");
               }
               catch { setError(t("editor.protectedError")); }
             }}
             onAudition={(mode, itemId) => void handleAudition(mode, itemId)}
             onProtect={range => protectRange(range)}
+            onSplit={at => splitAt(at)}
             onUseChapters={chapters => void copyChapters(chapters)} />)}
           {panel("edits", <section data-tour="item-list" className="editor-items"><h2>{t("editor.edits")}</h2>
-            {!history.present.some(item => editable.includes(item.kind)) && <p>{t("editor.empty")}</p>}
-            {history.present.filter(item => editable.includes(item.kind)).map(item => <div className="editor-item" key={item.id}>
+            {!items.some(item => editable.includes(item.kind)) && <p>{t("editor.empty")}</p>}
+            {items.filter(item => editable.includes(item.kind)).map(item => <div className="editor-item" key={item.id}>
               <button className="editor-range" onClick={() => focusRange({ start: item.start, end: item.end }, item.id)}>
                 <span className="mono">{formatTimeTenths(item.start, locale)} – {formatTimeTenths(item.end, locale)}</span>
                 <span>{item.reason || item.kind}</span>
@@ -708,22 +744,26 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
                   region is refused the way the checkbox refuses it. */}
               {snapshot.plan.items.some(saved => saved.id === item.id) && (
               <button className="dense-btn editor-revert" title={t("editor.revertHint")}
-                disabled={busy || backupPending || !canRevertItem(history.present, snapshot.plan.items, item.id)}
+                disabled={busy || backupPending || !canRevertItem(items, snapshot.plan.items, item.id)}
                 onClick={() => {
                   try {
-                    setHistory(change(history, revertItem(history.present, snapshot.plan.items, item.id)));
+                    setHistory(changeItems(history, revertItem(items, snapshot.plan.items, item.id)));
                     setSaved(false); setError("");
                   } catch { setError(t("editor.protectedError")); }
                 }}>{t("editor.revert")}</button>
               )}
               <label><input type="checkbox" aria-label={`${t(item.kind === "protect" ? "editor.protectEnabled" : item.kind === "cut" ? "editor.cutEnabled" : "editor.proposal")} ${formatTimeTenths(item.start, locale)}`} checked={item.enabled} disabled={busy || backupPending} onChange={() => {
-                try { setHistory(change(history, toggleEdit(history.present, item.id))); setSaved(false); setError(""); }
+                try { setHistory(changeItems(history, toggleEdit(items, item.id))); setSaved(false); setError(""); }
                 catch { setError(t("editor.protectedError")); }
               }} />{t(item.kind === "protect" ? "editor.protectEnabled" : item.kind === "cut" ? "editor.cutEnabled" : "editor.proposal")}</label>
             </div>)}
           </section>)}
+          {panel("episodes", <EpisodesPanel splits={splits} items={items} duration={duration} time={time}
+            baseEpisode={baseEpisode} baseTitle={baseTitle} disabled={busy || backupPending}
+            onChange={next => { setHistory(current => changeSplits(current, next)); setSaved(false); setError(""); }}
+            onSeek={seconds => { seek(seconds); moveView(Math.max(0, seconds - span / 2)); }} />)}
           {panel("ai", <>
-            <AISuggestions key={`${id}/${part}/${snapshot.plan.profile.name}/${snapshot.plan.source.sha256}`} id={id} part={part} profile={snapshot.plan.profile.name} sourceHash={snapshot.plan.source.sha256} items={history.present} disabled={busy || backupPending}
+            <AISuggestions key={`${id}/${part}/${snapshot.plan.profile.name}/${snapshot.plan.source.sha256}`} id={id} part={part} profile={snapshot.plan.profile.name} sourceHash={snapshot.plan.source.sha256} items={items} disabled={busy || backupPending}
               onSelect={suggestion => focusRange(suggestion)} onAccept={acceptSuggestion} />
             <AIReviewHistory key={`history/${id}/${part}/${snapshot.plan.profile.name}`} id={id} part={part} profile={snapshot.plan.profile.name} disabled={busy || backupPending}
               onSelect={suggestion => focusRange(suggestion)} onAccept={acceptSuggestion} />
@@ -737,14 +777,15 @@ function EditorSession({ id, part, reapply, exported, identity, setGuard }: { id
               if (!mounted.current) return;
               // A project draft backup carries its undo stack; a saved plan
               // version does not, and restores with an empty one as before.
-              setHistory(current => restoreHistory(current, result.items, result.history)); setSaved(false);
+              const restored = result.splits ?? [];
+              setHistory(current => restoreHistory(current, { items: result.items, splits: restored }, liftStored(result.history, restored))); setSaved(false);
             } catch (err) { if (mounted.current) setError((err as Error).message); }
             finally { if (mounted.current) setBusy(false); }
           }} />)}
           {/* Check export measures the saved export on disk, so only a real
               export enables it: a browser preview is never that file. */}
           {panel("qc", <QCPanel id={id} part={part} disabled={busy || backupPending} editedAvailable={exported} refreshKey={qcRefresh}
-            auditionable={itemId => history.present.some(item => item.id === itemId)}
+            auditionable={itemId => items.some(item => item.id === itemId)}
             onSelect={(range, itemId) => focusRange(range, itemId)}
             onSeek={seconds => seek(seconds)}
             onAudition={(mode, itemId) => void handleAudition(mode, itemId)} />)}

@@ -3,7 +3,7 @@ import { act, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PlanItem, TranscriptSegment } from "../src/api/types";
-import { EditorTranscript, coversUnit, findHits, flattenUnits, hitAfter, hitIndexByUnit, keepMarks, markFor, rangeBetween, segmentUnits, structureBoundaries } from "../src/editor/EditorTranscript";
+import { EditorTranscript, coversUnit, findHits, flattenUnits, hitAfter, hitIndexByUnit, keepMarks, markFor, rangeBetween, segmentUnits, splitBoundaries, structureBoundaries } from "../src/editor/EditorTranscript";
 
 vi.mock("../src/i18n", () => ({
   useLocale: () => ({ locale: "en", t: (key: string) => key }),
@@ -177,6 +177,30 @@ describe("editorial marks in the transcript", () => {
     expect(rules[1].nextElementSibling?.className).toBe("tx-seg");
     // A rule is a label, not a control: nothing in it is clickable.
     expect(rules[1].querySelector("button")).toBeNull();
+    expect(words()).toHaveLength(8);
+  });
+
+  it("groups an episode split above the segment it starts, like a structure rule", () => {
+    const split = { id: "split-1", at: 3.2, title: "EP10 Careers", episode: 10 };
+    expect([...splitBoundaries(segments, [split]).entries()]).toEqual([[2, [split]]]);
+    expect(splitBoundaries(segments, [{ ...split, at: 99 }]).size).toBe(0);
+  });
+
+  it("renders an episode split as a numbered rule of its own", () => {
+    render(<EditorTranscript segments={segments} items={items} currentTime={0} disabled={false}
+      structure={[{ start: 3.2, title: "Careers" }]}
+      splits={[{ id: "split-1", at: 3.2, title: "EP10 Careers", episode: 10 }]}
+      onSeek={() => {}} onSelect={() => {}} onSelectItem={() => {}} />);
+    const split = container.querySelector(".tx-split")!;
+    expect(split).not.toBeNull();
+    // The number is what tells the two rules apart at a glance.
+    expect(split.querySelector(".tx-split-number")?.textContent).toBe("10");
+    expect(split.textContent).toBe("10EP10 Careers");
+    expect(split.getAttribute("data-episode")).toBe("10");
+    // It reuses the structure rule's layout and sits above it.
+    expect(split.className).toBe("tx-structure tx-split");
+    expect(split.nextElementSibling?.className).toBe("tx-structure");
+    expect(container.querySelectorAll(".tx-split")).toHaveLength(1);
     expect(words()).toHaveLength(8);
   });
 });

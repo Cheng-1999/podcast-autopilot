@@ -26,6 +26,8 @@ export interface ReviewQueueProps {
   onAudition: (mode: "cut" | "original", itemId: string) => void;
   /** Enable a keep mark as a protected region on the draft, undoably. */
   onProtect: (range: { start: number; end: number }) => void;
+  /** Start a new episode at a structure boundary the editorial pass found. */
+  onSplit: (at: number) => void;
   /** Hand the editorial chapter points to the page; it copies them out. */
   onUseChapters: (chapters: EditorialChapter[]) => void;
 }
@@ -224,7 +226,7 @@ export function ReviewQueue(props: ReviewQueueProps) {
     <section className="editor-queue">
       <EditorialBlock
         id={id} part={part} profile={profile} revision={revision} disabled={disabled} dirty={dirty}
-        onSelect={props.onSelect} onProtect={props.onProtect} onUseChapters={props.onUseChapters}
+        onSelect={props.onSelect} onProtect={props.onProtect} onSplit={props.onSplit} onUseChapters={props.onUseChapters}
       />
 
       <div className="queue-head">

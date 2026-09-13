@@ -1,8 +1,8 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import type { PlanItem, TranscriptSegment } from "../api/types";
+import type { PlanItem, SplitPoint, TranscriptSegment } from "../api/types";
 import { formatTimeShort } from "../lib/format";
 import { useLocale } from "../i18n";
-import type { Selection } from "./draft";
+import type { NumberedSplit, Selection } from "./draft";
 
 /** One clickable unit: a transcribed word, or a whole segment when the
  * transcript carries no word timings. */
@@ -84,11 +84,21 @@ export function structureBoundaries(
   segments: TranscriptSegment[],
   structure: Array<{ start: number; title: string }>,
 ): Map<number, Array<{ start: number; title: string }>> {
-  const map = new Map<number, Array<{ start: number; title: string }>>();
-  for (const section of [...structure].sort((a, b) => a.start - b.start)) {
-    const segment = segments.find(entry => entry.end > section.start);
+  return boundariesAt(segments, structure, section => section.start);
+}
+
+/** Episode splits grouped the same way, so the split rule and the structure
+ * rule land above the same word a boundary at that time would. */
+export function splitBoundaries<T extends SplitPoint>(segments: TranscriptSegment[], splits: T[]): Map<number, T[]> {
+  return boundariesAt(segments, splits, split => split.at);
+}
+
+function boundariesAt<T>(segments: TranscriptSegment[], entries: T[], timeOf: (entry: T) => number): Map<number, T[]> {
+  const map = new Map<number, T[]>();
+  for (const entry of [...entries].sort((a, b) => timeOf(a) - timeOf(b))) {
+    const segment = segments.find(candidate => candidate.end > timeOf(entry));
     if (!segment) continue;
-    map.set(segment.id, [...(map.get(segment.id) ?? []), section]);
+    map.set(segment.id, [...(map.get(segment.id) ?? []), entry]);
   }
   return map;
 }
@@ -191,10 +201,12 @@ interface Props {
   keeps?: Array<{ start: number; end: number }>;
   /** Editorial structure boundaries, drawn as a titled rule in the flow. */
   structure?: Array<{ start: number; title: string }>;
+  /** Episode splits, drawn as the same rule with the episode number on it. */
+  splits?: NumberedSplit[];
 }
 
 /** Transcript-driven editing: read the words, select them, cut what you read. */
-export function EditorTranscript({ segments, items, currentTime, disabled, viewStart, viewMoveId, keeps, structure, onSeek, onSelect, onSelectItem }: Props) {
+export function EditorTranscript({ segments, items, currentTime, disabled, viewStart, viewMoveId, keeps, structure, splits, onSeek, onSelect, onSelectItem }: Props) {
   const { t, locale } = useLocale();
   const [query, setQuery] = useState("");
   const body = useRef<HTMLDivElement>(null);
@@ -211,6 +223,7 @@ export function EditorTranscript({ segments, items, currentTime, disabled, viewS
   const marks = useMemo(() => units.map(unit => markFor(unit.start, unit.end, items)), [units, items]);
   const keepClasses = useMemo(() => keepMarks(units, keeps ?? []), [units, keeps]);
   const boundaries = useMemo(() => structureBoundaries(segments, structure ?? []), [segments, structure]);
+  const splitLines = useMemo(() => splitBoundaries(segments, splits ?? []), [segments, splits]);
   const activeIndex = useMemo(() => units.findIndex(unit => currentTime >= unit.start && currentTime < unit.end), [units, currentTime]);
   const offsets = useMemo(() => {
     const map = new Map<number, number>();
@@ -325,6 +338,10 @@ export function EditorTranscript({ segments, items, currentTime, disabled, viewS
       {segments.map(segment => {
         const base = offsets.get(segment.id) ?? 0;
         return <Fragment key={segment.id}>
+        {(splitLines.get(segment.id) ?? []).map(split => <p className="tx-structure tx-split" key={`split-${split.id}`} data-episode={split.episode}>
+          <span className="tx-split-number mono tabular-nums">{split.episode}</span>
+          <span className="tx-structure-title">{split.title}</span>
+        </p>)}
         {(boundaries.get(segment.id) ?? []).map(section => <p className="tx-structure" key={`structure-${section.start}`}>
           <span className="tx-structure-title">{section.title}</span>
         </p>)}

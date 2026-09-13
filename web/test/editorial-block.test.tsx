@@ -61,6 +61,7 @@ async function renderBlock(props: Partial<Parameters<typeof EditorialBlock>[0]> 
   const handlers = {
     onSelect: props.onSelect ?? vi.fn(),
     onProtect: props.onProtect ?? vi.fn(),
+    onSplit: props.onSplit ?? vi.fn(),
     onUseChapters: props.onUseChapters ?? vi.fn(),
   };
   await act(async () => {
@@ -189,6 +190,18 @@ describe("EditorialBlock", () => {
     expect(onSelect).toHaveBeenCalledWith({ start: 0, end: 312.5 });
     await act(async () => { (group("flag")!.querySelector("button") as HTMLButtonElement).click(); });
     expect(onSelect).toHaveBeenLastCalledWith({ start: 2400, end: 2406 });
+  });
+
+  it("starts a new episode from a structure row", async () => {
+    vi.spyOn(editorialApi, "fetchEditorial").mockResolvedValue(run);
+    const { onSplit } = await renderBlock();
+    const rows = Array.from(group("structure")!.querySelectorAll(".editorial-row"));
+    // Every boundary the pass found offers one, and it hands up the start time
+    // of that boundary, not a range.
+    const buttons = rows.map(row => Array.from(row.querySelectorAll("button")).find(node => node.textContent === "editor.editorial.splitHere")!);
+    expect(buttons.filter(Boolean)).toHaveLength(2);
+    await act(async () => { buttons[1].click(); });
+    expect(onSplit).toHaveBeenCalledWith(312.5);
   });
 
   it("hands the chapter points to the parent with one button and writes nothing", async () => {

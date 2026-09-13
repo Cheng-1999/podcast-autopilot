@@ -4,16 +4,20 @@ import { mediaUrl } from "../api/client";
 import { loadWavWindow } from "./wavPeaks";
 import { useLocale } from "../i18n";
 import type { PlanItem } from "../api/types";
+import type { NumberedSplit } from "./draft";
 import { resampleForView } from "../lib/waveform";
+import { splitRules } from "./splitRules";
 import type { Selection } from "./draft";
 
 interface Props {
   id: string; part: string;
   peaks: number[][]; duration: number; items: PlanItem[]; selection: Selection;
+  /** Episode boundaries inside the window, drawn as dashed rules. */
+  splits?: NumberedSplit[];
   time: number; zoom: number; offset: number; label: string; disabled: boolean;
   onSelect: (range: Selection) => void; onSeek: (time: number) => void;
 }
-export function Timeline({ id, part, peaks, duration, items, selection, time, zoom, offset, label, disabled, onSelect, onSeek }: Props) {
+export function Timeline({ id, part, peaks, duration, items, splits, selection, time, zoom, offset, label, disabled, onSelect, onSeek }: Props) {
   const { t } = useLocale();
   const canvas = useRef<HTMLCanvasElement>(null);
   const drag = useRef<{ anchor: number; kind: "start" | "end" | "range" } | null>(null);
@@ -89,6 +93,19 @@ export function Timeline({ id, part, peaks, duration, items, selection, time, zo
     for (let seconds = Math.ceil(start / step) * step; seconds < start + span; seconds += step) {
       ctx.fillText(`${Math.floor(seconds / 60)}:${(seconds % 60).toFixed(1).padStart(4, "0")}`, x(seconds) + 3, 18);
     }
+    // Episode boundaries, in the same white dashed rule the minimap draws.
+    const rules = splitRules(splits ?? [], start, start + span, width);
+    if (rules.length) {
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1;
+      ctx.font = "11px monospace"; ctx.fillStyle = "#ffffff";
+      for (const rule of rules) {
+        ctx.beginPath(); ctx.moveTo(Math.round(rule.x) + 0.5, 24); ctx.lineTo(Math.round(rule.x) + 0.5, height); ctx.stroke();
+        ctx.fillText(rule.label, Math.min(width - 14, rule.x + 4), 30);
+      }
+      ctx.restore();
+    }
     ctx.fillStyle = "rgba(79,176,156,.25)";
     ctx.fillRect(x(selection.start), 28, x(selection.end) - x(selection.start), height - 28);
     ctx.strokeStyle = "#62d5b8"; ctx.lineWidth = 2;
@@ -98,7 +115,7 @@ export function Timeline({ id, part, peaks, duration, items, selection, time, zo
     }
     ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(x(time), 24); ctx.lineTo(x(time), height); ctx.stroke();
-  }, [peaks, duration, items, selection, time, width, span, start, detailed, detail.data, height, lanes, laneLabels]);
+  }, [peaks, duration, items, splits, selection, time, width, span, start, detailed, detail.data, height, lanes, laneLabels]);
   function point(clientX: number) {
     const rect = canvas.current!.getBoundingClientRect();
     return Math.max(0, Math.min(duration, start + Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) * span));

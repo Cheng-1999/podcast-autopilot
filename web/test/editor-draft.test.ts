@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { acceptRows, boundHistory, canRevertItem, change, crossfadeCurveOf, cutSelection, HISTORY_LIMIT, isDirty, protectSelection, restoreHistory, revertItem, STORED_FUTURE_LIMIT, STORED_PAST_LIMIT, toggleEdit, undo, redo, updateItem, type History } from "../src/editor/draft";
-import type { PlanItem } from "../src/api/types";
+import { absorbCut, acceptRows, addSplit, boundHistory, canRevertItem, change, changeItems, changeSplits, checkSplit, crossfadeCurveOf, cutSelection, cutSelectionResult, editedDuration, episodesOf, HISTORY_LIMIT, isDirty, liftStored, MIN_SPLIT_GAP, nextEpisodeNumber, numberedSplits, protectSelection, removeSplit, restoreHistory, revertItem, STORED_FUTURE_LIMIT, STORED_PAST_LIMIT, storedHistoryOf, toggleEdit, undo, redo, updateItem, updateSplit, type History } from "../src/editor/draft";
+import type { PlanItem, SplitPoint } from "../src/api/types";
 
 const keep: PlanItem = { id: "keep", kind: "keep", start: 0, end: 60, enabled: true, reason: "" };
 describe("editor draft", () => {
@@ -34,11 +34,13 @@ describe("editor draft", () => {
     expect(edited.filter(item => item.kind === "repeat").map(item => [item.start, item.end, item.enabled])).toEqual([[8, 10, true], [15, 18, true]]);
     expect(edited.some(item => item.kind === "filler")).toBe(false);
   });
-  it("rejects invalid ranges and overlaps with active cuts or fades", () => {
+  it("rejects invalid ranges and overlaps with a fade", () => {
     for (const range of [{ start: NaN, end: 3 }, { start: -1, end: 2 }, { start: 2, end: 61 }, { start: 2, end: 2 }]) expect(() => cutSelection([keep], range, 60, "m")).toThrow("range");
-    for (const item of [{ ...keep, kind: "cut", start: 10, end: 15 }, { ...keep, kind: "fade", start: 10, end: 15, enabled: false }]) {
-      expect(() => cutSelection([item], { start: 12, end: 18 }, 60, "m")).toThrow("overlap");
-    }
+    // A fade is not a removal, so a cut over one is still refused. An enabled
+    // cut is no longer a refusal: it is absorbed or trimmed (see below).
+    expect(() => cutSelection([{ ...keep, kind: "fade", start: 10, end: 15, enabled: false }], { start: 12, end: 18 }, 60, "m")).toThrow("overlap");
+    expect(cutSelection([{ ...keep, kind: "cut", start: 10, end: 15 }], { start: 12, end: 18 }, 60, "m")
+      .filter(item => item.kind === "cut").map(item => [item.start, item.end])).toEqual([[10, 12], [12, 18]]);
   });
   it("revises restored audio without re-enabling the unselected remainder", () => {
     const original = [
@@ -97,7 +99,7 @@ describe("editor draft", () => {
 
   it("keeps 200 undo steps in memory instead of 100", () => {
     expect(HISTORY_LIMIT).toBe(200);
-    let history: History = { past: [], present: [], future: [] };
+    let history: History<PlanItem[]> = { past: [], present: [], future: [] };
     for (let step = 1; step <= 250; step += 1) history = change(history, [{ ...keep, id: `step-${step}` }]);
     expect(history.past).toHaveLength(HISTORY_LIMIT);
     // The oldest steps fall off the bottom; the newest 200 are all still there.
@@ -107,7 +109,7 @@ describe("editor draft", () => {
 
   it("bounds the stack that travels with a draft to 30 past and 10 future", () => {
     expect([STORED_PAST_LIMIT, STORED_FUTURE_LIMIT]).toEqual([30, 10]);
-    let history: History = { past: [], present: [], future: [] };
+    let history: History<PlanItem[]> = { past: [], present: [], future: [] };
     // 31 changes leave 31 past snapshots in memory; only the newest 30 are sent.
     for (let step = 1; step <= 31; step += 1) history = change(history, [{ ...keep, id: `step-${step}` }]);
     expect(history.past).toHaveLength(31);
@@ -148,7 +150,7 @@ describe("editor draft", () => {
     const earlier = [{ ...keep, id: "earlier" }];
     const onScreen = [{ ...keep, id: "on-screen" }];
     const restored = [{ ...keep, id: "restored" }];
-    const before: History = { past: [earlier], present: onScreen, future: [[{ ...keep, id: "dropped" }]] };
+    const before: History<PlanItem[]> = { past: [earlier], present: onScreen, future: [[{ ...keep, id: "dropped" }]] };
     for (const stored of [null, undefined]) {
       // A saved plan version has no stack of its own: loading one is an
       // ordinary undoable edit, exactly as it was before cross-session undo.
@@ -268,5 +270,261 @@ describe("editor draft", () => {
   it("drops the redo branch when another edit is made", () => {
     const first = change({ past: [], present: [keep], future: [] }, []);
     expect(change(undo(first), [{ ...keep, end: 50 }]).future).toEqual([]);
+  });
+});
+
+const cutRow = (id: string, start: number, end: number, enabled = true): PlanItem =>
+  ({ id, kind: "cut", start, end, reason: `pause ${id}`, enabled });
+const spans = (items: PlanItem[], kind = "cut") =>
+  items.filter(item => item.kind === kind).map(item => [item.start, item.end, item.enabled]);
+
+describe("a cut that absorbs the cuts it covers", () => {
+  it("swallows every enabled cut wholly inside it and records their ids", () => {
+    const before = [keep, cutRow("pause-1", 12, 12.4), cutRow("pause-2", 18, 18.6)];
+    const result = absorbCut(before, { start: 10, end: 20 }, "manual-1");
+    expect(result.absorbed).toEqual(["pause-1", "pause-2"]);
+    expect(spans(result.items)).toEqual([[10, 20, true]]);
+    // The new row says what it took with it, so the plan explains itself.
+    expect(result.items.find(item => item.id === "manual-1")!.reason).toBe("manual absorbs: pause-1 pause-2");
+    // Nothing was mutated on the way out.
+    expect(spans(before)).toEqual([[12, 12.4, true], [18, 18.6, true]]);
+  });
+
+  it("trims a cut that only partly overlaps, keeping its identity", () => {
+    const result = absorbCut([keep, cutRow("pause-1", 8, 12)], { start: 10, end: 20 }, "manual-1");
+    expect(result.absorbed).toEqual([]);
+    expect(spans(result.items)).toEqual([[8, 10, true], [10, 20, true]]);
+    expect(result.items.filter(item => item.kind === "cut")[0].id).toBe("pause-1");
+    // A trim is not an absorb, so the reason stays the plain one.
+    expect(result.items.find(item => item.id === "manual-1")!.reason).toBe("manual");
+  });
+
+  it("trims the trailing side and splits a cut the new range punches out of", () => {
+    expect(spans(absorbCut([keep, cutRow("pause-1", 18, 24)], { start: 10, end: 20 }, "m").items))
+      .toEqual([[10, 20, true], [20, 24, true]]);
+    const punched = absorbCut([keep, cutRow("wide", 5, 30)], { start: 10, end: 20 }, "m");
+    expect(spans(punched.items)).toEqual([[5, 10, true], [10, 20, true], [20, 30, true]]);
+    expect(punched.items.filter(item => item.kind === "cut").map(item => item.id)).toEqual(["wide-m-a", "m", "wide-m-b"]);
+    expect(punched.absorbed).toEqual([]);
+  });
+
+  it("absorbs a cut whose remainder would be shorter than 10 ms", () => {
+    // 5 ms of the old cut lies outside the new one: too short to keep, so the
+    // whole row goes instead of leaving an unjoinable sliver.
+    const thin = absorbCut([keep, cutRow("pause-1", 9.995, 12)], { start: 10, end: 20 }, "m");
+    expect(thin.absorbed).toEqual(["pause-1"]);
+    expect(spans(thin.items)).toEqual([[10, 20, true]]);
+    // A remainder comfortably over the threshold keeps its row: the rule is
+    // "shorter than", and 20 ms is not shorter.
+    const kept = absorbCut([keep, cutRow("pause-1", 9.98, 12)], { start: 10, end: 20 }, "m");
+    expect(kept.absorbed).toEqual([]);
+    expect(spans(kept.items)).toEqual([[9.98, 10, true], [10, 20, true]]);
+  });
+
+  it("compares the 10 ms remainder the way the backend does, with no epsilon", () => {
+    // `plan.absorb_for_cut` writes `head < MIN_CUT_REMNANT_S` on the raw float.
+    // 10 - 9.99 is 0.00999999999999979 in binary floating point, so both sides
+    // read it as shorter than 10 ms and absorb the row; an epsilon on one side
+    // only would make the same edit produce two different plans.
+    expect(10 - 9.99).toBeLessThan(0.01);
+    const edge = absorbCut([keep, cutRow("pause-1", 9.99, 12)], { start: 10, end: 20 }, "m");
+    expect(edge.absorbed).toEqual(["pause-1"]);
+    expect(spans(edge.items)).toEqual([[10, 20, true]]);
+  });
+
+  it("still refuses a fade and still refuses protected audio", () => {
+    expect(() => absorbCut([keep, { ...keep, id: "f", kind: "fade", start: 12, end: 13, enabled: false }], { start: 10, end: 20 }, "m")).toThrow("overlap");
+    const guarded = protectSelection([keep], { start: 11, end: 14 }, 60, "p", "human");
+    expect(() => absorbCut([...guarded, cutRow("pause-1", 16, 16.4)], { start: 10, end: 20 }, "m")).toThrow("protected");
+  });
+
+  it("never lets a mute absorb: it needs the timing it covers to stay", () => {
+    const items = [keep, cutRow("pause-1", 12, 12.4)];
+    expect(() => absorbCut(items, { start: 10, end: 20 }, "m", "manual", "mute")).toThrow("overlap");
+    // With nothing enabled in the way a mute is made, and it carries its mode.
+    const muted = absorbCut([keep, cutRow("pause-1", 12, 12.4, false)], { start: 10, end: 20 }, "m", "manual", "mute");
+    expect(muted.items.find(item => item.id === "m")!.mode).toBe("mute");
+    expect(muted.absorbed).toEqual([]);
+  });
+
+  it("drops the filler and repeat proposals whose audio the new removal covers", () => {
+    const items: PlanItem[] = [
+      keep,
+      { ...keep, id: "filler-1", kind: "filler", start: 12, end: 12.3, enabled: true, reason: "filler:um" },
+      { ...keep, id: "repeat-1", kind: "repeat", start: 14, end: 15, enabled: true, reason: "repeat:0.8" },
+    ];
+    const result = absorbCut(items, { start: 10, end: 20 }, "m");
+    // Left in place -- even disabled -- the proposal would sit inside no keep
+    // span, because this same call carved [10, 20) out of the keep around it,
+    // and `audit.py` refuses such an item whatever its `enabled` says. The
+    // backend's `absorb_for_cut` drops them for the same reason.
+    expect(spans(result.items, "filler")).toEqual([]);
+    expect(spans(result.items, "repeat")).toEqual([]);
+    expect(result.dropped).toEqual(["filler-1", "repeat-1"]);
+    expect(result.absorbed).toEqual([]);
+    // Every surviving filler/repeat lies inside a keep: the audit's rule.
+    const keeps = result.items.filter(item => item.kind === "keep");
+    for (const item of result.items.filter(item => ["filler", "repeat"].includes(item.kind))) {
+      expect(keeps.some(span => span.start <= item.start && item.end <= span.end)).toBe(true);
+    }
+    // A proposal that only half-overlaps still keeps the part outside.
+    const partial = absorbCut([keep, { ...keep, id: "repeat-2", kind: "repeat", start: 18, end: 22, enabled: true, reason: "repeat:0.8" }], { start: 10, end: 20 }, "m");
+    expect(spans(partial.items, "repeat")).toEqual([[20, 22, true]]);
+    expect(partial.dropped).toEqual([]);
+  });
+
+  it("removes the disabled cuts inside the range, whose audio is covered anyway", () => {
+    const result = absorbCut([keep, cutRow("old", 12, 13, false)], { start: 10, end: 20 }, "m");
+    expect(spans(result.items)).toEqual([[10, 20, true]]);
+    expect(result.absorbed).toEqual([]);
+  });
+
+  it("takes every absorbed cut back in one undo step", () => {
+    const before: PlanItem[] = [keep, cutRow("pause-1", 12, 12.4), cutRow("pause-2", 18, 18.6)];
+    const history: History<PlanItem[]> = { past: [], present: before, future: [] };
+    const result = cutSelectionResult(before, { start: 10, end: 20 }, 60, "manual-1");
+    const after = change(history, result.items);
+    expect(after.past).toHaveLength(1);
+    expect(undo(after).present).toEqual(before);
+    expect(redo(undo(after)).present).toEqual(result.items);
+  });
+});
+
+const split = (id: string, at: number, episode: number, title = ""): SplitPoint => ({ id, at, title, episode });
+/** What a split made by `podcast_autopilot splits --at ...` looks like on the
+ * wire: `--episode` defaults to None and `plan.py` drops the key entirely. */
+const bareSplit = (id: string, at: number, title = ""): SplitPoint => ({ id, at, title });
+
+describe("episode splits", () => {
+  it("refuses a split outside the recording, too close to another, or inside an edit", () => {
+    expect(MIN_SPLIT_GAP).toBe(30);
+    for (const at of [0, -1, 60, 61, Number.NaN]) expect(() => checkSplit([], [keep], at, 60)).toThrow("splitRange");
+    expect(() => checkSplit([split("s1", 30, 11)], [keep], 45, 600)).toThrow("splitSpacing");
+    // Exactly 30 s away is allowed.
+    expect(() => checkSplit([split("s1", 30, 11)], [keep], 60, 600)).not.toThrow();
+    // Moving a split re-checks every other split but not itself.
+    expect(() => checkSplit([split("s1", 30, 11)], [keep], 31, 600, "s1")).not.toThrow();
+
+    const cut = cutRow("cut-1", 100, 120);
+    expect(() => checkSplit([], [keep, cut], 110, 600)).toThrow("splitInsideCut");
+    // The refusal names the item the split collided with.
+    try { checkSplit([], [keep, cut], 110, 600); } catch (err) { expect((err as { itemId?: string }).itemId).toBe("cut-1"); }
+    // Start-inclusive, end-exclusive, exactly as `audit.py` reads it: the end
+    // boundary is free, the first sample is not. Clicking a cut row seeks the
+    // playhead to that first sample, so this is one click away, not theory.
+    expect(() => checkSplit([], [keep, cut], 120, 600)).not.toThrow();
+    expect(() => checkSplit([], [keep, cut], 100, 600)).toThrow("splitInsideCut");
+    const guardedStart = protectSelection([keep], { start: 200, end: 260 }, 600, "p", "human");
+    expect(() => checkSplit([], guardedStart, 200, 600)).toThrow("splitInsideProtect");
+    expect(() => checkSplit([], guardedStart, 260, 600)).not.toThrow();
+    // A disabled cut is not a cut.
+    expect(() => checkSplit([], [keep, cutRow("cut-1", 100, 120, false)], 110, 600)).not.toThrow();
+    const guarded = protectSelection([keep], { start: 200, end: 240 }, 600, "p", "human");
+    expect(() => checkSplit([], guarded, 220, 600)).toThrow("splitInsideProtect");
+  });
+
+  it("numbers each new split one past the highest episode the recording makes", () => {
+    expect(nextEpisodeNumber([], 9)).toBe(10);
+    expect(nextEpisodeNumber([split("s1", 100, 10)], 9)).toBe(11);
+    // A hand-numbered split still decides what comes next.
+    expect(nextEpisodeNumber([split("s1", 100, 10), split("s2", 200, 21)], 9)).toBe(22);
+  });
+
+  it("adds, renames, moves and removes splits in source order", () => {
+    const first = addSplit([], [keep], 200, 600, "s1", 10);
+    expect(first).toEqual([split("s1", 200, 10)]);
+    const second = addSplit(first, [keep], 100, 600, "s2", 11, "Second");
+    expect(second.map(entry => entry.id)).toEqual(["s2", "s1"]);
+    expect(() => addSplit(second, [keep], 110, 600, "s3", 12)).toThrow("splitSpacing");
+    const renamed = updateSplit(second, [keep], "s1", { title: "Careers", episode: 12 }, 600);
+    expect(renamed.find(entry => entry.id === "s1")).toEqual(split("s1", 200, 12, "Careers"));
+    // Moving one re-sorts and re-checks; an unmoved field never can.
+    expect(updateSplit(renamed, [keep], "s1", { at: 50 }, 600).map(entry => entry.id)).toEqual(["s1", "s2"]);
+    expect(() => updateSplit(renamed, [keep], "s1", { at: 120 }, 600)).toThrow("splitSpacing");
+    expect(removeSplit(renamed, "s2")).toEqual([split("s1", 200, 12, "Careers")]);
+    expect(updateSplit(renamed, [keep], "missing", { title: "x" }, 600)).toBe(renamed);
+  });
+
+  it("numbers a split the plan left unnumbered as one past the episode before it", () => {
+    // `--episode` defaults to None, `plan.py` pops the key, so the browser sees
+    // a split with no number at all. Nothing downstream may read `undefined`.
+    const bare = [bareSplit("s1", 200, "Second"), bareSplit("s2", 400, "Third")];
+    expect(numberedSplits(bare, 9).map(entry => entry.episode)).toEqual([10, 11]);
+    // An explicit number wins and the rule continues from it.
+    expect(numberedSplits([bareSplit("s1", 200), split("s2", 400, 20), bareSplit("s3", 600)], 9)
+      .map(entry => entry.episode)).toEqual([10, 20, 21]);
+    // Resolution runs in source order, not array order.
+    expect(numberedSplits([bareSplit("s2", 400), bareSplit("s1", 200)], 9).map(entry => [entry.id, entry.episode]))
+      .toEqual([["s1", 10], ["s2", 11]]);
+    // The next split is a real number, never NaN.
+    expect(nextEpisodeNumber(bare, 9)).toBe(12);
+    expect(Number.isInteger(nextEpisodeNumber([bareSplit("s1", 200)], 9))).toBe(true);
+    // The episode rows read the resolved numbers too.
+    expect(episodesOf(bare, 600, { episode: 9, title: "All of it" }).map(row => row.episode)).toEqual([9, 10, 11]);
+  });
+
+  it("derives one episode per split, the first from the manifest", () => {
+    const base = { episode: 9, title: "The whole recording" };
+    expect(episodesOf([], 600, base)).toEqual([{ episode: 9, title: "The whole recording", start: 0, end: 600, splitId: null }]);
+    const rows = episodesOf([split("s2", 400, 11, "Third"), split("s1", 200, 10, "Second")], 600, base);
+    expect(rows.map(row => [row.episode, row.title, row.start, row.end, row.splitId])).toEqual([
+      [9, "The whole recording", 0, 200, null],
+      [10, "Second", 200, 400, "s1"],
+      [11, "Third", 400, 600, "s2"],
+    ]);
+  });
+
+  it("reads each episode's edited length from the draft, not from the last render", () => {
+    const items = [keep, cutRow("c1", 100, 130), { ...cutRow("c2", 150, 160), mode: "mute" as const }, cutRow("c3", 500, 520, false)];
+    // 30 s removed inside the range; the mute keeps its time and the disabled
+    // cut removes nothing.
+    expect(editedDuration(items, 0, 200)).toBe(170);
+    expect(editedDuration(items, 400, 600)).toBe(200);
+    // A cut straddling the boundary only counts the part inside.
+    expect(editedDuration(items, 120, 200)).toBe(70);
+  });
+
+  it("puts splits on the same undo stack as the items", () => {
+    const start = { items: [keep], splits: [] as SplitPoint[] };
+    const history: History = { past: [], present: start, future: [] };
+    const withSplit = changeSplits(history, [split("s1", 200, 10)]);
+    expect(withSplit.present.items).toBe(start.items);
+    expect(undo(withSplit).present).toEqual(start);
+    expect(redo(undo(withSplit)).present.splits).toEqual([split("s1", 200, 10)]);
+    // An item change leaves the splits where they were, in one step.
+    const withCut = changeItems(withSplit, [keep, cutRow("c1", 10, 12)]);
+    expect(withCut.present.splits).toEqual([split("s1", 200, 10)]);
+    expect(undo(withCut).present.items).toEqual([keep]);
+  });
+
+  it("counts a changed split list as an unsaved change", () => {
+    const snapshot = { plan: { items: [keep], render: {}, splits: [split("s1", 200, 10)] } };
+    expect(isDirty(snapshot, { items: [keep], splits: [split("s1", 200, 10)] }, { crossfadeCurve: "tri" })).toBe(false);
+    expect(isDirty(snapshot, { items: [keep], splits: [] }, { crossfadeCurve: "tri" })).toBe(true);
+    expect(isDirty(snapshot, { items: [keep], splits: [split("s1", 200, 10, "named")] }, { crossfadeCurve: "tri" })).toBe(true);
+    // A plan that carries no splits is clean against an empty draft list.
+    expect(isDirty({ plan: { items: [keep], render: {} } }, { items: [keep], splits: [] }, { crossfadeCurve: "tri" })).toBe(false);
+    expect(isDirty({ plan: { items: [keep], render: {} } }, { items: [keep], splits: [split("s1", 200, 10)] }, { crossfadeCurve: "tri" })).toBe(true);
+  });
+
+  it("stores the stack as plan items and lifts it back with the draft's splits", () => {
+    const splits = [split("s1", 200, 10)];
+    const history: History = {
+      past: [{ items: [keep], splits: [] }],
+      present: { items: [keep, cutRow("c1", 10, 12)], splits },
+      future: [{ items: [], splits }],
+    };
+    // The server validates a backup's history as plan items, so that is what
+    // travels; the splits ride beside it.
+    const stored = storedHistoryOf(history);
+    expect(stored.past).toEqual([[keep]]);
+    expect(stored.future).toEqual([[]]);
+    const lifted = liftStored(stored, splits)!;
+    expect(lifted.past).toEqual([{ items: [keep], splits }]);
+    expect(liftStored(null, splits)).toBeNull();
+    // A restore then walks the items exactly as it did before splits existed.
+    const restored = restoreHistory(history, { items: [keep], splits }, lifted);
+    expect(undo(restored).present).toEqual(history.present);
+    expect(undo(undo(restored)).present).toEqual({ items: [keep], splits });
   });
 });

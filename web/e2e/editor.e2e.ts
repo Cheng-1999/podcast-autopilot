@@ -581,6 +581,18 @@ data: ${JSON.stringify({ seq: 2, event: "progress", stage: "render", part: "voic
   await expect(page.locator(".editor-items .editor-item")).toHaveCount(itemsBefore + 1);
   await expect(page.locator(".editor-transcript .tx-protect").first()).toBeVisible();
   expect(saves).toBe(0);
+  // "Split here" on a boundary the protection starts at is refused, and the
+  // refusal has to arrive as a message: `addSplit` throws, and a throw computed
+  // inside a state updater runs during render, where it escapes the handler's
+  // catch and tears the editor down instead. The protected region starts at
+  // exactly 20 s, which is the second structure boundary -- a split on the
+  // first sample of removed or protected audio is inside it, as the audit reads
+  // it.
+  await page.locator('[data-group="structure"] .editorial-row').nth(1)
+    .getByRole("button", { name: "Split here", exact: true }).click();
+  await expect(page.locator(".editor-error")).toContainText("A split cannot sit inside protected audio");
+  await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
+  expect(browserErrors).toEqual([]);
   // The dashboard is served over plain HTTP on the LAN, where there is no
   // navigator.clipboard at all: the chapter JSON must still reach the human.
   await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true }));
@@ -899,5 +911,133 @@ test("preview and export render as cancellable jobs, and the cut list downloads"
   await expect(jsonList).toHaveAttribute("href", "/api/episodes/jobs-test/parts/voice/cutlist?format=json");
   await expect(jsonList).toHaveAttribute("download", "voice.cutlist.json");
   await expect(page.getByRole("link", { name: "Download cut list (EDL)" })).toHaveAttribute("href", "/api/episodes/jobs-test/parts/voice/cutlist?format=edl");
+  expect(browserErrors).toEqual([]);
+});
+
+test("a larger cut absorbs the enabled cuts inside it, and one undo brings them back", async ({ page }) => {
+  const browserErrors: string[] = [];
+  page.on("pageerror", error => browserErrors.push(error.message));
+  await page.addInitScript(() => { localStorage.setItem("autopilot.locale", "en"); localStorage.setItem("autopilot.tour.status", "dismissed"); });
+  // A real part is full of small pause cuts; a 10 s removal has to supersede
+  // them rather than be refused by them.
+  const items = [
+    { id: "keep", kind: "keep", start: 0, end: 60, reason: "identity", enabled: true },
+    { id: "pause-1", kind: "cut", start: 12, end: 12.4, reason: "pause 0.40s", enabled: true },
+    { id: "pause-2", kind: "cut", start: 18, end: 18.6, reason: "pause 0.60s", enabled: true },
+  ];
+  const episode = { id: "absorb-test", title: "One long tangent", episode: 4, parts: ["voice.wav"], parts_detail: [{ stem: "voice" }], status: "done", reapply_command: null };
+  await page.route("**/api/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/health")) return route.fulfill({ json: { ffmpeg_ok: true, whisper_models: {}, free_disk_bytes: 1e10, lan_ip: "127.0.0.1" } });
+    if (path === "/api/episodes/absorb-test") return route.fulfill({ json: episode });
+    if (path === "/api/ai-suggest/status") return route.fulfill({ json: { profile: "default", profile_config_found: false, configured: false, executable_available: false, reasons: [] } });
+    if (path.endsWith("/peaks")) return route.fulfill({ json: { peaks: Array.from({ length: 60 }, () => [-3000, 3000]), buckets: 60 } });
+    if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [] } });
+    if (path.endsWith("/editor/draft-backups")) return route.fulfill({ json: { revision: "b".repeat(64) } });
+    if (path.endsWith("/editor")) return route.fulfill({ json: { plan: { schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels: 1 }, profile: { name: "default" }, items }, revision: "r1" } });
+    if (path.includes("/media/")) return route.fulfill({ contentType: "audio/wav", body: wav(60) });
+    return route.fulfill({ status: 404, body: "not found" });
+  });
+  await page.goto("/episodes/absorb-test/editor");
+  await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
+  const tab = (name: string) => page.getByRole("tab", { name: new RegExp(`^${name}$`, "i") });
+  await tab("Edits").click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(2);
+  await page.getByLabel("Start (seconds)").fill("10");
+  await page.getByLabel("End (seconds)").fill("20");
+  await page.getByRole("button", { name: "Cut selection", exact: true }).click();
+  // Both pause cuts are gone into the one removal, and the status says so.
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(1);
+  await expect(page.locator(".editor-notice")).toContainText("Cut absorbs 2 smaller cuts");
+  await expect(page.locator(".editor-items .editor-item .mono").first()).toContainText("10.0");
+  // One step back, not three: the absorbed cuts return with the removal.
+  await expect(page.locator(".editor-actions")).toHaveAttribute("data-undo-depth", "1");
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(2);
+  await page.getByRole("button", { name: "Redo", exact: true }).click();
+  await expect(page.locator(".editor-items .editor-item")).toHaveCount(1);
+  expect(browserErrors).toEqual([]);
+});
+
+test("a split makes a second episode, is undoable, saves with the plan and reaches the deliverables", async ({ page }) => {
+  const browserErrors: string[] = [];
+  page.on("pageerror", error => browserErrors.push(error.message));
+  await page.addInitScript(() => { localStorage.setItem("autopilot.locale", "en"); localStorage.setItem("autopilot.tour.status", "dismissed"); });
+  let revision = "r1";
+  let saved: { splits?: Array<{ at: number; episode: number; title: string }> } = {};
+  const items = [{ id: "keep", kind: "keep", start: 0, end: 60, reason: "identity", enabled: true }];
+  const episode = { id: "split-test", title: "Two shows in one sitting", episode: 9, parts: ["voice.wav"], parts_detail: [{ stem: "voice" }], status: "done", reapply_command: null, report_available: false, assembly: {} };
+  const deliverables = {
+    final_mp3: "/api/media/split-test/ep09/ep09.mp3", chapters_json: null, receipt: null, parts: [],
+    episodes: [
+      { episode: 9, title: "Two shows in one sitting", mp3: "/api/media/split-test/ep09/ep09.mp3", receipt: "/api/media/split-test/ep09/receipt.json", chapters_json: null, duration: 30 },
+      { episode: 10, title: "The second half", mp3: "/api/media/split-test/ep10/ep10.mp3", receipt: "/api/media/split-test/ep10/receipt.json", chapters_json: null, duration: 30 },
+    ],
+  };
+  await page.route("**/api/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/health")) return route.fulfill({ json: { ffmpeg_ok: true, whisper_models: {}, free_disk_bytes: 1e10, lan_ip: "127.0.0.1" } });
+    if (path === "/api/episodes/split-test") return route.fulfill({ json: episode });
+    if (path === "/api/ai-suggest/status") return route.fulfill({ json: { profile: "default", profile_config_found: false, configured: false, executable_available: false, reasons: [] } });
+    if (path.endsWith("/peaks")) return route.fulfill({ json: { peaks: Array.from({ length: 60 }, () => [-3000, 3000]), buckets: 60 } });
+    if (path.endsWith("/transcript")) return route.fulfill({ json: { segments: [] } });
+    if (path.endsWith("/deliverables")) return route.fulfill({ json: deliverables });
+    if (path.endsWith("/report")) return route.fulfill({ body: "" });
+    if (path.endsWith("/editor/draft-backups")) return route.fulfill({ json: { revision: "b".repeat(64) } });
+    if (path.endsWith("/editor")) {
+      if (route.request().method() === "PUT") { saved = route.request().postDataJSON(); revision += "x"; }
+      return route.fulfill({ json: { plan: { schema: "podcast-autopilot.edit-plan/v1", created: "now", source: { path: "voice.wav", sha256: "hash", duration: 60, sr: 16000, channels: 1 }, profile: { name: "default" }, items, splits: saved.splits ?? [] }, revision } });
+    }
+    // Range support, so the player can seek: a playhead that snaps back to 0
+    // on the first timeupdate would put the split at the wrong second.
+    if (path.includes("/media/")) {
+      const bytes = wav(60), requested = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers()["range"] ?? "");
+      if (requested) {
+        const from = Number(requested[1]), to = Math.min(bytes.length - 1, requested[2] ? Number(requested[2]) : bytes.length - 1);
+        return route.fulfill({ status: 206, headers: { "Content-Range": `bytes ${from}-${to}/${bytes.length}` }, contentType: "audio/wav", body: bytes.subarray(from, to + 1) });
+      }
+      return route.fulfill({ contentType: "audio/wav", body: bytes });
+    }
+    return route.fulfill({ status: 404, body: "not found" });
+  });
+  await page.goto("/episodes/split-test/editor");
+  await expect(page.getByRole("heading", { name: "Audio Editor", exact: true })).toBeVisible();
+  const tab = (name: string) => page.getByRole("tab", { name: new RegExp(`^${name}$`, "i") });
+  await tab("Episodes").click();
+  // One recording, one episode, until a split says otherwise.
+  await expect(page.locator(".episode-row")).toHaveCount(1);
+  // The playhead is a controlled range: React reads the input event, so the
+  // value goes through the native setter the way a real drag does.
+  await page.getByLabel("Playhead position", { exact: true }).evaluate((element: HTMLInputElement) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(element, "30");
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await expect(page.locator(".transport-clock")).toContainText("0:30.0");
+  await page.getByRole("button", { name: "Add split at playhead", exact: true }).click();
+  await expect(page.locator(".episode-row")).toHaveCount(2);
+  // The manifest owns the first episode; the split takes the next number and
+  // an empty title to fill in here.
+  const second = page.locator(".episode-row").nth(1);
+  await expect(second.getByLabel("Episode number", { exact: true })).toHaveValue("10");
+  await expect(second.locator(".editor-range")).toHaveText("00:30.0 / 01:00.0");
+  await second.getByLabel("Episode title", { exact: true }).fill("The second half");
+  await second.getByLabel("Episode title", { exact: true }).blur();
+  // A split is exactly as undoable as a cut, and the title is its own step.
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(second.getByLabel("Episode number", { exact: true })).toHaveValue("10");
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(page.locator(".episode-row")).toHaveCount(1);
+  await page.getByRole("button", { name: "Redo", exact: true }).click();
+  await expect(page.locator(".episode-row")).toHaveCount(2);
+  await page.getByRole("button", { name: "Redo", exact: true }).click();
+  await expect(page.locator(".editor-status")).toContainText("Unsaved");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.locator(".editor-status")).toContainText("Plan saved");
+  expect(saved.splits?.map(split => [split.at, split.episode, split.title])).toEqual([[30, 10, "The second half"]]);
+  // What the split produces, once the pipeline has run: one row per episode.
+  await page.goto("/episodes/split-test/deliverables");
+  await expect(page.locator("tr[data-episode]")).toHaveCount(2);
+  await expect(page.locator('tr[data-episode="10"]')).toContainText("The second half");
+  await expect(page.locator('tr[data-episode="10"] a').first()).toHaveAttribute("href", "/api/media/split-test/ep10/ep10.mp3");
   expect(browserErrors).toEqual([]);
 });

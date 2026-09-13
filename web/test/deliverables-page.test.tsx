@@ -38,9 +38,9 @@ function receipt(loudness: Partial<ReceiptData["loudness"]>): ReceiptData {
   };
 }
 
-async function renderPage(data: ReceiptData | null) {
+async function renderPage(data: ReceiptData | null, list: DeliverablesResponse = deliverables) {
   vi.spyOn(client, "fetchEpisode").mockResolvedValue(episode);
-  vi.spyOn(client, "fetchDeliverables").mockResolvedValue(deliverables);
+  vi.spyOn(client, "fetchDeliverables").mockResolvedValue(list);
   vi.spyOn(client, "fetchReport").mockResolvedValue("");
   vi.spyOn(client, "fetchJson").mockImplementation(async () => {
     if (!data) throw new Error("no receipt");
@@ -79,6 +79,59 @@ afterEach(() => {
 
 beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
+});
+
+const episodes: DeliverablesResponse = {
+  ...deliverables,
+  episodes: [
+    { episode: 9, title: "First half", mp3: "/api/media/ep1/ep09/ep09.mp3", receipt: "/api/media/ep1/ep09/receipt.json", chapters_json: "/api/media/ep1/ep09/chapters.json", duration: 1800 },
+    { episode: 10, title: "Second half", mp3: null, receipt: null, chapters_json: null, duration: null },
+  ],
+};
+
+function episodeRows(): HTMLTableRowElement[] {
+  return Array.from(container.querySelectorAll("tr[data-episode]"));
+}
+
+describe("DeliverablesPage episodes", () => {
+  it("lists one row per episode with its MP3, chapters and receipt", async () => {
+    await renderPage(receipt({}), episodes);
+    const rows = episodeRows();
+    expect(rows).toHaveLength(2);
+    const cells = Array.from(rows[0].querySelectorAll("td")).map(cell => cell.textContent);
+    expect(cells.slice(0, 3)).toEqual(["9", "First half", "30:00.0"]);
+    expect(Array.from(rows[0].querySelectorAll("a")).map(link => link.getAttribute("href"))).toEqual([
+      "/api/media/ep1/ep09/ep09.mp3", "/api/media/ep1/ep09/chapters.json", "/api/media/ep1/ep09/receipt.json",
+    ]);
+    // The MP3 link is a download; the JSON links open where they are.
+    expect(rows[0].querySelector("a")!.hasAttribute("download")).toBe(true);
+  });
+
+  it("says what an episode has not produced instead of offering a dead link", async () => {
+    await renderPage(receipt({}), episodes);
+    const cells = Array.from(episodeRows()[1].querySelectorAll("td")).map(cell => cell.textContent);
+    expect(cells).toEqual(["10", "Second half", "-", "deliverables.notProduced", "common.none", "common.none"]);
+    expect(episodeRows()[1].querySelector("a")).toBeNull();
+  });
+
+  it("lists both rows when a run produced two episodes under one number", async () => {
+    // A plan can still reach assemble with two splits numbered the same; the
+    // page has to show both rows so the collision is visible, not silently
+    // collapse them behind one React key.
+    const warnings: unknown[][] = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { warnings.push(args); });
+    await renderPage(receipt({}), { ...episodes, episodes: [episodes.episodes![0], { ...episodes.episodes![1], episode: 9 }] });
+    expect(episodeRows()).toHaveLength(2);
+    expect(episodeRows().map(row => row.getAttribute("data-episode"))).toEqual(["9", "9"]);
+    expect(warnings.filter(args => String(args[0]).includes("same key"))).toEqual([]);
+  });
+
+  it("shows no episode table for a server that lists none", async () => {
+    await renderPage(receipt({}));
+    expect(episodeRows()).toHaveLength(0);
+    // The single-output panel it always had is still there.
+    expect(container.textContent).toContain("deliverables.final");
+  });
 });
 
 describe("DeliverablesPage loudness preset", () => {

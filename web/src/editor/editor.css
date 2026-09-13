@@ -105,6 +105,11 @@
 .tx-keep-open { border-left: 2px solid color-mix(in srgb, var(--semantic-green) 55%, transparent); padding-left: 3px; }
 .tx-structure { display: flex; align-items: center; margin: 10px 0 2px; padding-top: 4px; border-top: var(--border-subtle); }
 .tx-structure-title { font-size: var(--font-size-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--text-muted); }
+/* An episode boundary is a harder line than a section: the same white dashed
+   rule the minimap and the timeline draw, with the episode number on it. */
+.tx-split { gap: 6px; margin-top: 16px; border-top: 1px dashed var(--text-primary); }
+.tx-split .tx-split-number { font-size: var(--font-size-xs); color: var(--text-primary); }
+.tx-split .tx-structure-title { color: var(--text-primary); }
 /* Search hits, drawn last so the word you are hunting wins over every other
    decoration. The current hit is ringed with an inset shadow rather than a
    border: an inline span inside pre-wrap text must not reflow the line. */

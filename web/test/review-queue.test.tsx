@@ -84,6 +84,7 @@ async function renderQueue(props: Partial<Parameters<typeof ReviewQueue>[0]> = {
     onAcceptMany: props.onAcceptMany ?? vi.fn(),
     onAudition: props.onAudition ?? vi.fn(),
     onProtect: props.onProtect ?? vi.fn(),
+    onSplit: props.onSplit ?? vi.fn(),
     onUseChapters: props.onUseChapters ?? vi.fn(),
   };
   await act(async () => {

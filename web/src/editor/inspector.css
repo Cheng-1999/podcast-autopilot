@@ -488,3 +488,46 @@
   border: var(--border-subtle);
   color: var(--text-primary);
 }
+
+/* Episodes tab: one row per episode the splits produce. A table read at a
+   glance -- number and times in tabular figures, the title editable in place,
+   no decoration between the rows but the hairline. */
+.editor-episodes { display: flex; flex-direction: column; gap: 8px; }
+
+.editor-episodes .episodes-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.editor-episodes .episodes-head .mono { color: var(--text-muted); font-size: var(--font-size-xs); }
+
+.editor-episodes > p { font-size: var(--font-size-xs); color: var(--text-muted); margin: 0; }
+
+.editor-episodes .episodes-rows { display: flex; flex-direction: column; }
+
+.editor-episodes .episode-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--row-height);
+  border-bottom: var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.editor-episodes .episode-number { flex: 0 0 auto; width: 52px; text-align: right; color: var(--text-primary); }
+
+.editor-episodes .episode-title { flex: 1 1 120px; min-width: 0; font-size: var(--font-size-sm); color: var(--text-primary); }
+
+.editor-episodes .editor-range {
+  flex: 0 0 auto;
+  flex-direction: row;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.editor-episodes .episode-edited { font-size: var(--font-size-xs); color: var(--text-muted); white-space: nowrap; }
+
+.editor-episodes .episode-source { font-size: var(--font-size-xs); color: var(--text-muted); white-space: nowrap; }

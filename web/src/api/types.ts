@@ -168,6 +168,21 @@ export interface PlanSource {
   channels: number;
 }
 
+/** Where one episode ends and the next begins, in source time. The first
+ * episode starts at 0 with the manifest's own number and title; each split
+ * starts a new episode that runs to the next split or to the end. Absent in
+ * plans written before episode splitting, which read as no splits at all. */
+export interface SplitPoint {
+  id: string;
+  at: number;
+  title: string;
+  /** Absent (or null) when the plan leaves the numbering to the rule: `plan.py`
+   * declares it `int | None` and drops the key when it is None, which is what
+   * the CLI's `--episode` default writes. `numberedSplits` in `editor/draft`
+   * resolves it to the previous episode plus one. */
+  episode?: number | null;
+}
+
 export interface PlanResponse {
   schema: string;
   created: string;
@@ -176,6 +191,7 @@ export interface PlanResponse {
   items: PlanItem[];
   render?: unknown;
   predicted_duration?: number;
+  splits?: SplitPoint[];
 }
 
 export interface PlanPutResult {
@@ -264,11 +280,24 @@ export interface DeliverablePart {
   clips: DeliverableClip[];
 }
 
+/** One assembled episode. A run with no splits produces a single entry, and
+ * `final_mp3` points at the first one for compatibility. Absent on servers
+ * built before episode splitting. */
+export interface DeliverableEpisode {
+  episode: number;
+  title: string | null;
+  mp3: string | null;
+  receipt: string | null;
+  chapters_json: string | null;
+  duration: number | null;
+}
+
 export interface DeliverablesResponse {
   final_mp3: string | null;
   chapters_json: string | null;
   receipt: string | null;
   parts: DeliverablePart[];
+  episodes?: DeliverableEpisode[];
 }
 
 export interface ReceiptData {

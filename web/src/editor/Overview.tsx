@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { PlanItem } from "../api/types";
+import type { NumberedSplit } from "./draft";
 import { resampleForView } from "../lib/waveform";
 import { paletteFor, withAlpha } from "./canvasTokens";
+import { splitRules } from "./splitRules";
 import { useLocale } from "../i18n";
 
 export const OVERVIEW_HEIGHT = 44;
@@ -27,6 +29,8 @@ interface Props {
   peaks: number[][];
   duration: number;
   items: PlanItem[];
+  /** Episode boundaries, drawn as dashed rules over the whole recording. */
+  splits?: NumberedSplit[];
   offset: number;
   span: number;
   time: number;
@@ -35,7 +39,7 @@ interface Props {
 }
 
 /** Whole-recording minimap: cut and protect ticks plus the detail viewport. */
-export function Overview({ peaks, duration, items, offset, span, time, disabled, onOffset }: Props) {
+export function Overview({ peaks, duration, items, splits, offset, span, time, disabled, onOffset }: Props) {
   const { t } = useLocale();
   const canvas = useRef<HTMLCanvasElement>(null);
   const dragging = useRef(false);
@@ -78,6 +82,25 @@ export function Overview({ peaks, duration, items, offset, span, time, disabled,
       else continue;
       ctx.fillRect(x(item.start), 0, Math.max(1, x(item.end) - x(item.start)), 4);
     }
+    // Episode boundaries: a white dashed rule with the episode number, drawn
+    // over the ticks and under the viewport box.
+    const rules = splitRules(splits ?? [], 0, duration, width);
+    if (rules.length) {
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = palette["--text-primary"];
+      ctx.lineWidth = 1;
+      ctx.font = "9px monospace";
+      ctx.fillStyle = palette["--text-primary"];
+      for (const rule of rules) {
+        ctx.beginPath();
+        ctx.moveTo(Math.round(rule.x) + 0.5, 0);
+        ctx.lineTo(Math.round(rule.x) + 0.5, height);
+        ctx.stroke();
+        ctx.fillText(rule.label, Math.min(width - 10, rule.x + 2), 9);
+      }
+      ctx.restore();
+    }
     ctx.strokeStyle = withAlpha(palette["--text-primary"], 0.7);
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -89,7 +112,7 @@ export function Overview({ peaks, duration, items, offset, span, time, disabled,
     ctx.fillRect(view.x, 0, view.width, height);
     ctx.strokeStyle = palette["--semantic-blue"];
     ctx.strokeRect(view.x + 0.5, 0.5, Math.max(1, view.width - 1), height - 1);
-  }, [peaks, duration, items, offset, span, time, width]);
+  }, [peaks, duration, items, splits, offset, span, time, width]);
   function moveTo(clientX: number) {
     const element = canvas.current;
     if (!element || disabled) return;

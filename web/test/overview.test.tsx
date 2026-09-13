@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Overview, offsetFromFraction, viewportRect } from "../src/editor/Overview";
 import { paletteFor, withAlpha } from "../src/editor/canvasTokens";
+import { splitRules } from "../src/editor/splitRules";
 
 vi.mock("../src/i18n", () => ({
   useLocale: () => ({ locale: "en", t: (key: string) => key }),
@@ -47,6 +48,37 @@ describe("overview offset math", () => {
   });
 });
 
+describe("split rule offsets", () => {
+  const splits = [
+    { id: "s2", at: 400, title: "Third", episode: 11 },
+    { id: "s1", at: 200, title: "Second", episode: 10 },
+  ];
+
+  it("maps every split in the window onto its pixel, in time order", () => {
+    // The minimap passes the whole recording: 200 s of 600 lands a third in.
+    expect(splitRules(splits, 0, 600, 1200)).toEqual([
+      { at: 200, label: "10", x: 400 },
+      { at: 400, label: "11", x: 800 },
+    ]);
+  });
+
+  it("drops the splits outside the detail window rather than clamping them", () => {
+    // The detail timeline passes its own window: 180 s to 240 s.
+    expect(splitRules(splits, 180, 240, 600)).toEqual([{ at: 200, label: "10", x: 200 }]);
+    expect(splitRules(splits, 0, 100, 600)).toEqual([]);
+    // A split exactly on an edge belongs to the window.
+    expect(splitRules(splits, 200, 260, 600)[0].x).toBe(0);
+    expect(splitRules(splits, 140, 200, 600)[0].x).toBe(600);
+  });
+
+  it("draws nothing for an empty window, a zero width, or a broken split", () => {
+    expect(splitRules(splits, 200, 200, 600)).toEqual([]);
+    expect(splitRules(splits, 0, 600, 0)).toEqual([]);
+    expect(splitRules([{ id: "bad", at: Number.NaN, title: "", episode: 4 }], 0, 600, 600)).toEqual([]);
+    expect(splitRules([], 0, 600, 600)).toEqual([]);
+  });
+});
+
 describe("Overview canvas", () => {
   it("exposes an accessible name and does not crash without a 2d context", () => {
     container = document.createElement("div");
@@ -54,6 +86,7 @@ describe("Overview canvas", () => {
     root = createRoot(container);
     act(() => root.render(<Overview peaks={[[-1000, 1000], [-2000, 2000]]} duration={600}
       items={[{ id: "c1", kind: "cut", start: 10, end: 12, reason: "pause", enabled: true }]}
+      splits={[{ id: "s1", at: 200, title: "Second", episode: 10 }]}
       offset={0} span={60} time={5} disabled={false} onOffset={() => {}} />));
     const canvas = container.querySelector("canvas.editor-overview");
     expect(canvas).not.toBeNull();

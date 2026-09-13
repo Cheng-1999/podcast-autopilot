@@ -1,5 +1,5 @@
-import type { PlanResponse, PlanItem, AISuggestedCut } from "../api/types";
-import { boundHistory, type History, type StoredHistory } from "./draft";
+import type { PlanResponse, PlanItem, AISuggestedCut, SplitPoint } from "../api/types";
+import { storedHistoryOf, type DraftState, type History, type StoredHistory } from "./draft";
 
 export interface EditorSnapshot { plan: PlanResponse & { profile: { name: string } }; revision: string }
 export interface SavedVersion { revision: string; archived_at: string; compatible: boolean; readable: boolean; edits: number | null }
@@ -29,7 +29,7 @@ export async function listSavedVersions(episode: string, part: string, offset: n
 
 /** A restored version. `history` comes back only for a project draft backup
  * that carried one (`drafts=true`); a saved plan version never has one. */
-export async function loadSavedVersion(episode: string, part: string, version: string, revision: string, drafts = false): Promise<{ items: PlanItem[]; revision: string; history?: StoredHistory | null }> {
+export async function loadSavedVersion(episode: string, part: string, version: string, revision: string, drafts = false): Promise<{ items: PlanItem[]; revision: string; history?: StoredHistory | null; splits?: SplitPoint[] | null }> {
   return (await checked(await fetch(`${endpoint(episode, part)}/history/${encodeURIComponent(version)}?revision=${encodeURIComponent(revision)}&drafts=${drafts}`))).json();
 }
 
@@ -42,14 +42,14 @@ export async function loadSavedVersion(episode: string, part: string, version: s
  * the items -- the same trade the tab-local sessionStorage draft makes, so a
  * big part keeps the crash recovery it had before the stack rode along.
  * Resolves true when the stack was stored, false when only the items were. */
-export async function backupProjectDraft(episode: string, part: string, revision: string, items: PlanItem[], render?: unknown, history?: History | null): Promise<boolean> {
-  const payload: Record<string, unknown> = { revision, items };
+export async function backupProjectDraft(episode: string, part: string, revision: string, items: PlanItem[], splits: SplitPoint[], render?: unknown, history?: History<DraftState> | null): Promise<boolean> {
+  const payload: Record<string, unknown> = { revision, items, splits };
   if (render) payload.render = render;
   const put = (body: Record<string, unknown>) => fetch(`${endpoint(episode, part)}/draft-backups`, {
     method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   if (history) {
-    const response = await put({ ...payload, history: boundHistory(history) });
+    const response = await put({ ...payload, history: storedHistoryOf(history) });
     if (response.status !== 413) {
       await checked(response);
       return true;
@@ -63,9 +63,12 @@ export async function loadEditor(episode: string, part: string): Promise<EditorS
   return (await checked(await fetch(endpoint(episode, part)))).json();
 }
 
-export async function saveEditor(episode: string, part: string, revision: string, items: PlanItem[], render?: unknown): Promise<EditorSnapshot> {
+export async function saveEditor(episode: string, part: string, revision: string, items: PlanItem[], render?: unknown, splits?: SplitPoint[]): Promise<EditorSnapshot> {
   const payload: Record<string, unknown> = { revision, items };
   if (render) payload.render = render;
+  // Always sent once the editor knows about splits, including as an empty list:
+  // that is how removing the last split reaches the saved plan.
+  if (splits) payload.splits = splits;
   return (await checked(await fetch(endpoint(episode, part), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }))).json();
 }
 

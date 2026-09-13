@@ -21,6 +21,8 @@ export interface EditorialBlockProps {
   dirty: boolean;
   onSelect: (range: Selection) => void;
   onProtect: (range: Selection) => void;
+  /** Start a new episode at this structure boundary. */
+  onSplit: (at: number) => void;
   onUseChapters: (chapters: EditorialChapter[]) => void;
 }
 
@@ -155,6 +157,16 @@ export function EditorialBlock(props: EditorialBlockProps) {
                 <div className="editorial-row" key={`section-${index}`} data-start={section.start}>
                   {rangeButton(section, false)}
                   <span className="editorial-text">{section.title}</span>
+                  {/* The pass already found where the topic turns; an episode
+                      boundary is the same point, one click away. */}
+                  <button
+                    className="dense-btn"
+                    title={t("editor.editorial.splitHint")}
+                    disabled={disabled}
+                    onClick={() => props.onSplit(section.start)}
+                  >
+                    {t("editor.editorial.splitHere")}
+                  </button>
                 </div>
               ))}
             </div>

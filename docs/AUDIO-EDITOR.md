@@ -313,6 +313,77 @@ accepting a proposal as a mute is one click. **Accept all auto** sends each row'
 mode with it, so a bulk accept is the same decision as accepting the rows one by
 one, and one undo takes the whole batch back.
 
+## A cut that absorbs the cuts it covers
+
+On a real part almost every thirty-second span already contains a pause cut, so
+a larger removal used to be impossible without first restoring every small cut
+inside it. A new removal now supersedes them. Given the range you selected, the
+enabled cuts wholly inside it are removed from the plan and their ids are
+recorded in the new item's reason as an `absorbs:` suffix; an enabled cut that
+only partly overlaps is trimmed to the part outside the range, and a remainder
+shorter than 10 ms is absorbed rather than left as an unjoinable sliver. Filler
+and repeat proposals are carved with the keeps around them, and one whose audio
+lies entirely inside the range is dropped from the plan: the same removal carved
+the keep out from under it, and the apply-stage audit refuses a filler or repeat
+item that sits inside no keep span whether it is enabled or not. Disabled cuts
+inside the range are dropped, since
+their audio is covered anyway. The whole thing is one undoable change, so one
+Undo brings the removal and every cut it swallowed back together, and the status
+line under the header says how many smaller cuts it took with it.
+
+Two refusals are unchanged. A range overlapping enabled protected audio is
+refused with the protected-region message: protection is the human saying no. A
+range overlapping a **fade** is refused as an overlap, because a fade is not a
+removal and has nothing to absorb. A **mute** never absorbs anything either: it
+keeps the timing of the span it covers, so overlapping an enabled cut is still
+refused. The apply-stage audit remains the gate; the frontend and the manual-cut
+endpoint apply the same rule, so a cut made in the browser and the same cut made
+through the API produce the same plan.
+
+## Episodes (Episodes tab)
+
+One recording can become several episodes. Edit it once, then mark where each
+episode begins: a split point is a source time, an episode number and a title.
+The first episode always starts at 0 and takes the manifest's own number and
+title; each split starts a new episode that runs to the next split or to the end
+of the part.
+
+The **Episodes** tab, between Edits and AI, lists one row per episode: the
+number, the title, the source range and the length that range will have once the
+enabled cuts inside it are gone. **Add split at playhead** inserts a split where
+the playhead is, numbered one past the highest episode the recording currently
+produces and with an empty title to fill in on the spot. A split the plan left
+unnumbered -- what `podcast_autopilot splits ... --at 33:00` writes when
+`--episode` is not given -- reads as one past the episode before it, the rule
+the plan documents, so the browser never shows a blank or a broken number. The
+number and the title of every split row are edited in place and are committed
+when you leave the field or press Enter, so typing a title is one undo step
+rather than one per keystroke. A number another episode already carries -- the
+manifest's own included -- is refused with a message, because two episodes with
+one number assemble to the same file and one would overwrite the other. **Remove split** takes a split back; the first row belongs to the
+manifest and has neither control. Clicking a row's range moves the playhead and
+the waveform window to that episode. The editorial pass offers the same thing
+from the other end: every structure boundary it found carries a **Split here**
+button.
+
+A split is refused when it falls outside the recording, lands within 30 seconds
+of another split, or sits inside audio that an enabled cut removes or that a
+protected region covers; the message names the plan item it collided with. An
+item's first sample counts as inside it and its last boundary does not, exactly
+as the server reads the same rule -- so a split placed on a cut's start, which
+is where clicking that cut row puts the playhead, is refused here rather than on
+save. The
+server validates the same rules on save and answers 422 naming the split.
+
+Splits share the undo stack with the items, so Undo and Redo walk cuts and
+splits together, an added or renamed split counts as an unsaved change, and the
+splits travel with the tab draft and the project backup exactly as the items do.
+Splits are drawn as a white dashed vertical rule with the episode number on the
+minimap and the detail timeline, and as a titled rule in the transcript. The
+Deliverables page lists one row per episode with its MP3, chapters and receipt
+once the pipeline has assembled them; a run without splits still shows the one
+row that `final_mp3` points at.
+
 ## Cut list export
 
 The Preview tab offers **Download cut list (JSON)** and **Download cut list

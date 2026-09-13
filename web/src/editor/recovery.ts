@@ -1,4 +1,4 @@
-import type { PlanItem } from "../api/types";
+import type { PlanItem, SplitPoint } from "../api/types";
 import { STORED_FUTURE_LIMIT, STORED_PAST_LIMIT, type StoredHistory } from "./draft";
 
 export interface StoredDraft {
@@ -14,6 +14,9 @@ export interface StoredDraft {
    * Absent in drafts written before cross-session undo; those restore with an
    * empty stack, exactly as they did then. */
   history?: StoredHistory | null;
+  /** Episode split points. Absent in drafts written before episode splitting,
+   * which restore with none; a damaged list costs the splits, never the items. */
+  splits?: SplitPoint[] | null;
 }
 export const draftKey = (episode: string, part: string) => `autopilot.editor.draft:${encodeURIComponent(episode)}:${encodeURIComponent(part)}`;
 
@@ -34,6 +37,18 @@ function parseHistory(value: unknown): StoredHistory | null {
   return { past: past.slice(-STORED_PAST_LIMIT), future: future.slice(0, STORED_FUTURE_LIMIT) };
 }
 
+/** Splits round-trip only when every point is one: a draft whose split list is
+ * damaged restores its items and its cuts and simply carries no episodes. An
+ * absent `episode` is a point, not damage -- it is what a CLI-made split
+ * carries, and `numberedSplits` resolves it on read. */
+function parseSplits(value: unknown): SplitPoint[] | null {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || value.length > 1000) return null;
+  const valid = value.every((split: SplitPoint) => split && typeof split.id === "string" && typeof split.title === "string" &&
+    Number.isFinite(split.at) && (split.episode == null || Number.isInteger(split.episode)));
+  return valid ? value as SplitPoint[] : null;
+}
+
 export function parseDraft(raw: string | null): StoredDraft | null {
   if (!raw || raw.length > 4_000_000) return null;
   try {
@@ -42,7 +57,11 @@ export function parseDraft(raw: string | null): StoredDraft | null {
     if (draft.render !== undefined && draft.render !== null && (typeof draft.render !== "object" || Array.isArray(draft.render))) return null;
     if (!validItems(draft.items)) return null;
     const history = parseHistory(draft.history);
-    return history ? { ...draft, history } : { ...draft, history: undefined };
+    const splits = parseSplits(draft.splits);
+    const parsed: StoredDraft = { ...draft, history: history ?? undefined, splits: splits ?? undefined };
+    if (parsed.history === undefined) delete parsed.history;
+    if (parsed.splits === undefined) delete parsed.splits;
+    return parsed;
   } catch { return null; }
 }
 
