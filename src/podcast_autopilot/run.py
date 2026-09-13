@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,7 +31,7 @@ from . import redundancy as redundancy_mod
 from . import transcribe as transcribe_mod
 from . import voice_chain as voice_chain_mod
 from .config import AppConfig, AutopilotConfig
-from .ffmpeg import measure_loudness
+from .ffmpeg import measure_loudness, run_ffmpeg
 from .pauses import build_pause_plan
 
 STAGE_ORDER = ["probe", "clean", "plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "autopilot", "audit", "apply"]
@@ -139,6 +141,9 @@ class RunReport:
     parts: list[PartReport] = field(default_factory=list)
     assemble_stage: StageOutcome | None = None
     assemble_result: dict | None = None
+    # One entry per episode produced (Part E2). A manifest without splits
+    # produces exactly one, so every reader has the same shape either way.
+    episodes: list[dict] = field(default_factory=list)
     dry_run: bool = False
 
 
@@ -146,6 +151,47 @@ def _hash_files(*paths: Path) -> str:
     h = hashlib.sha256()
     for p in paths:
         h.update(audit_mod.sha256_of_file(Path(p)).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _assemble_cache_key(episode_yaml: Path, edited_parts: list[Path], split_parts: list) -> str:
+    """(manifest + edited parts + every split) -- see `splits_fingerprint`."""
+    base = _hash_files(episode_yaml, *edited_parts)
+    fingerprint = splits_fingerprint(split_parts)
+    if not any(part.splits for part in split_parts):
+        # A project with no splits keys exactly as it did before Part E2, so
+        # upgrading does not invalidate every export already on disk.
+        return base
+    return hashlib.sha256(f"{base}|splits={fingerprint}".encode("utf-8")).hexdigest()
+
+
+def _apply_cache_key(plan_path: Path, clean_wav: Path) -> str:
+    """(plan *without its splits* + cleaned audio) -- the apply stage's real inputs.
+
+    `apply` never reads `splits`; the edited render is byte-identical with and
+    without them (`test_the_edited_render_is_byte_identical_with_and_without_splits`).
+    But splits live in plan.json, so hashing the file made moving a boundary
+    re-render the whole part -- minutes of ffmpeg for an output that cannot
+    change. Projecting `splits` out is the same trick `plan_document` performs
+    when it omits an empty list.
+
+    A plan with no splits keys exactly as it did before Part E2, so upgrading
+    does not invalidate a single rendered part on disk; adding the *first*
+    split costs one re-render, and every move after that is free.
+    """
+    plan_path = Path(plan_path)
+    try:
+        document = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        document = None
+    if not isinstance(document, dict) or not document.get("splits"):
+        return _hash_files(plan_path, clean_wav)
+    document.pop("splits", None)
+    projected = hashlib.sha256(
+        json.dumps(document, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    h = hashlib.sha256()
+    h.update(projected.encode("utf-8"))
+    h.update(audit_mod.sha256_of_file(Path(clean_wav)).encode("utf-8"))
     return h.hexdigest()
 
 
@@ -601,7 +647,7 @@ def run_part(
         report.stages.append(StageOutcome(stage, "skipped"))
         _emit(progress, stage, report.stem, "skipped")
     else:
-        key = _hash_files(plan_path, clean_wav)
+        key = _apply_cache_key(plan_path, clean_wav)
         if dry_run:
             status = "cached" if _cache_hit(cache, stage, key, profile_sha, [edited_wav, receipt_path]) else "planned"
             report.stages.append(StageOutcome(stage, status))
@@ -673,6 +719,7 @@ def render_part_export(
     plan_path = Path(plan_path) if plan_path is not None else part_dir / "plan.json"
     edited_wav = part_dir / f"{clean_wav.stem.removesuffix('.clean')}.edited.wav"
     pending = part_dir / clean_wav.stem / f"{clean_wav.stem}.edited.wav"
+    segments: list[dict] = []
     try:
         nested_output, joins = apply_mod.apply_plan_with_joins(
             plan, clean_wav, part_dir, config,
@@ -680,6 +727,7 @@ def render_part_export(
             progress=progress,
             should_cancel=should_cancel,
             out_path=pending,
+            on_segments=segments.extend,
         )
     except BaseException:
         pending.unlink(missing_ok=True)
@@ -693,6 +741,7 @@ def render_part_export(
         plan, clean_wav, plan_path, edited_wav, part_dir, config,
         joins=joins if joins else None,
         plan_sha256=plan_sha256,
+        segments=segments or None,
     )
     return edited_wav, joins
 
@@ -707,6 +756,371 @@ def _receipt_joins(receipt_path: Path) -> list[dict]:
         return []
     joins = data.get("joins") if isinstance(data, dict) else None
     return [entry for entry in joins if isinstance(entry, dict)] if isinstance(joins, list) else []
+
+
+# --- episode splitting (Part E2) ---------------------------------------------
+#
+# The recording is edited once and rendered once: `apply` still produces one
+# `<part>.edited.wav` per part, byte-identical whether or not the plan carries
+# splits. Splitting happens at assemble time, by cutting those already-rendered
+# WAVs at the output offsets a split's source time maps to (the receipt's
+# segment map) and assembling each piece as its own episode.
+#
+# Fade at each end of an episode cut, so a boundary landing mid-waveform does
+# not start or stop the file with a step.
+SPLIT_EDGE_FADE_S = 0.005
+
+
+@dataclass
+class PartSplits:
+    """One part's contribution to the episode timeline."""
+
+    stem: str
+    edited_wav: Path
+    segments: list[dict] = field(default_factory=list)
+    splits: list[plan_mod.SplitPoint] = field(default_factory=list)
+    edited_duration: float = 0.0
+
+
+@dataclass
+class EpisodePiece:
+    """A slice of one part's edited WAV that belongs to one episode."""
+
+    part_index: int
+    edited_wav: Path
+    output_start: float
+    output_end: float
+
+
+@dataclass
+class EpisodeRange:
+    episode: int
+    title: str
+    programme_start: float
+    programme_end: float
+    pieces: list[EpisodePiece] = field(default_factory=list)
+    # The same boundary expressed on the timeline the *manifest's chapters* are
+    # written against: the finished single-episode export, i.e. intro + parts +
+    # ROOM_TONE_GAP_S between them. `programme_*` is the edited parts laid end
+    # to end with neither, so the two differ by the intro length plus 0.5 s per
+    # preceding part boundary -- exactly the window in which a chapter would
+    # otherwise be filed under the wrong episode. See `episode_ranges`.
+    chapter_start: float = 0.0
+    chapter_end: float = 0.0
+    # How far into *this* episode's own export its first sample of programme
+    # sits: the episode gets the same intro, so a chapter at the very start of
+    # the range lands here, not at 0.
+    chapter_lead_in: float = 0.0
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.programme_end - self.programme_start)
+
+
+def receipt_segments(receipt_path: Path) -> list[dict]:
+    """The source->output segment map recorded by this part's last render."""
+    receipt_path = Path(receipt_path)
+    try:
+        if not receipt_path.is_file() or receipt_path.stat().st_size > 64_000_000:
+            return []
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    rows = data.get("segments") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    keys = ("source_start", "source_end", "output_start", "output_end")
+    return [row for row in rows
+            if isinstance(row, dict) and all(isinstance(row.get(key), (int, float)) for key in keys)]
+
+
+def read_part_splits(part_dir: Path, edited_wav: Path, config: AppConfig | None = None) -> PartSplits:
+    """Everything episode splitting needs to know about one rendered part."""
+    part_dir = Path(part_dir)
+    edited_wav = Path(edited_wav)
+    segments = receipt_segments(part_dir / "receipt.json")
+    splits: list[plan_mod.SplitPoint] = []
+    plan_path = part_dir / "plan.json"
+    if plan_path.is_file():
+        try:
+            splits = list(plan_mod.load_plan(plan_path).splits)
+        except (OSError, ValueError):
+            splits = []
+    if segments:
+        duration = float(segments[-1]["output_end"])
+    elif edited_wav.is_file():
+        # A part rendered before the segment map existed, or restored from a
+        # backup: the file itself still knows how long it is. A file ffprobe
+        # cannot read is reported as zero-length rather than failing the
+        # assemble stage -- a part whose duration is unknown simply cannot
+        # carry an episode boundary.
+        try:
+            duration = float(probe_mod.probe_audio_format(edited_wav, config)["duration"])
+        except Exception:  # noqa: BLE001 - any probe failure means "unknown length"
+            duration = 0.0
+    else:
+        duration = 0.0
+    return PartSplits(stem=edited_wav.stem, edited_wav=edited_wav, segments=segments,
+                      splits=sorted(splits, key=lambda sp: sp.at), edited_duration=duration)
+
+
+def episode_ranges(manifest: assemble_mod.EpisodeManifest, parts: list[PartSplits],
+                   lead_in: float = 0.0) -> list[EpisodeRange]:
+    """Turn per-part splits into episode ranges over the joined edited timeline.
+
+    The "programme timeline" is the edited parts laid end to end. Splits are
+    per part and applied in part order, so a split in part 2 starts a new
+    episode after part 1's content -- all of that arithmetic is here, and only
+    here, so the multi-part case is one tested function rather than an inline sum.
+
+    The manifest's *chapters*, though, are written against the finished export:
+    `intro + parts + ROOM_TONE_GAP_S between parts + outro` (assemble.py's
+    `_crossfade_join` butt-joins with `o=0` precisely so that identity holds).
+    Comparing a chapter time straight against `programme_start` would therefore
+    misfile every chapter in the first `lead_in` seconds of an episode -- it
+    would be handed to the *next* episode and land inside that episode's intro.
+    So each range also carries `chapter_start`/`chapter_end` on the chapter
+    timeline; pass `lead_in` = the intro's duration (0 when the manifest has
+    none). Episode numbers and programme ranges do not depend on it, so a
+    caller that only wants the numbering can leave it at 0.
+    """
+    boundaries: list[tuple[float, int | None, str]] = [(0.0, manifest.episode, manifest.title)]
+    offset = 0.0
+    for part in parts:
+        # No segment map, no source->edited mapping. Taking `at` literally was
+        # wrong by the whole removed duration on any real edit, so the part's
+        # boundaries are ignored here (deliverables must still answer) and
+        # `missing_segment_map_errors` refuses the render outright.
+        for split in (sorted(part.splits, key=lambda sp: sp.at) if part.segments else []):
+            local = apply_mod.output_time_for_source(part.segments, float(split.at))
+            boundaries.append((offset + min(local, part.edited_duration), split.episode, split.title))
+        offset += part.edited_duration
+    total = offset
+
+    ranges: list[EpisodeRange] = []
+    previous_number = manifest.episode
+    for index, (start, number, title) in enumerate(boundaries):
+        end = boundaries[index + 1][0] if index + 1 < len(boundaries) else total
+        resolved = number if number is not None else previous_number + 1
+        previous_number = resolved
+        ranges.append(EpisodeRange(episode=resolved, title=title or manifest.title,
+                                   programme_start=start, programme_end=end))
+
+    # Programme time -> chapter time. `boundary < programme` is strict so a
+    # split sitting exactly on a part boundary starts the next part rather than
+    # the 0.5 s of room tone before it, and so range i's end and range i+1's
+    # start (the same programme value) always agree.
+    part_boundaries: list[float] = []
+    running = 0.0
+    for part in parts[:-1]:
+        running += part.edited_duration
+        part_boundaries.append(running)
+
+    def chapter_time(programme: float) -> float:
+        gaps = sum(1 for boundary in part_boundaries if boundary < programme - 1e-9)
+        return lead_in + programme + assemble_mod.ROOM_TONE_GAP_S * gaps
+
+    for index, episode in enumerate(ranges):
+        # The first episode is a byte-for-byte prefix of the unsplit export --
+        # same intro, same start -- so its chapters keep their original times
+        # and a chapter inside the intro still belongs to it. The last episode
+        # runs to the end, outro included, so nothing falls off the back.
+        episode.chapter_start = 0.0 if index == 0 else chapter_time(episode.programme_start)
+        episode.chapter_end = math.inf if index + 1 == len(ranges) else chapter_time(episode.programme_end)
+        episode.chapter_lead_in = 0.0 if index == 0 else lead_in
+
+    offset = 0.0
+    for part_index, part in enumerate(parts):
+        part_start, part_end = offset, offset + part.edited_duration
+        for episode in ranges:
+            start = max(episode.programme_start, part_start)
+            end = min(episode.programme_end, part_end)
+            if end - start > 1e-6:
+                episode.pieces.append(EpisodePiece(
+                    part_index=part_index, edited_wav=part.edited_wav,
+                    output_start=start - part_start, output_end=end - part_start,
+                ))
+        offset = part_end
+    return ranges
+
+
+def missing_segment_map_errors(parts: list[PartSplits]) -> list[str]:
+    """Parts that carry a split but whose last render recorded no segment map.
+
+    A split is a *source* time and an episode is cut out of the *edited* WAV,
+    so without the map there is no honest way to place the boundary -- it is
+    off by the whole removed duration. Reachable only when a part's receipt
+    predates Part E2 and its `apply` stage was served from the cache, so the
+    fix is to re-render that part.
+    """
+    return [
+        f"part {part.stem} carries {len(part.splits)} split(s) but its receipt has no segment map; "
+        f"re-run the part's apply stage (--force) before assembling episodes"
+        for part in parts if part.splits and not part.segments
+    ]
+
+
+def episode_number_errors(ranges: list[EpisodeRange]) -> list[str]:
+    """Every episode number two ranges both claim.
+
+    Every episode is written to `out/<ep>/ep<NN>/ep<NN>.mp3`, so two ranges
+    sharing a number means the second render silently overwrites the first,
+    `RUN_REPORT.md` points two rows at one file and the next run's cache check
+    sees that file twice and calls it a hit. `audit.split_errors` refuses the
+    collisions it can see inside one plan; this is the cross-part backstop that
+    also knows the manifest's own number, and it runs before any ffmpeg does.
+    """
+    errors: list[str] = []
+    owner: dict[int, EpisodeRange] = {}
+    for episode in ranges:
+        previous = owner.get(episode.episode)
+        if previous is not None:
+            errors.append(
+                f"episode number {episode.episode} is claimed twice "
+                f"({previous.title!r} and {episode.title!r}); both would be written to "
+                f"ep{episode.episode:02d}/ep{episode.episode:02d}.mp3"
+            )
+            continue
+        owner[episode.episode] = episode
+    return errors
+
+
+def manifest_lead_in(manifest: assemble_mod.EpisodeManifest, base_dir: Path, config: AppConfig) -> float:
+    """The intro's duration, i.e. how far into the export the programme starts.
+
+    Zero when the manifest has no intro or its length cannot be measured; the
+    only cost of a wrong answer is chapter *selection* near a split, never
+    audio, so an unreadable intro degrades to today's behaviour instead of
+    failing the assemble stage.
+    """
+    if not manifest.intro:
+        return 0.0
+    intro_path = assemble_mod._resolve(manifest.intro, Path(base_dir))
+    try:
+        return float(probe_mod.probe_audio_format(intro_path, config)["duration"])
+    except Exception:  # noqa: BLE001 - an unmeasurable intro is "unknown", not fatal
+        return 0.0
+
+
+def rebase_chapters(chapters: list, start: float, end: float, lead_in: float = 0.0) -> list:
+    """The chapters inside [start, end), re-timed to an episode that begins at `start`.
+
+    `start`/`end` are on the *chapter* timeline (`EpisodeRange.chapter_start` /
+    `chapter_end`), the same timeline the manifest's own chapter times use.
+    `lead_in` is how far into the new episode's export its first sample of
+    programme sits -- the intro it gets, just like the original export -- so a
+    chapter at the split point starts the new episode at `lead_in`, after its
+    intro, and not on top of it.
+
+    A chapter at exactly the split point belongs to the new episode, never to
+    the one that just ended: the human put the boundary there because the next
+    topic starts there.
+    """
+    rebased = []
+    for chapter in chapters:
+        at = assemble_mod.parse_timecode(chapter.start)
+        if at < start - 1e-9 or at >= end - 1e-9:
+            continue
+        rebased.append(assemble_mod.ChapterEntry(
+            start=f"{max(0.0, at - start) + lead_in:.3f}", title=chapter.title))
+    return rebased
+
+
+def _cut_episode_piece(piece: EpisodePiece, destination: Path, config: AppConfig) -> Path:
+    """Sample-accurate `atrim` of one part's edited WAV, with 5 ms edge fades."""
+    length = max(0.0, piece.output_end - piece.output_start)
+    fade = min(SPLIT_EDGE_FADE_S, length / 2.0)
+    filters = [
+        f"atrim=start={piece.output_start:.6f}:end={piece.output_end:.6f}",
+        "asetpts=PTS-STARTPTS",
+    ]
+    if fade > 0:
+        filters.append(f"afade=t=in:st=0:d={fade:.4f}")
+        filters.append(f"afade=t=out:st={max(0.0, length - fade):.4f}:d={fade:.4f}")
+    run_ffmpeg([
+        "-i", str(piece.edited_wav), "-af", ",".join(filters), "-c:a", "pcm_f32le", str(destination),
+    ], config)
+    return destination
+
+
+def splits_fingerprint(parts: list[PartSplits]) -> str:
+    """A digest of every split, for the assemble stage's cache key.
+
+    Splits live in plan.json, which the `apply` stage hashes -- but assemble's
+    key is (episode manifest + edited parts), and moving a split changes
+    neither. Without this, adding a split would be served from the cache as
+    the single-episode export already on disk.
+    """
+    payload = [
+        [part.stem, [[split.id, round(float(split.at), 6), split.title, split.episode] for split in part.splits]]
+        for part in parts
+    ]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def render_episode_splits(
+    manifest: assemble_mod.EpisodeManifest,
+    base_dir: Path,
+    episode_root: Path,
+    parts: list[PartSplits],
+    config: AppConfig,
+    manifest_record: dict | None = None,
+    progress: Optional[Callable[[float], None]] = None,
+) -> list[dict]:
+    """Assemble one MP3 per episode: `out/<ep>/ep<NN>/ep<NN>.mp3`.
+
+    Each episode's audio is cut out of the parts `apply` already rendered --
+    those files are never re-rendered, so the edit itself is byte-identical
+    with and without splits -- and then handed to `assemble_from_manifest`,
+    which gives every episode the manifest's intro/outro/BGM, its own chapters
+    (re-based to its own timeline), its own receipt and its own ID3 tags.
+    """
+    stale = missing_segment_map_errors(parts)
+    if stale:
+        raise RunError("; ".join(stale))
+    ranges = episode_ranges(manifest, parts, manifest_lead_in(manifest, base_dir, config))
+    collisions = episode_number_errors(ranges)
+    if collisions:
+        raise RunError("; ".join(collisions))
+    results: list[dict] = []
+    with tempfile.TemporaryDirectory(prefix="podcast-autopilot-splits-") as temp:
+        tempdir = Path(temp)
+        for index, episode in enumerate(ranges):
+            if not episode.pieces:
+                raise RunError(f"episode {episode.episode} ({episode.title!r}) has no audio between "
+                               f"{episode.programme_start:.3f}s and {episode.programme_end:.3f}s")
+            cut_parts: list[str] = []
+            for piece_index, piece in enumerate(episode.pieces):
+                destination = tempdir / f"ep{episode.episode:02d}-{piece_index:02d}.wav"
+                cut_parts.append(str(_cut_episode_piece(piece, destination, config)))
+            episode_manifest = manifest.model_copy(update={
+                "episode": episode.episode,
+                "title": episode.title,
+                "parts": cut_parts,
+                "chapters": rebase_chapters(manifest.chapters, episode.chapter_start,
+                                            episode.chapter_end, episode.chapter_lead_in),
+            })
+
+            def on_progress(fraction: float, position: int = index) -> None:
+                if progress is not None:
+                    progress((position + max(0.0, min(1.0, fraction))) / len(ranges))
+
+            result = assemble_mod.assemble_from_manifest(
+                episode_manifest, base_dir, episode_root, config,
+                manifest_record=manifest_record,
+                progress=on_progress if progress is not None else None,
+            )
+            results.append({
+                "episode": episode.episode,
+                "title": episode.title,
+                "output": result["output"],
+                "receipt": result["receipt"],
+                "chapters_json": result["chapters_json"],
+                "duration": result["duration"],
+                "edited_duration": episode.duration,
+                "loudness": result["loudness"],
+            })
+    return results
 
 
 def _assemble_manifest_for(manifest: assemble_mod.EpisodeManifest, edited_parts: list[Path]) -> assemble_mod.EpisodeManifest:
@@ -759,6 +1173,7 @@ def run_episode(
     )
 
     edited_parts: list[Path] = []
+    part_dirs: list[Path] = []
     for part in manifest.parts:
         _check_cancel(should_cancel)
         source = assemble_mod._resolve(part, base_dir)
@@ -768,6 +1183,7 @@ def run_episode(
         )
         report.parts.append(part_report)
         edited_parts.append(part_report.edited_wav or source)
+        part_dirs.append(part_report.part_dir)
 
     _check_cancel(should_cancel)
     if "assemble" in skip_set:
@@ -780,7 +1196,9 @@ def run_episode(
         status = "planned"
         if all_edited_ready:
             run_manifest = _assemble_manifest_for(manifest, edited_parts)
-            key = _hash_files(episode_yaml, *edited_parts)
+            split_parts = [read_part_splits(directory, wav, config)
+                           for directory, wav in zip(part_dirs, edited_parts)]
+            key = _assemble_cache_key(episode_yaml, edited_parts, split_parts)
             episode_cache_path = episode_root / "assemble_cache.json"
             episode_cache = _load_cache(episode_cache_path)
             if _cache_hit(episode_cache, "assemble", key, profile_sha, []):
@@ -792,24 +1210,48 @@ def run_episode(
         raise RunError("cannot assemble: not every part finished 'apply' (see --dry-run for a preview)")
 
     run_manifest = _assemble_manifest_for(manifest, edited_parts)
-    key = _hash_files(episode_yaml, *edited_parts)
+    split_parts = [read_part_splits(directory, wav, config)
+                   for directory, wav in zip(part_dirs, edited_parts)]
+    key = _assemble_cache_key(episode_yaml, edited_parts, split_parts)
     episode_cache_path = episode_root / "assemble_cache.json"
     episode_cache = {} if force else _load_cache(episode_cache_path)
-    stem = f"ep{manifest.episode:02d}"
-    expected_mp3 = episode_root / stem / f"{stem}.mp3"
-    expected_receipt = episode_root / stem / "receipt.json"
+    stale = missing_segment_map_errors(split_parts)
+    if stale:
+        raise RunError("; ".join(stale))
+    ranges = episode_ranges(manifest, split_parts)
+    collisions = episode_number_errors(ranges)
+    if collisions:
+        # Before the cache check, not after: `expected` would otherwise carry
+        # the same MP3 twice and report the overwrite as a cache hit.
+        raise RunError("; ".join(collisions))
+    expected: list[Path] = []
+    for episode in ranges:
+        episode_stem = f"ep{episode.episode:02d}"
+        expected.append(episode_root / episode_stem / f"{episode_stem}.mp3")
+        expected.append(episode_root / episode_stem / "receipt.json")
 
     t0 = time.monotonic()
-    if _cache_hit(episode_cache, "assemble", key, profile_sha, [expected_mp3, expected_receipt]):
+    if _cache_hit(episode_cache, "assemble", key, profile_sha, expected):
         report.assemble_stage = StageOutcome("assemble", "cached")
         _emit(progress, "assemble", None, "cached")
-        with open(expected_receipt, encoding="utf-8") as fh:
-            receipt = json.load(fh)
+        report.episodes = []
+        for episode, mp3, receipt_path in zip(ranges, expected[0::2], expected[1::2]):
+            with open(receipt_path, encoding="utf-8") as fh:
+                receipt = json.load(fh)
+            chapters = episode_root / f"ep{episode.episode:02d}" / "chapters.json"
+            report.episodes.append({
+                "episode": episode.episode, "title": episode.title,
+                "output": mp3, "receipt": receipt_path,
+                "chapters_json": chapters if chapters.is_file() else None,
+                "duration": receipt["duration"], "edited_duration": episode.duration,
+                "loudness": receipt["loudness"],
+            })
         report.assemble_result = {
-            "output": expected_mp3,
-            "receipt": expected_receipt,
-            "duration": receipt["duration"],
-            "loudness": receipt["loudness"],
+            "output": report.episodes[0]["output"],
+            "receipt": report.episodes[0]["receipt"],
+            "duration": report.episodes[0]["duration"],
+            "loudness": report.episodes[0]["loudness"],
+            "episodes": report.episodes,
         }
     else:
         _emit(progress, "assemble", None, "started")
@@ -817,11 +1259,35 @@ def run_episode(
         def on_assemble_progress(fraction: float) -> None:
             _emit(progress, "assemble", None, "progress", progress=fraction)
 
-        result = assemble_mod.assemble_from_manifest(
-            run_manifest, base_dir, episode_root, config,
-            manifest_record={"path": str(episode_yaml), "sha256": audit_mod.sha256_of_file(episode_yaml)},
-            progress=on_assemble_progress,
-        )
+        manifest_record = {"path": str(episode_yaml), "sha256": audit_mod.sha256_of_file(episode_yaml)}
+        if any(part.splits for part in split_parts):
+            episodes = render_episode_splits(
+                manifest, base_dir, episode_root, split_parts, config,
+                manifest_record=manifest_record, progress=on_assemble_progress,
+            )
+            report.episodes = episodes
+            # `final_mp3` and the run report's single-output line keep pointing
+            # at the first episode: every reader that predates splitting still
+            # finds the episode the manifest's own number names.
+            result = {**{key_: episodes[0][key_] for key_ in ("output", "receipt", "duration", "loudness")},
+                      "episodes": episodes}
+        else:
+            result = assemble_mod.assemble_from_manifest(
+                run_manifest, base_dir, episode_root, config,
+                manifest_record=manifest_record,
+                progress=on_assemble_progress,
+            )
+            report.episodes = [{
+                "episode": manifest.episode, "title": manifest.title,
+                "output": result["output"], "receipt": result["receipt"],
+                "chapters_json": result.get("chapters_json"),
+                "duration": result.get("duration"),
+                "edited_duration": ranges[0].duration if ranges else result.get("duration"),
+                "loudness": result.get("loudness"),
+            }]
+            # One shape either way: a caller reading `episodes` never has to
+            # ask whether this project happened to carry splits.
+            result = {**result, "episodes": report.episodes}
         _record(episode_cache, "assemble", key, profile_sha)
         _save_cache(episode_cache_path, episode_cache)
         elapsed = time.monotonic() - t0
@@ -925,6 +1391,18 @@ def write_run_report(report: RunReport, path: Path) -> Path:
         lines.append(f"- Receipt: `{report.assemble_result['receipt']}`")
         lines.append(f"- Duration: {report.assemble_result['duration']:.1f}s")
         lines.append(f"- Loudness (final MP3): {_fmt_loudness(report.assemble_result['loudness'])}")
+    if report.episodes:
+        lines.append("")
+        lines.append(f"### Episodes ({len(report.episodes)})")
+        lines.append("")
+        lines.append("| Episode | Title | Duration | MP3 |")
+        lines.append("|---|---|---|---|")
+        for episode in report.episodes:
+            duration = episode.get("duration")
+            measured = f"{float(duration):.1f}s" if isinstance(duration, (int, float)) else "n/a"
+            lines.append(
+                f"| {episode['episode']} | {episode['title']} | {measured} | `{episode['output']}` |"
+            )
     lines.append("")
 
     lines.append("## Re-apply after editing plan.json")

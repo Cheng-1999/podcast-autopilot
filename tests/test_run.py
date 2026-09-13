@@ -852,3 +852,48 @@ def test_dry_run_reports_instead_of_raising_on_an_unreadable_plan(tmp_path: Path
         force=False, dry_run=True,
     )
     assert {stage.name: stage.status for stage in report.stages}["autopilot"] == "planned"
+
+
+def test_run_episode_renders_one_mp3_per_split_and_lists_them_in_the_report(tmp_path: Path):
+    """Part E2 end to end: mark a boundary, re-run, get two episodes."""
+    from podcast_autopilot.plan import SplitPoint, load_plan, save_plan
+
+    episode_yaml = _make_episode(tmp_path)
+    config = AppConfig()
+    out_dir = tmp_path / "out"
+    kwargs = dict(profile_name="default", profile_config_path=None, model_size="small", out_dir=out_dir)
+
+    first = run_mod.run_episode(episode_yaml, config, **kwargs)
+    assert [episode["episode"] for episode in first.episodes] == [1]
+    assert first.assemble_result["episodes"] == first.episodes
+    edited_before = Path(first.parts[0].edited_wav).read_bytes()
+
+    plan_path = first.parts[0].part_dir / "plan.json"
+    plan = load_plan(plan_path)
+    plan.splits = [SplitPoint(id="split-0001", at=1.5, title="The second episode", episode=2)]
+    save_plan(plan, plan_path)
+
+    second = run_mod.run_episode(episode_yaml, config, **kwargs)
+    # The edited part is untouched: splitting never re-renders the edit.
+    assert Path(second.parts[0].edited_wav).read_bytes() == edited_before
+    assert second.assemble_stage.status == "ran"
+    assert [(episode["episode"], episode["title"]) for episode in second.episodes] == [
+        (1, "Test Episode"), (2, "The second episode"),
+    ]
+    for episode in second.episodes:
+        assert Path(episode["output"]).is_file()
+        assert Path(episode["receipt"]).is_file()
+        assert Path(episode["output"]).name == f"ep{episode['episode']:02d}.mp3"
+    # `assemble_result` still describes the first episode, for readers that
+    # predate splitting.
+    assert second.assemble_result["output"] == second.episodes[0]["output"]
+
+    text = run_mod.write_run_report(second, second.episode_root / "RUN_REPORT.md").read_text(encoding="utf-8")
+    assert "### Episodes (2)" in text
+    assert "The second episode" in text
+
+    # Re-running with the splits unchanged is a cache hit that still reports
+    # every episode.
+    third = run_mod.run_episode(episode_yaml, config, **kwargs)
+    assert third.assemble_stage.status == "cached"
+    assert [episode["episode"] for episode in third.episodes] == [1, 2]

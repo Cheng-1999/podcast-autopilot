@@ -25,11 +25,20 @@ from ..audit import audit_plan, sha256_of_file
 from ..cli import _resolve_profile_config_path
 from ..config import AISuggestConfigError, AutopilotConfigError, SpliceConfigError, load_config
 from ..ffmpeg import run_ffmpeg
-from ..plan import EditPlan, PlanItem, RenderSettings, plan_document, save_plan_with_history, strip_optional_item_fields
+from ..plan import (
+    EditPlan,
+    PlanItem,
+    RenderSettings,
+    SplitPoint,
+    plan_document,
+    save_plan_with_history,
+    strip_optional_item_fields,
+)
 from ..transcribe import load_transcript
 from .edit_guard import exclusive_edit
 from .jobs import EpisodeBusyError, EpisodeDeletingError, RenderBusyError
 from .media import _is_safe_segment
+from . import episodes as episodes_mod
 from .routes import (
     _part_dir_or_404,
     _ref_or_404,
@@ -99,6 +108,11 @@ class Draft(BaseModel):
     revision: str
     items: list[PlanItem] = Field(max_length=20000)
     render: RenderSettings | None = None
+    # Episode boundaries (Part E2). `None` means "the draft is not carrying
+    # splits" and leaves the saved plan's own splits alone; an empty list
+    # clears them. A client that predates splitting therefore never loses the
+    # splits another session added.
+    splits: list[SplitPoint] | None = Field(default=None, max_length=2000)
     history: DraftHistory | None = None
 
 
@@ -172,12 +186,30 @@ def _paths(request: Request, episode_id: str, part_id: str):
     return plan_path, audio_path
 
 
+def _manifest_episode(request: Request, episode_id: str) -> int | None:
+    """The manifest's own episode number, or None when it cannot be read.
+
+    `audit_plan` uses it to refuse a split that claims a number already taken
+    (the manifest's or another split's) -- two episodes writing to one
+    `ep<NN>/ep<NN>.mp3`. A manifest that will not parse is not this endpoint's
+    error to raise (the plan gate must stay usable while a manifest is being
+    repaired), so the check simply degrades to the split-vs-split half and
+    `run.episode_number_errors` still refuses the render.
+    """
+    try:
+        ref = _ref_or_404(request.app.state.project_root, episode_id)
+    except HTTPException:
+        return None
+    manifest, _error = episodes_mod.load_manifest_safe(ref.path)
+    return None if manifest is None else int(manifest.episode)
+
+
 def _read(path: Path):
     raw = path.read_bytes()
     return EditPlan.model_validate_json(raw), hashlib.sha256(raw).hexdigest()
 
 
-def _candidate(path: Path, audio: Path, body: Draft):
+def _candidate(path: Path, audio: Path, body: Draft, *, episode: int | None = None):
     plan, revision = _read(path)
     if body.revision != revision:
         raise HTTPException(409, "The plan changed in another session. Reload before saving; your draft has not been saved.")
@@ -186,7 +218,13 @@ def _candidate(path: Path, audio: Path, body: Draft):
     plan.items = body.items
     if body.render is not None:
         plan.render = body.render
-    result = audit_plan(plan, audio)
+    if body.splits is not None:
+        if len({split.id for split in body.splits}) != len(body.splits):
+            raise HTTPException(422, "Split identifiers must be unique.")
+        plan.splits = body.splits
+    # `audit_plan` checks the splits too (order, spacing, bounds, and never
+    # inside removed or protected audio), so a 422 here names the split.
+    result = audit_plan(plan, audio, episode=episode)
     if not result.ok:
         raise HTTPException(422, result.errors)
     return plan
@@ -239,7 +277,7 @@ def editor_joins(episode_id: str, part_id: str, body: Draft, request: Request):
     nothing is rendered here.
     """
     path, audio = _paths(request, episode_id, part_id)
-    plan = _candidate(path, audio, body)
+    plan = _candidate(path, audio, body, episode=_manifest_episode(request, episode_id))
     config = _profile_config(request, plan.profile.name)
     try:
         joins = splice_mod.analyze_joins(plan, audio, _transcript_for(path), config)
@@ -357,8 +395,20 @@ def load_history(episode_id: str, part_id: str, version: str, revision: str, req
     # Restore decisions only; keep current source, profile and render settings.
     # A draft may deliberately be incomplete or exceed the removal budget.
     # Preserve it for repair; normal preview/save will still perform the audit.
-    candidate = archived if drafts else _candidate(path, audio, Draft(revision=revision, items=archived.items))
+    # The archived version's *own* splits, never the live plan's: handing back
+    # today's boundaries would quietly re-apply them to yesterday's items, and
+    # auditing yesterday's items against today's splits fails with a 422 naming
+    # a split the user is not restoring.
+    candidate = archived if drafts else _candidate(
+        path, audio, Draft(revision=revision, items=archived.items, splits=list(archived.splits)),
+        episode=_manifest_episode(request, episode_id),
+    )
     response = {"items": _dump_items(candidate.items), "revision": actual}
+    # Splits ride along with the items they were saved beside: restoring a
+    # version that predates an episode boundary has to restore the boundary
+    # too -- including restoring it to *none*, which is why the key is always
+    # present and `[]` is a real answer rather than "the endpoint said nothing".
+    response["splits"] = [split.model_dump(mode="json") for split in getattr(candidate, "splits", [])]
     # Only a project draft carries an undo stack, and only when one was backed
     # up with it: restoring a draft into a browser that then cannot undo the
     # restore is the whole problem D3 exists to fix.
@@ -378,6 +428,8 @@ def backup_draft(episode_id: str, part_id: str, body: Draft, request: Request):
     if len({item.id for item in body.items}) != len(body.items) or any(not math.isfinite(value) for item in body.items for value in (item.start, item.end)):
         raise HTTPException(422, "Draft requires unique edit identifiers and finite timestamps")
     plan.items = body.items
+    if body.splits is not None:
+        plan.splits = body.splits
     raw = plan.model_dump_json(by_alias=True).encode("utf-8")
     history = _bounded_history(body.history)
     if history is not None:
@@ -432,7 +484,7 @@ def _write_plan(path: Path, previous_revision: str, plan: EditPlan) -> tuple[dic
 @exclusive_edit
 def save_editor(episode_id: str, part_id: str, body: Draft, request: Request):
     path, audio = _paths(request, episode_id, part_id)
-    plan = _candidate(path, audio, body)
+    plan = _candidate(path, audio, body, episode=_manifest_episode(request, episode_id))
     data, revision = _write_plan(path, body.revision, plan)
     return {"plan": data, "revision": revision}
 
@@ -679,7 +731,7 @@ def preview_editor(episode_id: str, part_id: str, body: Draft, request: Request,
     result says which it was (`measured`).
     """
     path, audio = _paths(request, episode_id, part_id)
-    plan = _candidate(path, audio, body)
+    plan = _candidate(path, audio, body, episode=_manifest_episode(request, episode_id))
     config = _profile_config(request, plan.profile.name)
     if "respond-async" in request.headers.get("prefer", "").lower():
         return _submit_render(request, episode_id, part_id, path, audio, plan, config,

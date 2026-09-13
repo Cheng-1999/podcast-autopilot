@@ -25,6 +25,7 @@ def write_receipt(
     config: AppConfig | None = None,
     joins: list | None = None,
     plan_sha256: str | None = None,
+    segments: list[dict] | None = None,
 ) -> Path:
     """Write `<out_dir>/receipt.json` for one rendered part.
 
@@ -32,6 +33,12 @@ def write_receipt(
     (see splice.py). They are additive: the receipt schema id is unchanged,
     and a caller that renders without the splice engine writes exactly the
     receipt it wrote before.
+
+    `segments` is the render's source->output map (apply.segment_map), the
+    one record of where each kept span landed in the edited file. Episode
+    splitting reads it back to turn a split's source time into the output
+    offset to cut at. Additive and omitted when None, so a caller that renders
+    without it writes exactly the receipt it wrote before.
 
     `plan_sha256` is the digest of the plan bytes that were actually rendered.
     It exists for the dashboard's export job, where the human may save the plan
@@ -81,6 +88,9 @@ def write_receipt(
             "input_thresh": finite_measurement("input_thresh"),
         },
     }
+
+    if segments is not None:
+        receipt["segments"] = [dict(segment) for segment in segments]
 
     if joins is not None:
         receipt["joins"] = [join.to_dict() if hasattr(join, "to_dict") else dict(join) for join in joins]

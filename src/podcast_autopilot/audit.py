@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .plan import EditPlan, is_mute
+from .plan import EditPlan, is_mute, resolve_episode_numbers
 
 ALLOWED_KINDS = {"keep", "cut", "fade", "filler", "repeat", "clip", "protect"}
 # Kinds a human can remove, and therefore the only kinds that may carry a
@@ -40,6 +40,83 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 # Kinds that nest proposals inside a keep span (see comment above); the
 # containment and same-kind-overlap checks below run once per kind here.
 NESTED_PROPOSAL_KINDS = ("filler", "repeat")
+
+# The shortest episode a split may carve out (Part E2). Two boundaries closer
+# than this are a mis-drag, not two episodes, and the rule is on the audit --
+# the one gate -- so the CLI, the HTTP editor and a hand-edited plan.json are
+# all held to it.
+MIN_SPLIT_GAP_S = 30.0
+
+
+def split_errors(plan: EditPlan, *, episode: int | None = None) -> list[str]:
+    """Every reason this plan's `splits` are not publishable, each naming one split.
+
+    Strictly increasing, inside (0, duration), at least MIN_SPLIT_GAP_S apart,
+    and never inside audio the render removes (an enabled cut or mute) or
+    inside an enabled protected region: an episode that begins in a span that
+    is not in the output has no first sample.
+
+    Two splits may also not claim the same episode number, and none may claim
+    the manifest's own (`episode`, when the caller knows it): every episode is
+    written to `out/<ep>/ep<NN>/ep<NN>.mp3`, so a collision means the second
+    render silently overwrites the first and the run report points two rows at
+    one file. `episode` is optional because the editor's plan gate does not
+    always have the manifest in hand; the collisions that do not need it
+    (split vs split) are checked either way, and `run.episode_number_errors`
+    catches the cross-part case before anything is rendered.
+    """
+    errors: list[str] = []
+    splits = list(getattr(plan, "splits", []) or [])
+    if not splits:
+        return errors
+    duration = plan.source.duration
+    seen: set[str] = set()
+    removed = [it for it in plan.items if it.enabled and it.kind in REMOVABLE_KINDS]
+    protected = [it for it in plan.items if it.kind == "protect" and it.enabled]
+    previous: float | None = None
+    for split in splits:
+        if split.id in seen:
+            errors.append(f"split {split.id}: duplicate split id")
+        seen.add(split.id)
+        at = float(split.at)
+        if not math.isfinite(at):
+            errors.append(f"split {split.id}: 'at' must be finite, got {split.at}")
+            continue
+        if at <= 0 or at >= duration:
+            errors.append(f"split {split.id}: at {at:g}s is outside the recording (0, {duration:g})")
+        if split.episode is not None and split.episode < 0:
+            errors.append(f"split {split.id}: episode number must not be negative, got {split.episode}")
+        if previous is not None:
+            if at <= previous:
+                errors.append(f"split {split.id}: at {at:g}s is not after the previous split ({previous:g}s)")
+            elif at - previous < MIN_SPLIT_GAP_S:
+                errors.append(
+                    f"split {split.id}: at {at:g}s is only {at - previous:g}s after the previous split; "
+                    f"episodes must be at least {MIN_SPLIT_GAP_S:g}s long"
+                )
+        previous = at if previous is None or at > previous else previous
+        inside = next((it for it in removed if it.start <= at < it.end), None)
+        if inside is not None:
+            what = "muted" if is_mute(inside) else "removed"
+            errors.append(f"split {split.id}: at {at:g}s is inside {what} item {inside.id}")
+        region = next((it for it in protected if it.start <= at < it.end), None)
+        if region is not None:
+            errors.append(f"split {split.id}: at {at:g}s is inside protected region {region.id}")
+
+    owner: dict[int, str] = {}
+    if episode is not None:
+        owner[int(episode)] = "the manifest"
+    for split, number in zip(splits, resolve_episode_numbers(episode, splits)):
+        if number is None:
+            continue
+        if number in owner:
+            errors.append(
+                f"split {split.id}: episode number {number} is already taken by {owner[number]}; "
+                f"two episodes cannot both be written to ep{number:02d}"
+            )
+            continue
+        owner[number] = f"split {split.id}"
+    return errors
 
 
 @dataclass
@@ -85,7 +162,8 @@ def _effective_keep_spans(plan: EditPlan) -> list[tuple[float, float]]:
     return spans
 
 
-def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = None) -> AuditResult:
+def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = None,
+               episode: int | None = None) -> AuditResult:
     """Fail-closed validation of an edit plan against the audio file on disk.
 
     Any single problem (bad hash, unknown kind, out-of-range item, overlap,
@@ -99,6 +177,9 @@ def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = 
     lowercase hex digest is a caller bug, not a plan problem, so it raises
     instead of silently turning the only integrity check in the system into a
     no-op. Omit it and the digest is measured here, as always.
+
+    `episode` is the manifest's own episode number, when the caller knows it;
+    it only feeds the split episode-number collision check (see `split_errors`).
     """
     errors: list[str] = []
     audio_path = Path(audio_path)
@@ -115,6 +196,17 @@ def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = 
         )
 
     duration = plan.source.duration
+
+    # Item ids address everything downstream: the editor refuses to save a
+    # draft whose ids are not unique, undo steps name ids, and `absorbs: <ids>`
+    # reasons point at them. A plan that reaches disk with a duplicate locks
+    # the part out of the editor until a human hand-edits plan.json, so the
+    # gate is here -- fail closed -- and not only in the HTTP layer.
+    seen_ids: set[str] = set()
+    for item in plan.items:
+        if item.id in seen_ids:
+            errors.append(f"item {item.id}: duplicate item id")
+        seen_ids.add(item.id)
 
     for item in plan.items:
         if item.kind not in ALLOWED_KINDS:
@@ -216,6 +308,10 @@ def audit_plan(plan: EditPlan, audio_path: Path, *, source_sha256: str | None = 
         if item.enabled and item.kind in ("cut", "filler", "repeat"):
             if any(item.start < region.end and item.end > region.start for region in protected):
                 errors.append(f"item {item.id}: cut overlaps protected audio")
+
+    # Episode boundaries are part of the plan, so they are gated here with
+    # everything else: a plan whose splits are unrenderable is not a valid plan.
+    errors.extend(split_errors(plan, episode=episode))
 
     if errors:
         return AuditResult(ok=False, errors=errors)

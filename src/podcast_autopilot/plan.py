@@ -5,6 +5,8 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -94,6 +96,29 @@ class RenderSettings(BaseModel):
     loudness_target_tp: float = -1.5
 
 
+class SplitPoint(BaseModel):
+    """Where one recording is published as more than one episode.
+
+    `at` is *source* time on the part this plan belongs to, exactly like a
+    PlanItem's start/end: the human marks the boundary on the waveform they
+    edited, and the renderer maps it into edited time through the receipt's
+    segment map. `episode` is the number the new episode gets (the manifest's
+    own number belongs to the first episode, which needs no split); None means
+    "one more than the episode before it". `extra=forbid` so a typo in the
+    editor is a 422 instead of a setting that silently does nothing. Ranges,
+    ordering and spacing are checked by audit.py next to every other plan
+    check, not here -- a plan.json on disk must still *load* so the editor can
+    show and repair it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    at: float
+    title: str = ""
+    episode: int | None = None
+
+
 class EditPlan(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -106,6 +131,12 @@ class EditPlan(BaseModel):
     items: list[PlanItem]
     render: RenderSettings = Field(default_factory=RenderSettings)
     predicted_duration: float | None = None
+    # Episode boundaries inside this part (Part E2). Optional and omitted from
+    # the document when empty, for the same byte-identity reason as the
+    # optional item fields above: a plan written before splits existed must
+    # survive a load-and-save unchanged, or every project on disk silently
+    # invalidates its editor revision and its render cache.
+    splits: list[SplitPoint] = Field(default_factory=list)
 
     @field_validator("schema_id")
     @classmethod
@@ -164,6 +195,12 @@ def plan_document(plan: EditPlan) -> dict:
     render = data.get("render")
     if isinstance(render, dict) and render.get("crossfade_curve") == DEFAULT_CROSSFADE_CURVE:
         render.pop("crossfade_curve", None)
+    if not data.get("splits"):
+        data.pop("splits", None)
+    else:
+        for split in data["splits"]:
+            if split.get("episode") is None:
+                split.pop("episode", None)
     return data
 
 
@@ -212,7 +249,213 @@ def save_plan_with_history(path: Path, previous_revision: str, plan: EditPlan) -
     return json.loads(raw), hashlib.sha256(raw).hexdigest()
 
 
-def carve_for_cut(items: list[PlanItem], start: float, end: float) -> list[PlanItem]:
+# A cut left shorter than this by an absorbing removal is absorbed instead:
+# a 3 ms remnant is not an edit anyone wants to see in the cut list, and it
+# would splice two samples of audio back into the middle of a removed span.
+MIN_CUT_REMNANT_S = 0.010
+
+
+@dataclass
+class CarveResult:
+    """What `absorb_for_cut` did, so the caller can say it out loud.
+
+    `items` is the new item list (without the new removal itself -- the caller
+    still owns its id and reason). `absorbed` and `trimmed` name the enabled
+    cuts the new removal swallowed whole and the ones it pushed aside;
+    `dropped_proposals` names filler/repeat annotations that had no audio left
+    to point at. `refused` is set when nothing was absorbed because the range
+    is not absorbable at all ("protected", "overlap", "mute"); the items are
+    then carved exactly as they were before absorption existed and `audit_plan`
+    is left to produce the refusal, so one gate decides what is legal.
+    """
+
+    items: list[PlanItem]
+    absorbed: list[str] = field(default_factory=list)
+    trimmed: list[str] = field(default_factory=list)
+    dropped_proposals: list[str] = field(default_factory=list)
+    refused: str | None = None
+    rules: list[str] = field(default_factory=list)
+
+
+def _overlaps(item: PlanItem, start: float, end: float) -> bool:
+    return item.start < end and item.end > start
+
+
+def absorb_for_cut(items: list[PlanItem], start: float, end: float, *, mode: str = DEFAULT_ITEM_MODE) -> CarveResult:
+    """Make room for a new removal [start, end), absorbing the cuts it covers.
+
+    Part E1. On a real part nearly every 30 s span already contains a pause
+    cut, so a larger removal that refused to overlap one would be impossible
+    to draw without first restoring every small cut inside it. The rule, shared
+    with the editor's `draft.absorbCut`:
+
+    - an enabled `protect` region in the way -> refused; nothing is absorbed.
+    - a `fade` in the way -> refused; a fade is not a removal, so there is
+      nothing to supersede.
+    - a `mute` new item -> refused when it overlaps an enabled cut: a mute is
+      defined by keeping the timing, and muting inside a removed span is
+      meaningless.
+    - an enabled `cut` fully inside -> removed; the new cut supersedes it.
+    - an enabled `cut` partially overlapping -> trimmed to the part outside;
+      a remnant shorter than MIN_CUT_REMNANT_S is absorbed instead.
+    - a disabled cut inside -> removed, its audio is covered either way.
+    - `keep`/`filler`/`repeat` items -> carved as always (see `carve_for_cut`);
+      a proposal with no audio left is dropped and named in `dropped_proposals`.
+
+    Refusals are *not* raised here: the carved items are handed back unchanged
+    and `audit_plan` rejects the plan, so the audit stays the single gate.
+    """
+    protecting = [it for it in items if it.kind == "protect" and it.enabled and _overlaps(it, start, end)]
+    fading = [it for it in items if it.kind == "fade" and _overlaps(it, start, end)]
+    # A mute is refused over *any* cut, enabled or not: the spec's rule is "a
+    # mute never absorbs anything", and a disabled cut is a restorable
+    # decision the user would otherwise lose to an edit that removes no audio.
+    overlapping_cuts = [it for it in items if it.kind == "cut" and _overlaps(it, start, end)]
+    live_cuts = [it for it in overlapping_cuts if it.enabled]
+    refused: str | None = None
+    if protecting:
+        refused = "protected"
+    elif fading:
+        refused = "overlap"
+    elif mode == "mute" and overlapping_cuts:
+        refused = "overlap"
+    if refused is not None:
+        blamed = protecting or fading or (live_cuts or overlapping_cuts)
+        # A refused mute leaves every cut untouched, including the disabled
+        # ones `_carve` would otherwise dissolve: the overlap has to survive
+        # into the candidate plan so `audit_plan` -- the one gate -- rejects it.
+        carved = _carve(items, start, end, carve_disabled_cuts=mode != "mute")
+        return CarveResult(items=carved, refused=refused,
+                           rules=[f"{refused}: {', '.join(it.id for it in blamed)}"])
+
+    # Remnant ids are allocated against every id already in the plan (and every
+    # one handed out during this carve): splitting the same cut twice used to
+    # emit `<id>-b` a second time, and a plan with two items sharing an id can
+    # never be saved from the editor again.
+    taken = {it.id for it in items}
+
+    result: list[PlanItem] = []
+    absorbed: list[str] = []
+    trimmed: list[str] = []
+    dropped: list[str] = []
+    rules: list[str] = []
+    for item in items:
+        if item.kind in ("keep", "filler", "repeat"):
+            pieces = _carve_one(item, start, end)
+            if not pieces and item.kind != "keep":
+                dropped.append(item.id)
+                rules.append(f"{item.kind} {item.id} dropped: its audio is inside the new removal")
+            result.extend(pieces)
+            continue
+        if item.kind != "cut" or not _overlaps(item, start, end):
+            result.append(item)
+            continue
+        # Enabled and disabled cuts are trimmed the same way: a disabled cut
+        # inside the new removal has no audio left to restore, and one that
+        # only half-overlaps still describes real audio outside it.
+        head = start - item.start
+        tail = item.end - end
+        if head < MIN_CUT_REMNANT_S and tail < MIN_CUT_REMNANT_S:
+            absorbed.append(item.id)
+            continue
+        if head >= MIN_CUT_REMNANT_S:
+            result.append(item.model_copy(update={"end": min(item.end, start)}))
+        if tail >= MIN_CUT_REMNANT_S:
+            piece = item.model_copy(update={"start": max(item.start, end)})
+            if head >= MIN_CUT_REMNANT_S:
+                # Both ends survive: the new removal sits inside an older,
+                # longer cut, so the second remnant needs its own *free* id.
+                remnant = _free_remnant_id(item.id, taken)
+                taken.add(remnant)
+                piece = piece.model_copy(update={"id": remnant})
+            result.append(piece)
+        trimmed.append(item.id)
+    return CarveResult(items=sorted(result, key=lambda it: it.start), absorbed=absorbed,
+                       trimmed=trimmed, dropped_proposals=dropped, rules=rules)
+
+
+def _free_remnant_id(base: str, taken: set[str]) -> str:
+    """`<base>-b`, or the first `<base>-b<n>` nobody has claimed.
+
+    Splitting the same cut twice used to hand out `<base>-b` a second time.
+    `audit_plan` now rejects duplicate item ids, so this is belt and braces --
+    but the belt is what keeps the second split working at all.
+    """
+    candidate = f"{base}-b"
+    n = 2
+    while candidate in taken:
+        candidate = f"{base}-b{n}"
+        n += 1
+    return candidate
+
+
+def _carve_one(item: PlanItem, start: float, end: float) -> list[PlanItem]:
+    """The original carve of one keep/filler/repeat item against [start, end)."""
+    if item.end <= start or item.start >= end:
+        return [item]
+    pieces: list[PlanItem] = []
+    if item.start < start:
+        pieces.append(item.model_copy(update={"id": f"{item.id}-a", "end": start}))
+    if item.end > end:
+        pieces.append(item.model_copy(update={"id": f"{item.id}-b", "start": end}))
+    return pieces
+
+
+def _carve(items: list[PlanItem], start: float, end: float, *, carve_disabled_cuts: bool = True) -> list[PlanItem]:
+    """Carving without absorption: what every render did before Part E1."""
+    result: list[PlanItem] = []
+    for item in items:
+        carveable = item.kind in ("keep", "filler", "repeat") or (
+            carve_disabled_cuts and item.kind == "cut" and not item.enabled
+        )
+        if not carveable or item.end <= start or item.start >= end:
+            result.append(item)
+            continue
+        result.extend(_carve_one(item, start, end))
+    return result
+
+
+def carve_without_absorbing(items: list[PlanItem], start: float, end: float) -> list[PlanItem]:
+    """The pre-Part-E1 carve, kept for the callers that must *not* absorb.
+
+    Part E1 gave `carve_for_cut` the power to delete the enabled cuts a new,
+    larger removal covers. That is a decision only a human drawing a cut in
+    the editor may take, so the AI-suggestion validator (`routes._audit_candidates`)
+    and anything else that merely asks "would this candidate be valid?" uses
+    this instead: an enabled cut in the way survives into the candidate plan
+    and `audit_plan` reports the overlap, which is exactly what
+    `autopilot._merge_ai_suggestions` does when the same suggestion is folded in.
+    See docs/API.md, "AI suggestions never absorb".
+    """
+    return _carve(items, start, end)
+
+
+def resolve_episode_numbers(first_episode: int | None, splits: Sequence["SplitPoint"]) -> list[int | None]:
+    """The episode number each split claims, in order.
+
+    `None` on a split means "one more than the episode before it", so the
+    numbers depend on the whole chain -- and two of them landing on the same
+    value means two episodes rendering to the same `ep<NN>/ep<NN>.mp3`. The
+    rule lives here so `audit.split_errors` (the gate) and `run.episode_ranges`
+    (the renderer) can never drift apart. `first_episode` is the manifest's own
+    number; pass None when it is not known and unnumbered splits stay None.
+    """
+    numbers: list[int | None] = []
+    previous = first_episode
+    for split in splits:
+        if split.episode is not None:
+            resolved: int | None = int(split.episode)
+        elif previous is not None:
+            resolved = int(previous) + 1
+        else:
+            resolved = None
+        numbers.append(resolved)
+        if resolved is not None:
+            previous = resolved
+    return numbers
+
+
+def carve_for_cut(items: list[PlanItem], start: float, end: float, *, mode: str = DEFAULT_ITEM_MODE) -> list[PlanItem]:
     """Trim (or split) any "keep" item the new [start, end) cut overlaps, so
     the partition of keep/cut/fade items stays non-overlapping -- the same
     shape `audit_plan` requires of every plan, and how the pause planner
@@ -226,20 +469,13 @@ def carve_for_cut(items: list[PlanItem], start: float, end: float) -> list[PlanI
     Splitting a filler at the same boundaries used for the keep item it
     lives in keeps both pieces inside the resulting keep spans.
 
-    A cut or fade item in the way is left untouched and reported as a
-    genuine conflict by `audit_plan` below, rather than silently resolved
-    here."""
-    result: list[PlanItem] = []
-    for item in items:
-        carveable = item.kind in ("keep", "filler", "repeat") or (item.kind == "cut" and not item.enabled)
-        if not carveable or item.end <= start or item.start >= end:
-            result.append(item)
-            continue
-        if item.start < start:
-            result.append(item.model_copy(update={"id": f"{item.id}-a", "end": start}))
-        if item.end > end:
-            result.append(item.model_copy(update={"id": f"{item.id}-b", "start": end}))
-    return result
+    A `fade` in the way is left untouched and reported as a genuine conflict
+    by `audit_plan`, rather than silently resolved here. An enabled `cut` in
+    the way is absorbed or trimmed (Part E1, see `absorb_for_cut`): the new,
+    larger removal supersedes the small ones it covers. Callers that need to
+    *name* the cuts that were absorbed call `absorb_for_cut` directly; this
+    is the same operation with the report dropped."""
+    return absorb_for_cut(items, start, end, mode=mode).items
 
 
 def make_identity_keep_plan(source: SourceInfo, profile: ProfileInfo, created: str) -> EditPlan:

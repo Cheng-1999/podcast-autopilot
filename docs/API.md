@@ -51,6 +51,11 @@ When `web/dist` exists, all other non-API routes serve static assets with an SPA
 - [Audio QC](#audio-qc)
   - [`GET /api/episodes/{id}/parts/{part}/qc`](#get-apiepisodesidpartspartqc)
   - [`GET /api/episodes/{id}/parts/{part}/loudness`](#get-apiepisodesidpartspartloudness)
+- [Episode Splitting](#episode-splitting)
+  - [Splits in the edit plan](#splits-in-the-edit-plan)
+  - [Splits in the editor draft](#splits-in-the-editor-draft)
+  - [The receipt segment map](#the-receipt-segment-map)
+  - [Rendering and the CLI](#rendering-and-the-cli)
 - [Clips](#clips)
   - [`GET /api/episodes/{id}/parts/{part}/clips`](#get-apiepisodesidpartspartclips)
   - [`POST /api/episodes/{id}/parts/{part}/clips`](#post-apiepisodesidpartspartclips)
@@ -458,6 +463,24 @@ does not exist yet).
   "final_mp3": "/api/media/episode.example/ep03/ep03.mp3",
   "chapters_json": "/api/media/episode.example/ep03/chapters.json",
   "receipt": "/api/media/episode.example/ep03/receipt.json",
+  "episodes": [
+    {
+      "episode": 3,
+      "title": "Season opener",
+      "mp3": "/api/media/episode.example/ep03/ep03.mp3",
+      "receipt": "/api/media/episode.example/ep03/receipt.json",
+      "chapters_json": "/api/media/episode.example/ep03/chapters.json",
+      "duration": 1980.24
+    },
+    {
+      "episode": 4,
+      "title": "EP4 券商與投行",
+      "mp3": "/api/media/episode.example/ep04/ep04.mp3",
+      "receipt": "/api/media/episode.example/ep04/receipt.json",
+      "chapters_json": "/api/media/episode.example/ep04/chapters.json",
+      "duration": 1602.88
+    }
+  ],
   "parts": [
     {
       "part": "example-part-1",
@@ -472,6 +495,14 @@ does not exist yet).
   ]
 }
 ```
+
+`episodes` is one row per episode the manifest's parts produce (Part E2). A recording with no splits
+produces exactly one row; each split in a part's `plan.json` adds another, numbered by the split's
+`episode` (or one more than the episode before it) and titled from the split. `duration` is read back
+from that episode's own assemble receipt and is `null` until it has been exported.
+
+`final_mp3`, `chapters_json` and `receipt` point at the **first** episode, so a client written before
+episode splitting keeps working unchanged against a split project.
 
 #### Error Responses
 - `404 Not Found`: Episode not found.
@@ -791,26 +822,68 @@ The file is saved **only** if the audit passes. If the audit fails (e.g. enablin
 
 Adds a human-drawn cut to `plan.json` -- the only way to remove audio the automatic pause/filler detectors did not
 flag (an off-topic tangent, a mistake to redo). Any existing `keep` item the new range overlaps is trimmed or split
-so the plan stays a non-overlapping partition; an existing `cut`/`fade` item in the way is left alone and reported
-as a conflict. Validated with the same `audit_mod.audit_plan` gate as `PUT .../plan`, and saved only if it passes.
+so the plan stays a non-overlapping partition. Validated with the same `audit_mod.audit_plan` gate as
+`PUT .../plan`, and saved only if it passes.
+
+**Absorption (Part E1).** On a real part nearly every 30 s span already contains a pause cut, so a larger removal
+supersedes the smaller ones it covers instead of being refused (`plan.absorb_for_cut`, the same rule the editor
+applies client-side):
+
+| what the new range meets | what happens |
+|---|---|
+| an enabled `cut` fully inside it | removed from the plan; its id is listed in `absorbed` and appended to the new item's `reason` as `absorbs: <ids>` |
+| an enabled `cut` partly overlapping | trimmed to the part outside the range (`trimmed`); a remnant shorter than 10 ms is absorbed instead |
+| a disabled `cut` | same treatment: its audio is covered either way |
+| a `filler` / `repeat` proposal | carved at the same boundaries as its keep span; one with no audio left is dropped and named in `dropped_proposals` |
+| an enabled `protect` region | refused (`refused: "protected"`); nothing is absorbed and the audit rejects the plan |
+| a `fade` | refused (`refused: "overlap"`): a fade is not a removal, so there is nothing to supersede |
+| `mode: "mute"` over **any** `cut`, enabled or not | refused (`refused: "overlap"`): a mute is defined by leaving the timing alone, and it removes no audio, so a disabled cut inside it stays restorable |
+
+A cut that lands *inside* an older, longer cut leaves two remnants: the head keeps the original id and
+the tail takes the first free `<id>-b`, `<id>-b2`, `<id>-b3`... Item ids are unique across a plan and
+`audit_plan` rejects a duplicate (`item <id>: duplicate item id`), so this endpoint can never save a plan
+the editor would then refuse to save again.
+
+**AI suggestions never absorb.** Absorption is a decision a human takes by drawing a cut here. The
+Review queue's validator (`routes._audit_candidates`, used by `plan/ai-suggest` and the editorial pass)
+uses the non-absorbing carve instead, so a candidate overlapping an existing `cut` (enabled or not) or
+`fade` comes back `valid: false` with `errors: ["overlaps an existing cut or fade: <ids>"]` -- the same
+answer `autopilot._merge_ai_suggestions` gives when the same suggestion is folded into a plan. The queue
+never offers a suggestion the autopilot would silently drop.
 
 #### Request Body
 
 ```json
-{ "start": 12.4, "end": 18.9, "reason": "off-topic tangent" }
+{ "start": 12.4, "end": 18.9, "reason": "off-topic tangent", "mode": "cut" }
 ```
 
-`reason` is optional (defaults to `"manual"`).
+`reason` is optional (defaults to `"manual"`); `mode` is optional (`"cut"`, the default, or `"mute"`).
 
 #### Response (200 OK)
 
 ```json
-{ "ok": true, "id": "manual-0001", "seconds_removed": 8.6, "coverage_ratio": 0.98 }
+{
+  "ok": true,
+  "id": "manual-0001",
+  "absorbed": ["cut-0007", "cut-0008"],
+  "trimmed": ["cut-0009"],
+  "dropped_proposals": [],
+  "rules": [],
+  "seconds_removed": 8.6,
+  "coverage_ratio": 0.98
+}
 ```
+
+`absorbed`, `trimmed` and `dropped_proposals` are **ids only**. Undo is a client-side responsibility: the
+editor applies the identical rule locally (`draft.absorbCut`) and keeps the pre-carve items in its own
+history, so it restores everything in one step without asking the server what the items used to be. A
+client that did not compute the absorption itself should re-`GET .../editor` rather than try to invert
+this response.
 
 #### Error Responses
 - `404 Not Found`: `plan.json` or the part's clean audio not found.
-- `422 Unprocessable Entity`: `end <= start`, or the audit rejected the result (`{"ok": false, "errors": [...]}`).
+- `422 Unprocessable Entity`: `end <= start`, an unknown `mode`, or the audit rejected the result
+  (`{"ok": false, "errors": [...], "refused": "protected" | "overlap" | null}`).
 
 ---
 
@@ -1547,6 +1620,143 @@ parsed into a series a meter can draw. Read-only and lock-free.
 - `409 Conflict`: the file changed during the pass.
 - `422 Unprocessable Entity`: unknown `variant`.
 - `500 Internal Server Error`: ffmpeg failed, or produced no measurements.
+
+---
+
+## Episode Splitting
+
+One long recording, published as several episodes (Part E2). The recording is edited once and rendered
+once -- `apply` still writes exactly one `<part>.edited.wav` per part, byte-identical whether or not the
+plan carries splits. Splitting happens at assemble time.
+
+### Splits in the edit plan
+
+`plan.json` gains an optional `splits` array. It is **omitted entirely when empty**, so a plan written
+before splits existed survives a load-and-save byte-identically (its digest is the editor revision, the
+apply stage's cache key and the export freshness check), and an older reader is unaffected.
+
+```json
+{
+  "schema": "podcast-autopilot.edit-plan/v1",
+  "items": [ /* ... */ ],
+  "splits": [
+    { "id": "split-0001", "at": 1980.25, "title": "EP10 券商與投行", "episode": 10 }
+  ]
+}
+```
+
+| field | meaning |
+|---|---|
+| `id` | unique within the plan; `split-NNNN` by convention |
+| `at` | **source** time (seconds) on this part, exactly like a `PlanItem`'s `start`/`end` |
+| `title` | the title of the episode this split starts; empty falls back to the manifest's title |
+| `episode` | the new episode's number; omitted (or `null`) means one more than the episode before it |
+
+The first episode starts at 0 with the manifest's own `episode` and `title`; each split starts a new
+episode that runs to the next split or to the end of the recording. `audit_plan` is the gate, and each
+error names the split:
+
+- strictly increasing `at`, and at least **30 s** (`audit.MIN_SPLIT_GAP_S`) between two boundaries
+- inside `(0, duration)`
+- never inside an enabled `cut` or `mute` item, or inside an enabled `protect` region -- an episode that
+  begins in audio the render removes has no first sample
+- unique ids, finite `at`, non-negative `episode`
+- **a unique episode number**: no split may claim the number another split claims, nor the manifest's own
+  (a split with no `episode` claims "one more than the episode before it", and that resolved number counts
+  too). Every episode is written to `out/<id>/ep<NN>/ep<NN>.mp3`, so a collision would have the second
+  render overwrite the first. The editor and the `splits` CLI both know the manifest's number and refuse
+  the save (`split-0001: episode number 9 is already taken by the manifest; two episodes cannot both be
+  written to ep09`); `run.episode_number_errors` is the cross-part backstop and fails the `assemble`
+  stage before any ffmpeg runs.
+
+### Splits in the editor draft
+
+`PUT /api/episodes/{id}/parts/{part}/editor` and
+`PUT /api/episodes/{id}/parts/{part}/editor/draft-backups` accept `splits` alongside `revision`, `items`
+and `render`:
+
+```json
+{
+  "revision": "<saved plan sha256>",
+  "items": [ /* PlanItem[] */ ],
+  "splits": [ { "id": "split-0001", "at": 1980.25, "title": "EP10", "episode": 10 } ]
+}
+```
+
+Omitting `splits` (or sending `null`) leaves the saved plan's own splits untouched, so a client written
+before episode splitting can never silently drop a boundary another session added; sending `[]` clears
+them. `GET .../editor` returns them inside `plan` (absent when there are none), and
+`GET .../editor/history/{version}` always returns a `splits` array beside its `items`, and it is **that
+version's own** splits, not the live plan's -- restoring a version that predates a boundary restores the
+absence of it, so `[]` is a real answer and not "the endpoint said nothing". The archived items are
+audited against the archived splits, so restoring can no longer fail with a `422` naming a boundary the
+user is not restoring.
+
+On a bad boundary the response is `422` and the detail names the split:
+
+```json
+{ "detail": ["split-0002: at 1995s is only 15s after the previous split; episodes must be at least 30s long"] }
+```
+
+Duplicate split ids are refused before the audit sees them
+(`{"detail": "Split identifiers must be unique."}`).
+
+### The receipt segment map
+
+A split is a *source* time, but an episode is cut out of the *edited* WAV, so the part receipt
+(`out/{id}/parts/{part}/receipt.json`) records where every kept span landed in the render:
+
+```json
+{
+  "schema": "podcast-autopilot.receipt/v1",
+  "segments": [
+    { "source_start": 0.0, "source_end": 5.0,  "output_start": 0.0,   "output_end": 5.0 },
+    { "source_start": 8.0, "source_end": 20.0, "output_start": 4.975, "output_end": 16.955 }
+  ],
+  "joins": [ /* ... */ ]
+}
+```
+
+Rows are in output order. A segment starts one crossfade *before* the previous one ends, because the two
+overlap for that long in the filtergraph -- the same arithmetic the renderer itself uses, so the receipt
+cannot claim an offset the file does not have. The key is additive and omitted when a caller renders
+without it, so a receipt written before Part E2 is unchanged.
+
+`apply.output_time_for_source(segments, t)` maps a source time into the render: inside a kept span it
+passes straight through, and a split that falls inside a removed span **snaps forward** to the next kept
+sample (the first sample that actually survived).
+
+### Rendering and the CLI
+
+`run.render_episode_splits(...)` cuts each episode's range out of the already-rendered part WAVs
+(sample-accurate `atrim`, 5 ms fades at both ends) and assembles each one separately, so every episode
+gets the manifest's intro/outro/BGM, its own chapters, its own receipt and its own ID3 tags:
+
+- output: `out/<episode>/ep<NN>/ep<NN>.mp3`, one per episode number
+- chapters that fall inside an episode's range are re-based to that episode's own timeline; a chapter at
+  exactly the split point starts the new episode. Manifest chapter times are on the **finished export's**
+  timeline (`intro + parts + 0.5 s room tone between parts + outro`), not on the edited-parts-only
+  "programme" timeline the split offsets live on, so the selection window is shifted by the intro's
+  duration and by `assemble.ROOM_TONE_GAP_S` per preceding part boundary before a chapter is filed
+  (`run.episode_ranges(..., lead_in=...)`, `run.rebase_chapters(..., lead_in=...)`). Each episode carries
+  the intro too, so a chapter at a boundary lands *after* the new episode's intro; the first episode keeps
+  its original chapter times verbatim, and the last episode keeps everything through the outro
+- multi-part manifests: splits are per part and applied in part order, so a split in part 2 starts a new
+  episode after part 1's content
+- the `assemble` stage's cache key includes every split, so moving a boundary re-exports
+- `RUN_REPORT.md` gains an `### Episodes (N)` table listing every episode produced
+
+```
+python -m podcast_autopilot splits <episode.yaml> [--part <stem>] --at 33:00 --title "EP10 券商與投行" --episode 10
+python -m podcast_autopilot splits <episode.yaml> [--part <stem>] --list
+```
+
+`--at` accepts `mm:ss`, `hh:mm:ss` or a bare number of seconds. `--part` is required only for a
+multi-part episode. The command runs the same `audit_plan` gate as the editor and writes through
+`save_plan_with_history`, so the replaced revision is archived under `editor-history/` and the change has
+an undo point. It prints one JSON line on success and exits **1** on any refusal (unknown part, missing
+`--at`, unparseable timecode, a part that was never run, or an audit error -- which is printed naming the
+split).
 
 ---
 

@@ -833,6 +833,104 @@ def joins(
         raise typer.Exit(code=1)
 
 
+@app.command()
+def splits(
+    episode_yaml: Path = typer.Argument(..., exists=True, readable=True),
+    part: Optional[str] = typer.Option(None, "--part", help="Part stem; required to add, default is every part when listing"),
+    at: Optional[str] = typer.Option(None, "--at", help="Where the new episode starts, in source time: 33:00, 1:02:30 or 1980.25"),
+    title: str = typer.Option("", "--title", help="Title of the episode the split starts"),
+    episode: Optional[int] = typer.Option(None, "--episode", help="Episode number; default is one more than the episode before"),
+    list_only: bool = typer.Option(False, "--list", help="Print the splits already in each part's plan and exit"),
+    out_dir: Path = typer.Option(Path("out"), "--out-dir"),
+    config_path: Optional[Path] = typer.Option(None, "--config"),
+) -> None:
+    """Mark where one recording becomes several episodes (Part E2).
+
+    A split is a boundary in *source* time on one part: the first episode
+    starts at 0 with the manifest's own number and title, each split starts a
+    new episode that runs to the next split or the end of the recording. The
+    plan goes through exactly the editor's gate -- `audit_plan`, which refuses
+    a boundary that is out of order, inside removed or protected audio, or
+    less than 30 s from its neighbour -- and is written through
+    `save_plan_with_history`, so the change has an undo point.
+    """
+    # Loaded for its side effect: a profile that will not parse must fail here,
+    # before a split is written into a plan that cannot then be rendered.
+    _load_app_config(config_path)
+    manifest = assemble_mod.load_manifest(episode_yaml)
+    parts_dir = Path(out_dir) / Path(episode_yaml).stem / "parts"
+    stems = [Path(entry).stem for entry in manifest.parts]
+    if part is not None and part not in stems:
+        typer.echo(f"SPLITS FAILED: no part {part!r} in {episode_yaml} (parts: {stems})", err=True)
+        raise typer.Exit(code=1)
+
+    if list_only or at is None:
+        if not list_only:
+            typer.echo("SPLITS FAILED: --at is required to add a split (or pass --list)", err=True)
+            raise typer.Exit(code=1)
+        missing = True
+        for stem in ([part] if part is not None else stems):
+            plan_path = parts_dir / stem / "plan.json"
+            typer.echo(f"# {stem}")
+            if not plan_path.is_file():
+                typer.echo(f"  no plan at {plan_path}")
+                continue
+            missing = False
+            rows = plan_mod.load_plan(plan_path).splits
+            if not rows:
+                typer.echo("  no splits")
+                continue
+            for row in rows:
+                number = "auto" if row.episode is None else str(row.episode)
+                typer.echo(f"  {row.id:<14} at {row.at:10.3f}s  ep {number:<5} {row.title}")
+        if missing:
+            raise typer.Exit(code=1)
+        return
+
+    if part is None:
+        if len(stems) != 1:
+            typer.echo(f"SPLITS FAILED: --part is required for a multi-part episode (parts: {stems})", err=True)
+            raise typer.Exit(code=1)
+        part = stems[0]
+
+    try:
+        at_seconds = assemble_mod.parse_timecode(at)
+    except assemble_mod.AssembleError as exc:
+        typer.echo(f"SPLITS FAILED: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    part_dir = parts_dir / part
+    plan_path = part_dir / "plan.json"
+    clean_wav = part_dir / f"{part}.clean.wav"
+    if not plan_path.is_file() or not clean_wav.is_file():
+        typer.echo(f"SPLITS FAILED: run the pipeline first; {plan_path} or {clean_wav} is missing", err=True)
+        raise typer.Exit(code=1)
+
+    previous_revision = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    edit_plan = plan_mod.load_plan(plan_path)
+    existing = {split.id for split in edit_plan.splits}
+    index = 1
+    while f"split-{index:04d}" in existing:
+        index += 1
+    new_split = plan_mod.SplitPoint(id=f"split-{index:04d}", at=at_seconds, title=title, episode=episode)
+    edit_plan.splits = sorted([*edit_plan.splits, new_split], key=lambda split: split.at)
+
+    # The manifest's own number goes in so the gate can refuse a split that
+    # claims it (or another split's): both episodes would render to the same
+    # ep<NN>/ep<NN>.mp3 and the second would overwrite the first.
+    result = audit_mod.audit_plan(edit_plan, clean_wav, episode=manifest.episode)
+    if not result.ok:
+        for error in result.errors:
+            typer.echo(f"SPLITS FAILED: {error}", err=True)
+        raise typer.Exit(code=1)
+
+    plan_mod.save_plan_with_history(plan_path, previous_revision, edit_plan)
+    typer.echo(json.dumps({
+        "part": part, "ok": True, "id": new_split.id, "at": at_seconds,
+        "title": title, "episode": episode, "splits": len(edit_plan.splits),
+    }, ensure_ascii=False))
+
+
 def _fresh_ai_suggestions(part_dir: Path, profile: str, config: AppConfig, plan_path: Path, clean_wav: Path) -> list[dict]:
     """Run the proposer + reviewers through the Review page's own helper.
 

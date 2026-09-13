@@ -527,6 +527,7 @@ class ManualCutRequest(BaseModel):
     start: float
     end: float
     reason: str = "manual"
+    mode: str = plan_mod.DEFAULT_ITEM_MODE
 
 
 def _next_manual_cut_id(items: list[plan_mod.PlanItem]) -> str:
@@ -540,7 +541,15 @@ def _next_manual_cut_id(items: list[plan_mod.PlanItem]) -> str:
 # The carving itself lives in plan.py so autopilot.py can add AI cuts to a
 # plan without importing the server package; this stays as the name the
 # routes (and their tests) already use.
-_carve_manual_cut = plan_mod.carve_for_cut
+#
+# Deliberately the *non-absorbing* carve (Part E1 decision, docs/API.md
+# "AI suggestions never absorb"): absorbing the enabled cuts a new removal
+# covers is a human decision taken at the manual-cut endpoint, which calls
+# `plan.absorb_for_cut` directly. `_audit_candidates` only asks "would this
+# AI candidate be valid on its own?", and it must answer the same way
+# `autopilot._merge_ai_suggestions` does when the same suggestion is folded into
+# a plan -- it rejects any overlap with an existing cut or fade.
+_carve_manual_cut = plan_mod.carve_without_absorbing
 
 
 @router.post("/episodes/{episode_id}/parts/{part_id}/plan/cuts")
@@ -549,8 +558,14 @@ def add_manual_cut(episode_id: str, part_id: str, body: ManualCutRequest, reques
     """Add a human-drawn cut to a part's plan -- the only way to remove audio
     that the automatic pause/filler detectors did not flag (e.g. an off-topic
     tangent or a mistake to redo). Validated by the same `audit_plan` gate as
-    every other item, so it can never overlap an existing cut/fade item or
-    push total removal past the profile's `max_removed_fraction`."""
+    every other item, so it can never overlap a fade or protected region, or
+    push total removal past the profile's `max_removed_fraction`.
+
+    A `cut` absorbs the smaller enabled cuts it covers and trims the ones it
+    half-covers (Part E1, `plan.absorb_for_cut`); the absorbed ids come back in
+    `absorbed` so the editor can say what the new cut swallowed and undo it in
+    one step. A `mute` absorbs nothing: it is defined by leaving the timing
+    alone, so an overlap with an enabled cut is still refused by the audit."""
     project_root = _project_root(request)
     ref = _ref_or_404(project_root, episode_id)
     part_dir = _part_dir_or_404(project_root, episode_id, ref, part_id)
@@ -564,25 +579,37 @@ def add_manual_cut(episode_id: str, part_id: str, body: ManualCutRequest, reques
         raise HTTPException(422, f"end ({body.end}) must be after start ({body.start})")
 
     plan = plan_mod.load_plan(plan_path)
+    mode = body.mode or plan_mod.DEFAULT_ITEM_MODE
+    if mode not in audit_mod.ALLOWED_ITEM_MODES:
+        raise HTTPException(422, f"unknown mode {mode!r}, allowed: {sorted(audit_mod.ALLOWED_ITEM_MODES)}")
+    carved = plan_mod.absorb_for_cut(plan.items, body.start, body.end, mode=mode)
+    reason = body.reason or "manual"
+    if carved.absorbed:
+        reason = f"{reason} (absorbs: {', '.join(carved.absorbed)})"
     new_item = plan_mod.PlanItem(
         id=_next_manual_cut_id(plan.items),
         kind="cut",
         start=body.start,
         end=body.end,
-        reason=body.reason or "manual",
+        reason=reason,
         enabled=True,
+        mode=mode,
     )
-    carved = _carve_manual_cut(plan.items, body.start, body.end)
-    plan.items = sorted([*carved, new_item], key=lambda it: it.start)
+    plan.items = sorted([*carved.items, new_item], key=lambda it: it.start)
 
     result = audit_mod.audit_plan(plan, clean_wav)
     if not result.ok:
-        return JSONResponse(status_code=422, content={"ok": False, "errors": result.errors})
+        return JSONResponse(status_code=422, content={"ok": False, "errors": result.errors,
+                                                      "refused": carved.refused})
 
     plan_mod.save_plan(plan, plan_path)
     return {
         "ok": True,
         "id": new_item.id,
+        "absorbed": carved.absorbed,
+        "trimmed": carved.trimmed,
+        "dropped_proposals": carved.dropped_proposals,
+        "rules": carved.rules,
         "seconds_removed": result.total_cut_duration,
         "coverage_ratio": result.coverage_ratio,
     }
@@ -618,11 +645,26 @@ def _audit_candidates(plan, clean_wav: Path, candidates: list[dict]) -> list[dic
     on the candidate (the editorial pass adds `origin`, `severity` and
     `mark_kind`) are carried through untouched, which is what keeps the
     archived shape a superset of the one the Queue and autopilot already read.
+
+    "Valid" means exactly what `autopilot._merge_ai_suggestions` means by it, down
+    to the rule string: a candidate that overlaps an existing cut (enabled or
+    not) or fade is refused here, because the fold would refuse it too. A
+    suggestion the Review queue calls valid and the autopilot then silently
+    drops is worse than one marked invalid up front. Absorption (Part E1) is a
+    human decision and stays at the manual-cut endpoint -- see
+    `_carve_manual_cut` above and docs/API.md.
     """
     validated: list[dict] = []
     for candidate in candidates:
         start, end = float(candidate["start"]), float(candidate["end"])
         reason = str(candidate.get("reason") or "ai-suggested")
+        clashing = [it for it in plan.items
+                    if it.kind in ("cut", "fade") and it.start < end and it.end > start]
+        if clashing:
+            validated.append({**candidate, "start": start, "end": end, "reason": reason,
+                              "valid": False, "errors": ["overlaps an existing cut or fade: "
+                                                         + ", ".join(it.id for it in clashing)]})
+            continue
         carved = _carve_manual_cut(plan.items, start, end)
         candidate_item = plan_mod.PlanItem(
             id=_next_manual_cut_id(plan.items), kind="cut", start=start, end=end, reason=reason, enabled=True
@@ -1514,10 +1556,12 @@ def get_deliverables(episode_id: str, request: Request) -> dict:
         return media_mod.to_media_url(project_root, path) if path.is_file() else None
 
     parts_out = []
+    split_parts = []
     for part_str in manifest.parts:
         part_stem = assemble_mod._resolve(part_str, base_dir).stem
         part_dir = parts_dir / part_stem
         edited = part_dir / f"{part_stem}.edited.wav"
+        split_parts.append(run_mod.read_part_splits(part_dir, edited))
         clips_dir = part_dir / "clips"
         clip_files = []
         if clips_dir.is_dir():
@@ -1526,10 +1570,35 @@ def get_deliverables(episode_id: str, request: Request) -> dict:
                 clip_files.append({"mp3": url(mp3), "srt": url(srt)})
         parts_out.append({"part": part_stem, "edited_wav": url(edited), "clips": clip_files})
 
+    episodes_out = []
+    for episode in run_mod.episode_ranges(manifest, split_parts):
+        episode_stem = f"ep{episode.episode:02d}"
+        episode_dir = episode_root / episode_stem
+        receipt_path = episode_dir / "receipt.json"
+        duration: Optional[float] = None
+        if receipt_path.is_file():
+            try:
+                duration = json.loads(receipt_path.read_text(encoding="utf-8")).get("duration")
+            except (OSError, ValueError):
+                duration = None
+        episodes_out.append({
+            "episode": episode.episode,
+            "title": episode.title,
+            "mp3": url(episode_dir / f"{episode_stem}.mp3"),
+            "receipt": url(receipt_path),
+            "chapters_json": url(episode_dir / "chapters.json"),
+            "duration": duration,
+        })
+
+    # `final_mp3` stays the first episode's MP3: a manifest without splits
+    # produces exactly the one file it always did, and a reader that predates
+    # Part E2 keeps working against a split project too.
+    first = episodes_out[0] if episodes_out else None
     return {
-        "final_mp3": url(ep_dir / f"{stem}.mp3"),
-        "chapters_json": url(ep_dir / "chapters.json"),
-        "receipt": url(ep_dir / "receipt.json"),
+        "final_mp3": (first["mp3"] if first else None) or url(ep_dir / f"{stem}.mp3"),
+        "chapters_json": (first["chapters_json"] if first else None) or url(ep_dir / "chapters.json"),
+        "receipt": (first["receipt"] if first else None) or url(ep_dir / "receipt.json"),
+        "episodes": episodes_out,
         "parts": parts_out,
     }
 

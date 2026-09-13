@@ -989,3 +989,152 @@ def test_history_counts_against_the_four_megabyte_backup_cap(editor):
                                 "history": {"past": [heavy] * 30, "future": []}})
     assert response.status_code == 413
     assert "4 MB" in response.json()["detail"]
+
+
+def test_draft_carries_splits_and_names_a_bad_one(editor):
+    """Part E2: `PUT .../editor` saves episode boundaries, and 422s name the split."""
+    client, url, directory, _ = editor
+    snapshot = client.get(url).json()
+    assert "splits" not in snapshot["plan"]
+
+    saved = client.put(url, json={
+        "revision": snapshot["revision"],
+        "items": snapshot["plan"]["items"],
+        "splits": [{"id": "split-0001", "at": 4.0, "title": "Second episode", "episode": 2}],
+    })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["plan"]["splits"] == [
+        {"id": "split-0001", "at": 4.0, "title": "Second episode", "episode": 2},
+    ]
+    assert json.loads((directory / "plan.json").read_text(encoding="utf-8"))["splits"][0]["at"] == 4.0
+
+    # Out of bounds: the error names the split, not the plan.
+    revision = saved.json()["revision"]
+    rejected = client.put(url, json={
+        "revision": revision,
+        "items": snapshot["plan"]["items"],
+        "splits": [{"id": "split-0001", "at": 99.0}],
+    })
+    assert rejected.status_code == 422, rejected.text
+    assert any("split-0001" in error for error in rejected.json()["detail"])
+
+    # Two boundaries closer than the minimum episode length.
+    close = client.put(url, json={
+        "revision": revision,
+        "items": snapshot["plan"]["items"],
+        "splits": [{"id": "split-0001", "at": 3.0}, {"id": "split-0002", "at": 4.0}],
+    })
+    assert close.status_code == 422
+    assert any("split-0002" in error for error in close.json()["detail"])
+
+    # Duplicate ids are refused before the audit sees them.
+    duplicate = client.put(url, json={
+        "revision": revision,
+        "items": snapshot["plan"]["items"],
+        "splits": [{"id": "split-0001", "at": 3.0}, {"id": "split-0001", "at": 7.0}],
+    })
+    assert duplicate.status_code == 422
+    assert "Split identifiers" in duplicate.json()["detail"]
+
+
+def test_a_draft_without_splits_leaves_the_saved_ones_alone(editor):
+    """A client that predates episode splitting must not silently drop them."""
+    client, url, directory, _ = editor
+    snapshot = client.get(url).json()
+    saved = client.put(url, json={
+        "revision": snapshot["revision"],
+        "items": snapshot["plan"]["items"],
+        "splits": [{"id": "split-0001", "at": 4.0, "title": "Second"}],
+    })
+    revision = saved.json()["revision"]
+    again = client.put(url, json={"revision": revision, "items": snapshot["plan"]["items"]})
+    assert again.status_code == 200, again.text
+    assert again.json()["plan"]["splits"][0]["id"] == "split-0001"
+
+    # An explicit empty list is how a client clears them.
+    cleared = client.put(url, json={"revision": again.json()["revision"],
+                                    "items": snapshot["plan"]["items"], "splits": []})
+    assert cleared.status_code == 200
+    assert "splits" not in cleared.json()["plan"]
+    assert "splits" not in json.loads((directory / "plan.json").read_text(encoding="utf-8"))
+
+
+def test_draft_backups_carry_splits(editor):
+    client, url, _directory, _ = editor
+    snapshot = client.get(url).json()
+    backup = client.put(f"{url}/draft-backups", json={
+        "revision": snapshot["revision"],
+        "items": snapshot["plan"]["items"],
+        "splits": [{"id": "split-0001", "at": 4.0, "title": "Second"}],
+    })
+    assert backup.status_code == 200, backup.text
+    restored = client.get(f"{url}/history/{backup.json()['revision']}",
+                          params={"revision": snapshot["revision"], "drafts": True})
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["splits"] == [{"id": "split-0001", "at": 4.0, "title": "Second", "episode": None}]
+
+
+def test_restoring_a_version_restores_that_versions_splits_not_todays(editor):
+    """Adversarial review #5: the non-draft restore path built its candidate
+    without the archived splits, so it returned the *live* ones -- and audited
+    yesterday's items against today's boundaries, which 422s naming a split the
+    user is not restoring."""
+    client, url, _directory, _ = editor
+    snapshot = client.get(url).json()
+    identity = snapshot["plan"]["items"]
+    with_cut = [
+        {"id": "keep-a", "kind": "keep", "start": 0, "end": 3.5, "reason": "identity"},
+        {"id": "cut-a", "kind": "cut", "start": 3.5, "end": 4.5, "reason": "manual"},
+        {"id": "keep-b", "kind": "keep", "start": 4.5, "end": 10, "reason": "identity"},
+    ]
+    first = client.put(url, json={"revision": snapshot["revision"], "items": with_cut})
+    assert first.status_code == 200, first.text
+    archived_revision = first.json()["revision"]
+
+    second = client.put(url, json={"revision": archived_revision, "items": identity,
+                                   "splits": [{"id": "split-0001", "at": 4.0, "title": "Second"}]})
+    assert second.status_code == 200, second.text
+    current = second.json()["revision"]
+
+    restored = client.get(f"{url}/history/{archived_revision}", params={"revision": current})
+    # The archived items removed 4.0 s; auditing them against today's split at
+    # 4.0 s used to fail with "split-0001 ... is inside removed item cut-a".
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["splits"] == []
+    assert [item["id"] for item in restored.json()["items"]] == ["keep-a", "cut-a", "keep-b"]
+
+
+def test_restoring_a_version_that_had_a_split_brings_the_split_back(editor):
+    client, url, _directory, _ = editor
+    snapshot = client.get(url).json()
+    identity = snapshot["plan"]["items"]
+    with_split = client.put(url, json={"revision": snapshot["revision"], "items": identity,
+                                       "splits": [{"id": "split-0001", "at": 4.0, "title": "Second"}]})
+    assert with_split.status_code == 200, with_split.text
+    archived_revision = with_split.json()["revision"]
+
+    cleared = client.put(url, json={"revision": archived_revision, "items": identity, "splits": []})
+    assert cleared.status_code == 200, cleared.text
+
+    restored = client.get(f"{url}/history/{archived_revision}",
+                          params={"revision": cleared.json()["revision"]})
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["splits"] == [
+        {"id": "split-0001", "at": 4.0, "title": "Second", "episode": None}]
+
+
+def test_a_split_may_not_claim_the_manifests_episode_number(editor):
+    """The manifest in the fixture is episode 1, so a split numbered 1 would
+    render a second episode straight over ep01/ep01.mp3."""
+    client, url, _directory, _ = editor
+    snapshot = client.get(url).json()
+    clash = client.put(url, json={
+        "revision": snapshot["revision"], "items": snapshot["plan"]["items"],
+        "splits": [{"id": "split-0001", "at": 4.0, "episode": 1}]})
+    assert clash.status_code == 422
+    assert any("split-0001" in error and "ep01" in error for error in clash.json()["detail"])
+
+    ok = client.put(url, json={
+        "revision": snapshot["revision"], "items": snapshot["plan"]["items"],
+        "splits": [{"id": "split-0001", "at": 4.0, "episode": 2}]})
+    assert ok.status_code == 200, ok.text

@@ -184,3 +184,96 @@ def test_autopilot_command_archives_the_replaced_revision_and_honours_declines(t
     record = json.loads((part_dir / "autopilot.json").read_text(encoding="utf-8"))
     assert record["declined"] == ["filler-0001"]
     assert [(d["item_id"], d["tier"]) for d in record["decisions"]] == [("filler-0001", "review")]
+
+
+# --- splits (Part E2) --------------------------------------------------------
+
+
+def _splits_episode(tmp_path: Path, duration: float = 200.0) -> tuple[Path, Path]:
+    """An episode whose one part is already run, ready for a split."""
+    import yaml
+
+    source = tmp_path / "voice.wav"
+    generate_synthetic_audio(source, duration=1.0)
+    episode_yaml = tmp_path / "demo.yaml"
+    episode_yaml.write_text(yaml.safe_dump({"title": "Demo", "episode": 1, "parts": ["voice.wav"]}),
+                            encoding="utf-8")
+    part_dir = tmp_path / "out" / "demo" / "parts" / "voice"
+    part_dir.mkdir(parents=True)
+    clean_wav = part_dir / "voice.clean.wav"
+    generate_synthetic_audio(clean_wav, duration=1.0)
+    plan = {
+        "schema": "podcast-autopilot.edit-plan/v1",
+        "created": "2026-09-13T00:00:00+00:00",
+        "source": {"path": str(clean_wav), "sha256": audit_mod.sha256_of_file(clean_wav),
+                   "duration": duration, "sr": 44100, "channels": 1},
+        "profile": {"name": "default", "sha256": None, "max_removed_fraction": 0.25},
+        "items": [{"id": "keep-0001", "kind": "keep", "start": 0.0, "end": duration,
+                   "reason": "identity", "enabled": True}],
+    }
+    (part_dir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    return episode_yaml, part_dir
+
+
+def test_splits_add_accepts_a_timecode_and_archives_the_replaced_revision(tmp_path: Path):
+    episode_yaml, part_dir = _splits_episode(tmp_path)
+    result = runner.invoke(app, ["splits", str(episode_yaml), "--out-dir", str(tmp_path / "out"),
+                                 "--at", "2:00", "--title", "EP10 券商與投行", "--episode", "10"])
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1])
+    assert summary == {"part": "voice", "ok": True, "id": "split-0001", "at": 120.0,
+                       "title": "EP10 券商與投行", "episode": 10, "splits": 1}
+
+    saved = json.loads((part_dir / "plan.json").read_text(encoding="utf-8"))["splits"]
+    assert saved == [{"id": "split-0001", "at": 120.0, "title": "EP10 券商與投行", "episode": 10}]
+    # Same write path as the editor: the replaced revision has an undo point.
+    assert list((part_dir / "editor-history").glob("*.json"))
+
+
+def test_splits_add_numbers_the_next_split_and_keeps_them_sorted(tmp_path: Path):
+    episode_yaml, part_dir = _splits_episode(tmp_path)
+    out = ["--out-dir", str(tmp_path / "out")]
+    assert runner.invoke(app, ["splits", str(episode_yaml), *out, "--at", "120"]).exit_code == 0
+    assert runner.invoke(app, ["splits", str(episode_yaml), *out, "--at", "60"]).exit_code == 0
+    saved = json.loads((part_dir / "plan.json").read_text(encoding="utf-8"))["splits"]
+    assert [(row["id"], row["at"]) for row in saved] == [("split-0002", 60.0), ("split-0001", 120.0)]
+
+
+def test_splits_add_is_gated_by_the_audit_and_exits_1(tmp_path: Path):
+    episode_yaml, part_dir = _splits_episode(tmp_path)
+    before = (part_dir / "plan.json").read_bytes()
+    result = runner.invoke(app, ["splits", str(episode_yaml), "--out-dir", str(tmp_path / "out"),
+                                 "--at", "500"])
+    assert result.exit_code == 1
+    assert "split-0001" in result.output
+    assert (part_dir / "plan.json").read_bytes() == before
+
+    too_close = runner.invoke(app, ["splits", str(episode_yaml), "--out-dir", str(tmp_path / "out"), "--at", "60"])
+    assert too_close.exit_code == 0
+    crowded = runner.invoke(app, ["splits", str(episode_yaml), "--out-dir", str(tmp_path / "out"), "--at", "70"])
+    assert crowded.exit_code == 1
+    assert "at least" in crowded.output
+
+
+def test_splits_list_prints_what_is_saved(tmp_path: Path):
+    episode_yaml, _part_dir = _splits_episode(tmp_path)
+    out = ["--out-dir", str(tmp_path / "out")]
+    empty = runner.invoke(app, ["splits", str(episode_yaml), *out, "--list"])
+    assert empty.exit_code == 0 and "no splits" in empty.output
+
+    runner.invoke(app, ["splits", str(episode_yaml), *out, "--at", "2:00", "--title", "Two", "--episode", "10"])
+    listed = runner.invoke(app, ["splits", str(episode_yaml), *out, "--list"])
+    assert listed.exit_code == 0, listed.output
+    assert "split-0001" in listed.output and "120.000s" in listed.output and "Two" in listed.output
+
+
+def test_splits_rejects_an_unknown_part_a_missing_at_and_an_unrun_part(tmp_path: Path):
+    episode_yaml, part_dir = _splits_episode(tmp_path)
+    out = ["--out-dir", str(tmp_path / "out")]
+    assert runner.invoke(app, ["splits", str(episode_yaml), *out, "--part", "nope", "--at", "60"]).exit_code == 1
+    missing_at = runner.invoke(app, ["splits", str(episode_yaml), *out])
+    assert missing_at.exit_code == 1 and "--at is required" in missing_at.output
+    assert runner.invoke(app, ["splits", str(episode_yaml), *out, "--at", "nonsense"]).exit_code == 1
+    (part_dir / "plan.json").unlink()
+    never_run = runner.invoke(app, ["splits", str(episode_yaml), *out, "--at", "60"])
+    assert never_run.exit_code == 1 and "run the pipeline first" in never_run.output

@@ -69,6 +69,10 @@ def _legacy_plan(tmp_path: Path, curve: str | None = None) -> Path:
         for key, default in DEFAULT_ITEM_FIELDS.items():
             if item.get(key) == default:
                 item.pop(key, None)
+    # Empty `splits` is stripped by the writer for the same byte-identity
+    # reason, so the fixture must not carry the key either.
+    if not document.get("splits"):
+        document.pop("splits", None)
     if curve is None:
         document["render"].pop("crossfade_curve")
     else:

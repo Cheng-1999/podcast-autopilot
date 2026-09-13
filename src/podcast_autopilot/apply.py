@@ -292,6 +292,60 @@ def _output_duration(segments: list[_RenderSegment], crossfade_seconds: float) -
     return max(0.0, total)
 
 
+def segment_map(segments: list[_RenderSegment], crossfade_seconds: float) -> list[dict]:
+    """Where every rendered segment's source audio lands in the output file.
+
+    `[{source_start, source_end, output_start, output_end}, ...]`, in output
+    order. This is the same arithmetic `_output_duration` and
+    `_join_output_times` walk -- one description of the render's geometry, so
+    the receipt cannot claim an offset the file does not have. Episode
+    splitting (Part E2) reads it back from the receipt to turn a source-time
+    boundary into the output-time offset to cut the edited WAV at.
+
+    A crossfade consumes `d_left` seconds of the previous segment's tail and,
+    when room tone is inserted, `d_right` of this one's head; both are charged
+    to the segment that follows the join, exactly as the filtergraph does.
+    """
+    rows: list[dict] = []
+    total = 0.0
+    for idx, segment in enumerate(segments):
+        length = segment.end - segment.start
+        if idx == 0:
+            output_start = 0.0
+        else:
+            _base_d, d_left, d_right, gap = _join_plan(segments, idx, crossfade_seconds)
+            output_start = total + gap - d_left
+            length -= d_right
+        total = output_start + length
+        rows.append({
+            "source_start": round(segment.start, 6),
+            "source_end": round(segment.end, 6),
+            "output_start": round(max(0.0, output_start), 6),
+            "output_end": round(max(0.0, total), 6),
+        })
+    return rows
+
+
+def output_time_for_source(rows: list[dict], source_time: float) -> float:
+    """The output offset a source time maps to, snapping forward to kept audio.
+
+    A split placed inside a removed span has no sample of its own in the
+    output; it starts the next episode at the first sample that survived,
+    which is the next segment's `output_start`. Before the first kept sample
+    the answer is 0; after the last one it is the end of the file.
+    """
+    if not rows:
+        return 0.0
+    for row in rows:
+        if source_time < row["source_start"]:
+            return float(row["output_start"])
+        if source_time < row["source_end"]:
+            offset = source_time - row["source_start"]
+            span = max(0.0, row["output_end"] - row["output_start"])
+            return float(row["output_start"]) + min(offset, span)
+    return float(rows[-1]["output_end"])
+
+
 def _build_filter_complex(segments: list[_RenderSegment], crossfade_seconds: float, curve: str = "tri",
                           sample_rate: int | None = None) -> tuple[str, str]:
     # `curve` is interpolated straight into -filter_complex. audit_plan rejects
@@ -386,6 +440,7 @@ def apply_plan_with_joins(
     progress: Callable[[float], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     out_path: Path | None = None,
+    on_segments: Callable[[list[dict]], None] | None = None,
 ) -> tuple[Path, list[Join]]:
     """`apply_plan`, plus the splice engine's report for every join it rendered.
 
@@ -401,6 +456,11 @@ def apply_plan_with_joins(
     raised, leaving the caller to remove whatever partial file exists.
     `out_path` overrides the `<out_dir>/<stem>/<stem>.edited.wav` destination
     so a preview render can never land on the export.
+
+    `on_segments` receives this render's source->output segment map (see
+    `segment_map`) once the geometry is settled and before ffmpeg runs. It is
+    a callback rather than a third return value so that every existing caller
+    -- and every test that unpacks two values -- keeps working unchanged.
     """
     audio_path = Path(audio_path)
     stem = audio_path.stem
@@ -531,6 +591,8 @@ def apply_plan_with_joins(
     curve = getattr(plan.render, "crossfade_curve", "tri") or "tri"
     filter_complex, out_label = _build_filter_complex(segments, configured_d, curve=curve,
                                                       sample_rate=sample_rate)
+    if on_segments is not None:
+        on_segments(segment_map(segments, configured_d))
 
     args = [
         "-i", str(audio_path),

@@ -14,7 +14,7 @@ from podcast_autopilot.audit import audit_plan, sha256_of_file
 from podcast_autopilot.ffmpeg import generate_synthetic_audio
 from podcast_autopilot.plan import EditPlan, PlanItem, ProfileInfo, SourceInfo
 from podcast_autopilot.server import create_app
-from podcast_autopilot.server.routes import _carve_manual_cut
+from podcast_autopilot.server.routes import _carve_manual_cut, _next_manual_cut_id
 
 
 def _make_project(tmp_path: Path) -> Path:
@@ -396,15 +396,29 @@ def test_add_manual_cut_persists_and_rejects_overlap(client):
     assert added["reason"] == "test manual cut"
     assert added["enabled"] is True
 
-    # A second cut overlapping the one just added must be rejected without
-    # touching the file (audit_plan's overlap check is fail-closed).
-    before = plan_path.read_text(encoding="utf-8")
-    bad_resp = c.post(
+    # Part E1: a second cut over the same range absorbs the one just added
+    # rather than being refused -- and says which id it swallowed.
+    second = c.post(
         "/api/episodes/episode.example/parts/part1/plan/cuts",
         json={"start": 0.0, "end": min(0.05, duration / 4)},
     )
+    assert second.status_code == 200, second.text
+    assert second.json()["absorbed"] == ["manual-0001"]
+    after = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert [it["id"] for it in after["items"] if it["kind"] == "cut"] == ["manual-0002"]
+    absorbing = next(it for it in after["items"] if it["id"] == "manual-0002")
+    assert "absorbs: manual-0001" in absorbing["reason"]
+
+    # A mute over the same range absorbs nothing, so the overlap is still
+    # refused and the file is untouched.
+    before = plan_path.read_text(encoding="utf-8")
+    bad_resp = c.post(
+        "/api/episodes/episode.example/parts/part1/plan/cuts",
+        json={"start": 0.0, "end": min(0.05, duration / 4), "mode": "mute"},
+    )
     assert bad_resp.status_code == 422
     assert bad_resp.json()["errors"]
+    assert bad_resp.json()["refused"] == "overlap"
     assert plan_path.read_text(encoding="utf-8") == before
 
     # end <= start is a plain 422, not a 500.
@@ -413,6 +427,73 @@ def test_add_manual_cut_persists_and_rejects_overlap(client):
         json={"start": 1.0, "end": 1.0},
     )
     assert invalid_resp.status_code == 422
+
+
+def test_manual_cut_endpoint_and_carve_produce_the_same_items(client):
+    """Part E1 acceptance: the endpoint is `plan.absorb_for_cut` and nothing else.
+
+    Same input, same items -- so the editor's own absorption (which mirrors the
+    shared rule client-side) cannot drift away from what a save produces.
+    """
+    from podcast_autopilot.plan import absorb_for_cut, load_plan
+
+    c, root = client
+    run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    _wait_for_job(c, run_resp.json()["id"])
+
+    plan_path = root / "out" / "episode.example" / "parts" / "part1" / "plan.json"
+    before = load_plan(plan_path)
+    keep = next(item for item in before.items if item.kind == "keep")
+    start, end = keep.start, keep.start + (keep.end - keep.start) / 10
+
+    expected = absorb_for_cut(before.items, start, end, mode="cut")
+    reason = "parity" if not expected.absorbed else f"parity (absorbs: {', '.join(expected.absorbed)})"
+    expected_items = sorted(
+        [*expected.items, PlanItem(id=_next_manual_cut_id(before.items), kind="cut",
+                                   start=start, end=end, reason=reason, enabled=True)],
+        key=lambda item: item.start,
+    )
+
+    resp = c.post("/api/episodes/episode.example/parts/part1/plan/cuts",
+                  json={"start": start, "end": end, "reason": "parity"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["absorbed"] == expected.absorbed
+
+    saved = load_plan(plan_path)
+    assert [(item.id, item.kind, item.start, item.end, item.enabled, item.reason) for item in saved.items] == [
+        (item.id, item.kind, item.start, item.end, item.enabled, item.reason) for item in expected_items
+    ]
+
+    # The case the range above provably cannot reach: cuts and keeps are a
+    # non-overlapping partition, so a range *inside a keep* can never cover a
+    # cut and `absorbed` is always []. Draw two small cuts first, then one that
+    # swallows both, and check the endpoint reports and saves the absorption.
+    span = keep.end - keep.start
+    for a, b in ((0.20, 0.205), (0.22, 0.225)):
+        small = c.post("/api/episodes/episode.example/parts/part1/plan/cuts",
+                       json={"start": keep.start + span * a, "end": keep.start + span * b,
+                             "reason": "small"})
+        assert small.status_code == 200, small.text
+    swallowed = [item.id for item in load_plan(plan_path).items
+                 if item.kind == "cut" and item.reason == "small"]
+    assert len(swallowed) == 2
+
+    before_big = load_plan(plan_path)
+    big_start, big_end = keep.start + span * 0.19, keep.start + span * 0.24
+    expected_big = absorb_for_cut(before_big.items, big_start, big_end, mode="cut")
+    assert expected_big.absorbed == swallowed
+    big = c.post("/api/episodes/episode.example/parts/part1/plan/cuts",
+                 json={"start": big_start, "end": big_end, "reason": "swallows"})
+    assert big.status_code == 200, big.text
+    assert big.json()["absorbed"] == swallowed
+
+    after = load_plan(plan_path)
+    assert not {item.id for item in after.items} & set(swallowed)
+    absorbing = next(item for item in after.items if item.id == big.json()["id"])
+    assert absorbing.reason == f"swallows (absorbs: {', '.join(swallowed)})"
+    # Every id is still unique, which is what the editor refuses to save without.
+    ids = [item.id for item in after.items]
+    assert len(ids) == len(set(ids))
 
 
 def test_run_rejects_invalid_profile_name(client):
