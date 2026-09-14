@@ -1,4 +1,10 @@
-"""Carry human no-cut constraints across same-source automated replanning."""
+"""Carry human no-cut constraints across same-source automated replanning.
+
+Superseded in the `plan-pauses` stage by `plan.merge_replan` (Part F1), which
+carries protected regions over along with every *other* human decision in the
+plan rather than protections alone. Kept as the narrow, well-tested rule for
+any caller that only has the two plans and only cares about protections.
+"""
 from .plan import EditPlan
 
 

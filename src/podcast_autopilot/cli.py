@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -977,3 +978,241 @@ def make_example(
 
 if __name__ == "__main__":
     app()
+
+
+cache_app = typer.Typer(add_completion=False, help="Inspect and repair the per-stage output cache")
+app.add_typer(cache_app, name="cache")
+plan_app = typer.Typer(add_completion=False, help="Work on a part's saved edit plan")
+app.add_typer(plan_app, name="plan")
+
+
+@cache_app.command("rekey")
+def cache_rekey(
+    episode_yaml: Path = typer.Argument(..., exists=True, readable=True),
+    profile: str = typer.Option("default", "--profile"),
+    model: Optional[str] = typer.Option(None, "--model", help="small|medium|large-v3 (default: config.whisper_model_size)"),
+    out_dir: Path = typer.Option(Path("out"), "--out-dir"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Report what would be rekeyed; write nothing"),
+    config_path: Optional[Path] = typer.Option(None, "--config"),
+) -> None:
+    """Carry an existing stage cache onto the per-stage config fingerprints.
+
+    Part F2 replaced "the digest of the whole profile file" with "the digest of
+    the settings this stage reads", so every cache record written by an older
+    build misses once -- on a real episode, 20 minutes of `clean` and
+    `transcribe` for nothing. This rewrites the profile half of each record
+    whose source half still matches and whose outputs are all on disk. It never
+    looks inside an output: it only asserts that the inputs are the ones the
+    record already claimed.
+
+    A record that does not carry the digest of the profile file *as it stands*
+    is reported `settings-changed` and left alone: it was written under
+    settings nobody can reconstruct, and rekeying it would mark a stage cached
+    whose output the current settings would change. Editing a profile and then
+    rekeying is therefore safe -- and useless, which is the point.
+    """
+    _validate_model_size(model)
+    profile_config_path = config_path if config_path is not None else _resolve_profile_config_path(profile)
+    config = _load_app_config(profile_config_path)
+    try:
+        summary = run_mod.rekey_stage_caches(
+            episode_yaml, config, profile_name=profile,
+            model_size=model or config.whisper_model_size, out_dir=out_dir, dry_run=dry_run,
+            config_path=profile_config_path,
+        )
+    except (run_mod.RunError, assemble_mod.AssembleError) as exc:
+        typer.echo(f"REKEY FAILED: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    for part in summary["parts"]:
+        typer.echo(f"# {part['part']}")
+        for stage, outcome in part["stages"].items():
+            typer.echo(f"  {stage:<13} {outcome}")
+    typer.echo(f"  {'assemble':<13} {summary['assemble']}")
+    typer.echo(json.dumps({"rekeyed": summary["rekeyed"], "dry_run": dry_run}, ensure_ascii=False))
+
+
+def _archived_plan_path(part_dir: Path, revision: str) -> Path:
+    """The `editor-history/` file a `--from` argument names.
+
+    A full 64-character revision, a unique prefix of one, or the file name
+    itself: the digests in that directory are unreadable to a human and the
+    one they have in hand usually came from a truncated listing.
+
+    At least 8 hex characters, though: `--from ""` and `--from ".json"` used to
+    prefix-match every archive at once and, whenever exactly one existed,
+    silently restore it (Part F review L4).
+    """
+    history = Path(part_dir) / "editor-history"
+    wanted = str(revision).strip()
+    if wanted.endswith(".json"):
+        wanted = wanted[: -len(".json")]
+    if not re.fullmatch(r"[0-9a-f]{8,64}", wanted):
+        raise RuntimeError(
+            f"--from {revision!r} is not a revision: give at least 8 hex characters "
+            "of the archived version's digest"
+        )
+    if not history.is_dir():
+        raise RuntimeError(f"no archived versions under {history}")
+    matches = sorted(path for path in history.glob("*.json") if path.stem.startswith(wanted))
+    if not matches:
+        raise RuntimeError(f"no archived version starting with {wanted!r} under {history}")
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"{wanted!r} matches {len(matches)} archived versions "
+            f"({', '.join(path.stem[:12] for path in matches)}); use a longer prefix"
+        )
+    return matches[0]
+
+
+@plan_app.command("migrate")
+def plan_migrate(
+    episode_yaml: Path = typer.Argument(..., exists=True, readable=True),
+    part: Optional[str] = typer.Option(None, "--part", help="Part stem; required for a multi-part episode"),
+    from_revision: Optional[str] = typer.Option(None, "--from", help="editor-history revision (or a unique prefix) to migrate; default is the current plan.json"),
+    revision: Optional[str] = typer.Option(None, "--revision", help="Refuse unless plan.json's current digest is this (guards against overwriting a save you have not seen)"),
+    profile: str = typer.Option("default", "--profile"),
+    out_dir: Path = typer.Option(Path("out"), "--out-dir"),
+    config_path: Optional[Path] = typer.Option(None, "--config"),
+) -> None:
+    """Carry a saved plan onto the current clean WAV (Part F3).
+
+    Re-running `clean` can produce a byte-different WAV of the same programme,
+    which leaves every plan made against the old render pointing at a digest
+    that no longer exists. This updates the plan's `source` in place, keeping
+    every item and split and stamping each item with
+    `provenance: migrated_from:<old digest>`. The plan being replaced is
+    archived to `editor-history/` first, and a plan whose duration does not
+    match the audio is refused rather than reinterpreted.
+    """
+    profile_config_path = config_path if config_path is not None else _resolve_profile_config_path(profile)
+    config = _load_app_config(profile_config_path)
+    manifest = assemble_mod.load_manifest(episode_yaml)
+    parts_dir = Path(out_dir) / Path(episode_yaml).stem / "parts"
+    stems = [Path(entry).stem for entry in manifest.parts]
+    if part is None:
+        if len(stems) != 1:
+            typer.echo(f"MIGRATE FAILED: --part is required for a multi-part episode (parts: {stems})", err=True)
+            raise typer.Exit(code=1)
+        part = stems[0]
+    if part not in stems:
+        typer.echo(f"MIGRATE FAILED: no part {part!r} in {episode_yaml} (parts: {stems})", err=True)
+        raise typer.Exit(code=1)
+
+    part_dir = parts_dir / part
+    plan_path = part_dir / "plan.json"
+    clean_wav = part_dir / f"{part}.clean.wav"
+    if not plan_path.is_file() or not clean_wav.is_file():
+        typer.echo(f"MIGRATE FAILED: run the pipeline first; {plan_path} or {clean_wav} is missing", err=True)
+        raise typer.Exit(code=1)
+
+    previous_revision = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    if revision is not None and revision != previous_revision:
+        typer.echo(
+            f"MIGRATE FAILED: {plan_path} is at revision {previous_revision[:12]}, not {revision[:12]}; "
+            "reload before migrating (nothing was written)", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        source_path = plan_path if from_revision is None else _archived_plan_path(part_dir, from_revision)
+        source_plan = plan_mod.load_plan(source_path)
+        new_source = run_mod.source_info_for(clean_wav, config)
+    except (RuntimeError, OSError, ValueError) as exc:
+        typer.echo(f"MIGRATE FAILED: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    # Nothing to migrate: the plan on disk already describes this WAV. Writing
+    # anyway would stamp `provenance` on every item and invalidate audit/apply/
+    # assemble for no change at all -- 7.6 minutes on a real episode
+    # (Part F review L5).
+    if from_revision is None and source_plan.source.sha256 == new_source.sha256:
+        typer.echo(json.dumps({
+            "part": part, "ok": True, "no_op": True, "plan": str(plan_path),
+            "source_sha256": new_source.sha256[:12],
+            "reason": "plan.json already describes this clean WAV",
+        }, ensure_ascii=False))
+        return
+
+    try:
+        migrated = plan_mod.migrate_plan(source_plan, new_source, clean_wav)
+    except (plan_mod.MigrationError, RuntimeError, OSError, ValueError) as exc:
+        typer.echo(f"MIGRATE FAILED: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    plan_mod.save_plan_with_history(plan_path, previous_revision, migrated)
+    evidence = autopilot_mod.migrate_ai_evidence(
+        part_dir, profile, source_plan.source.sha256, new_source.sha256)
+    typer.echo(json.dumps({
+        "part": part,
+        "ok": True,
+        "from": str(source_path),
+        "migrated_from": source_plan.source.sha256[:12],
+        "source_sha256": new_source.sha256[:12],
+        "items": len(migrated.items),
+        "splits": len(migrated.splits),
+        "archived": f"editor-history/{previous_revision}.json",
+        "evidence": evidence,
+        "plan": str(plan_path),
+    }, ensure_ascii=False))
+
+
+@plan_app.command("migrate-evidence")
+def plan_migrate_evidence(
+    episode_yaml: Path = typer.Argument(..., exists=True, readable=True),
+    part: Optional[str] = typer.Option(None, "--part", help="Part stem; required for a multi-part episode"),
+    from_source: Optional[str] = typer.Option(None, "--from", help="The old source digest (8+ hex chars); default: read it from the plan's migrated_from provenance"),
+    profile: str = typer.Option("default", "--profile"),
+    out_dir: Path = typer.Option(Path("out"), "--out-dir"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print what would be copied; write nothing"),
+) -> None:
+    """Repair the AI evidence of a plan that was migrated before Part F review M3.
+
+    `plan migrate` now carries `ai-suggestions/` and `editorial/` onto the new
+    fingerprint itself, so this is only for parts migrated by an older build:
+    their plan already names the new digest, so there is nothing left to
+    migrate *the plan* with. The old digest is recovered from the
+    `provenance: migrated_from:<12 hex>` stamp the migration left on every
+    item, resolved against the `source_hash` each archive records.
+
+    Writes nothing outside `ai-suggestions/` and `editorial/`, never deletes an
+    old archive, and never overwrites an archive already under the new name.
+    """
+    manifest = assemble_mod.load_manifest(episode_yaml)
+    parts_dir = Path(out_dir) / Path(episode_yaml).stem / "parts"
+    stems = [Path(entry).stem for entry in manifest.parts]
+    if part is None:
+        if len(stems) != 1:
+            typer.echo(f"MIGRATE FAILED: --part is required for a multi-part episode (parts: {stems})", err=True)
+            raise typer.Exit(code=1)
+        part = stems[0]
+    if part not in stems:
+        typer.echo(f"MIGRATE FAILED: no part {part!r} in {episode_yaml} (parts: {stems})", err=True)
+        raise typer.Exit(code=1)
+
+    part_dir = parts_dir / part
+    plan_path = part_dir / "plan.json"
+    if not plan_path.is_file():
+        typer.echo(f"MIGRATE FAILED: {plan_path} is missing; run the pipeline first", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        current = plan_mod.load_plan(plan_path)
+        prefix = from_source
+        if prefix is None:
+            stamps = autopilot_mod.plan_migrated_from(current)
+            if len(stamps) != 1:
+                raise ValueError(
+                    f"{plan_path} carries {len(stamps)} distinct migrated_from stamps "
+                    f"({', '.join(stamps) or 'none'}); name the old digest with --from")
+            prefix = stamps[0]
+        old_sha = autopilot_mod.resolve_archived_source(part_dir, prefix)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"MIGRATE FAILED: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    result = autopilot_mod.migrate_ai_evidence(part_dir, profile, old_sha, current.source.sha256,
+                                               dry_run=dry_run)
+    typer.echo(json.dumps({
+        "part": part, "ok": True, "dry_run": dry_run,
+        "from": old_sha[:12], "to": current.source.sha256[:12],
+        "evidence": result,
+    }, ensure_ascii=False))

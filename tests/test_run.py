@@ -825,7 +825,10 @@ def test_dry_run_does_not_report_autopilot_cached_when_a_proposal_stage_would_re
     def preview(skip: set[str]) -> dict[str, str]:
         report = run_mod.run_part(
             source=source, parts_dir=parts_dir,
-            config=AppConfig(autopilot=AutopilotConfig(mode="assist")),
+            # Exactly the config `_run_autopilot_stage` wrote the cache with:
+            # since Part F2 the autopilot stage is keyed on the autopilot
+            # settings, so previewing with a different policy is a real miss.
+            config=AppConfig(autopilot=AutopilotConfig(mode="assist", join_guard=False)),
             profile_sha="profile-sha", model_size="small", skip=skip, force=False, dry_run=True,
         )
         return {stage.name: stage.status for stage in report.stages}

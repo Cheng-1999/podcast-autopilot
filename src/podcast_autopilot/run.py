@@ -16,7 +16,7 @@ import math
 import shutil
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -124,6 +124,12 @@ class PartReport:
     stages: list[StageOutcome] = field(default_factory=list)
     seconds_removed: float = 0.0
     disabled_filler_proposals: list[dict] = field(default_factory=list)
+    # Part F3: set when an existing plan.json was carried onto a re-rendered
+    # clean WAV ({"from", "to", "items", "splits", "archived"}).
+    migrated: dict | None = None
+    # Part F1: set when `plan-pauses` merged fresh pause cuts into an existing
+    # plan ({"merged_from", "kept_items", "pauses_dropped", ...}).
+    merge: dict | None = None
     # Splice engine report for this part's render, read back from receipt.json
     # so a cached apply stage still reports the joins it produced.
     joins: list[dict] = field(default_factory=list)
@@ -196,9 +202,128 @@ def _apply_cache_key(plan_path: Path, clean_wav: Path) -> str:
 
 
 def _profile_sha256(config_path: Path | None) -> str:
+    """The whole profile file's digest.
+
+    Kept for the callers that identify a *profile* (the dashboard's job
+    records). It is deliberately no longer a cache key: Part F2 replaced that
+    with `config_fingerprint`, because a one-character edit to a setting no
+    stage reads used to invalidate every stage including the 13-minute ones.
+    """
     if config_path is not None and Path(config_path).is_file():
         return hashlib.sha256(Path(config_path).read_bytes()).hexdigest()
     return hashlib.sha256(b"podcast-autopilot-default-profile").hexdigest()
+
+
+def _loudness_block(config: AppConfig) -> dict:
+    """The delivery target every rendering stage resolves its numbers from."""
+    policy = getattr(config, "loudness", None)
+    return {
+        "preset": getattr(policy, "preset", None),
+        "dual_mono_compensation": getattr(policy, "dual_mono_compensation", None),
+        "target_i": config.loudness_target_i,
+        "target_tp": config.loudness_target_tp,
+    }
+
+
+def _block(value: object) -> object:
+    """A nested config dataclass as plain JSON-able data (None stays None)."""
+    if value is None:
+        return None
+    if is_dataclass(value):
+        return asdict(value)
+    return value
+
+
+# Which settings each stage actually reads. Part F2: the cache key used to be
+# the digest of the entire profile file, so editing `ai_suggest.timeout_s` --
+# a value only the AI subprocess timeout cares about -- invalidated `clean`
+# (449 s) and `transcribe` (771 s) and, before Part F1, destroyed the human's
+# plan.json on the way through `plan-pauses`. A stage may only be invalidated
+# by settings that can change its output.
+def stage_config(stage: str, config: AppConfig | None) -> dict:
+    """The settings `stage` reads, as a plain JSON-able dict."""
+    config = config if config is not None else AppConfig()
+    if stage == "probe":
+        # ffprobe output for a given file; nothing in a profile changes it.
+        return {}
+    if stage == "clean":
+        return {
+            "denoise_engine": config.denoise_engine,
+            "voice_chain": _block(config.voice_chain),
+            "loudness": _loudness_block(config),
+            "ffmpeg_path": config.ffmpeg_path,
+        }
+    if stage == "plan-pauses":
+        # `pauses.noise` is relative to integrated loudness, so the delivery
+        # target moves the silence threshold with it. `profile_name` is written
+        # into `plan.profile.name` by `build_pause_plan` (Part F review L3).
+        return {
+            "pauses": _block(config.pauses),
+            "loudness": _loudness_block(config),
+            "profile_name": config.profile_name,
+        }
+    if stage == "transcribe":
+        return {
+            "whisper_model_size": config.whisper_model_size,
+            "whisper_language": config.whisper_language,
+        }
+    if stage == "plan-fillers":
+        return {
+            "filler_words": list(config.filler_words),
+            "filler_pause_threshold_s": config.filler_pause_threshold_s,
+            "filler_min_probability": config.filler_min_probability,
+            "filler_pre_roll_s": config.filler_pre_roll_s,
+            "filler_post_roll_s": config.filler_post_roll_s,
+            "filler_carve_padding_start_s": config.filler_carve_padding_start_s,
+            "filler_carve_padding_end_s": config.filler_carve_padding_end_s,
+        }
+    if stage == "plan-repeats":
+        return {
+            "repeat_min_similarity": config.repeat_min_similarity,
+            "repeat_window_s": config.repeat_window_s,
+            "repeat_min_chars": config.repeat_min_chars,
+        }
+    if stage == "autopilot":
+        return {
+            "autopilot": _block(config.autopilot),
+            # `timeout_s` is excluded on purpose: it bounds how long a
+            # subprocess may run, never what it may answer.
+            "ai_suggest": {
+                "command": list(config.ai_suggest_command) if config.ai_suggest_command else None,
+                "proposer": config.ai_suggest_proposer,
+                "reviewers": config.ai_suggest_reviewers,
+            },
+            # `_guard_joins` runs `splice_config` + `analyze_joins` to decide
+            # which candidates drop from auto to review, and `_carve_filler`
+            # reads the carve padding: both change the tiering this stage
+            # writes (Part F review M1).
+            "splice": _block(config.splice),
+            "filler_carve_padding_start_s": config.filler_carve_padding_start_s,
+            "filler_carve_padding_end_s": config.filler_carve_padding_end_s,
+        }
+    if stage in ("audit", "apply"):
+        return {
+            "splice": _block(config.splice),
+            "loudness": _loudness_block(config),
+            "filler_carve_padding_start_s": config.filler_carve_padding_start_s,
+            "filler_carve_padding_end_s": config.filler_carve_padding_end_s,
+            # `apply` shells out to ffmpeg for every render (Part F review M2).
+            "ffmpeg_path": config.ffmpeg_path,
+        }
+    if stage == "assemble":
+        return {"loudness": _loudness_block(config), "ffmpeg_path": config.ffmpeg_path}
+    raise KeyError(f"unknown stage {stage!r}; valid stages are {ALL_STAGES}")
+
+
+def config_fingerprint(stage: str, config: AppConfig | None) -> str:
+    """sha256 of the settings `stage` reads -- the cache's profile half.
+
+    Recorded under `stage_cache.json`'s existing `profile_sha256` key, so a
+    cache file written by an older build still loads (it simply misses once;
+    `cache rekey` exists to spend that miss without re-running anything).
+    """
+    payload = json.dumps(stage_config(stage, config), sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _load_cache(cache_path: Path) -> dict:
@@ -240,6 +365,88 @@ def _transcribe_cache_key(clean_wav: Path, model_size: str) -> str:
     return hashlib.sha256(f"{_hash_files(clean_wav)}|model={model_size}".encode("utf-8")).hexdigest()
 
 
+# How many per-item merge notes a stage_cache record may carry. The merge
+# itself names every dropped item; the cache is a record, not a log.
+MERGE_NOTE_LIMIT = 40
+
+
+def source_info_for(audio_path: Path, config: AppConfig, sha256: str | None = None) -> plan_mod.SourceInfo:
+    """The `source:` block a plan made against `audio_path` right now would carry.
+
+    One implementation for the three callers that have to describe an audio
+    file to `plan.migrate_plan` (the pipeline, the CLI and the editor
+    endpoint), so a migrated plan cannot end up claiming a sample rate or a
+    channel count the file does not have. `sha256` is accepted so a caller
+    that has just measured the digest does not read the file twice.
+    """
+    audio_path = Path(audio_path)
+    info = probe_mod.probe_audio_format(audio_path, config)
+    return plan_mod.SourceInfo(
+        path=str(audio_path),
+        sha256=sha256 if sha256 is not None else audit_mod.sha256_of_file(audio_path),
+        duration=float(info["duration"]),
+        sr=int(info["sr"]),
+        channels=int(info["channels"]),
+    )
+
+
+def _migrate_plan_to_clean(plan_path: Path, clean_wav: Path, config: AppConfig,
+                           profile_name: str = "default") -> dict | None:
+    """Carry an existing plan onto the clean WAV on disk when the digest moved.
+
+    Part F3. `clean` re-running can produce a WAV with a new digest and the
+    same programme; before this, `plan-pauses` simply rebuilt plan.json from
+    silence detection and every human decision in it was gone. Now the plan is
+    migrated (`plan.migrate_plan`), the version being replaced is archived to
+    `editor-history/`, and a plan that *cannot* be migrated -- a different
+    duration, or one that fails the audit afterwards -- fails the run and
+    leaves plan.json byte-for-byte untouched for a human to deal with.
+
+    Returns None when there is nothing to do (no plan, no audio, digests
+    already agree, or a plan.json that will not parse -- `plan-pauses`
+    archives that one before replacing it).
+    """
+    plan_path, clean_wav = Path(plan_path), Path(clean_wav)
+    if not plan_path.is_file() or not clean_wav.is_file():
+        return None
+    try:
+        existing = plan_mod.load_plan(plan_path)
+    except (OSError, ValueError):
+        return None
+    actual = audit_mod.sha256_of_file(clean_wav)
+    if existing.source.sha256 == actual:
+        return None
+    try:
+        new_source = source_info_for(clean_wav, config, sha256=actual)
+    except Exception as exc:  # noqa: BLE001 - any probe failure is "cannot migrate"
+        raise RunError(f"cannot read {clean_wav} to migrate {plan_path}: {exc}") from exc
+    previous_revision = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    try:
+        migrated = plan_mod.migrate_plan(existing, new_source, clean_wav)
+    except plan_mod.MigrationError as exc:
+        raise RunError(
+            f"{plan_path} was made against a different render of {clean_wav.name} "
+            f"and was left untouched: {exc}"
+        ) from exc
+    plan_mod.save_plan_with_history(plan_path, previous_revision, migrated)
+    record = {
+        "from": existing.source.sha256,
+        "to": actual,
+        "items": len(migrated.items),
+        "splits": len(migrated.splits),
+        "archived": previous_revision,
+        # Same length, different shape: a channel or sample-rate change means
+        # the voice chain itself moved, which is worth saying out loud even
+        # though every timestamp still lines up (Part F review L7).
+        "format_changed": (int(existing.source.channels) != int(new_source.channels)
+                           or int(existing.source.sr) != int(new_source.sr)),
+    }
+    # The AI archives are named after the source digest too (Part F review M3).
+    record["evidence"] = autopilot_mod.migrate_ai_evidence(
+        plan_path.parent, profile_name, existing.source.sha256, actual)
+    return record
+
+
 def _loudness_after_clean(clean_receipt: Path, clean_wav: Path, config: AppConfig, measure: bool) -> dict | None:
     """Post-clean loudness in probe format ({input_i, input_tp}); the clean
     receipt already holds the verification pass, so fall back to a fresh
@@ -275,11 +482,20 @@ def run_part(
     should_cancel: Optional[Callable[[], bool]] = None,
     profile_name: str = "default",
 ) -> PartReport:
+    """Run every per-part stage for one source file.
+
+    `profile_sha` is legacy and unused since Part F2: each stage is keyed on
+    `config_fingerprint(stage, config)` -- the digest of the settings that
+    stage actually reads -- instead of the whole profile file's digest. The
+    parameter stays in the signature so the dashboard's job runner and the
+    tests that call this directly keep working unchanged.
+    """
     source = Path(source)
     part_dir = Path(parts_dir) / source.stem
     part_dir.mkdir(parents=True, exist_ok=True)
     cache_path = part_dir / "stage_cache.json"
     cache = {} if force else _load_cache(cache_path)
+    fingerprints = {name: config_fingerprint(name, config) for name in ALL_STAGES}
 
     report = PartReport(stem=source.stem, source=source, part_dir=part_dir)
 
@@ -290,7 +506,7 @@ def run_part(
     stage = "probe"
     _check_cancel(should_cancel)
     source_sha = audit_mod.sha256_of_file(source)
-    if _cache_hit(cache, stage, source_sha, profile_sha, []) and isinstance(cache[stage].get("probe"), dict):
+    if _cache_hit(cache, stage, source_sha, fingerprints[stage], []) and isinstance(cache[stage].get("probe"), dict):
         report.probe_before = cache[stage]["probe"]
         report.stages.append(StageOutcome(stage, "cached"))
         _emit(progress, stage, report.stem, "cached")
@@ -300,7 +516,7 @@ def run_part(
         _emit(progress, stage, report.stem, "started")
         t0 = time.monotonic()
         report.probe_before = probe_mod.probe_audio(source, config)
-        _record(cache, stage, source_sha, profile_sha, {"probe": report.probe_before})
+        _record(cache, stage, source_sha, fingerprints[stage], {"probe": report.probe_before})
         _save_cache(cache_path, cache)
         elapsed = time.monotonic() - t0
         report.stages.append(StageOutcome(stage, "ran", elapsed))
@@ -320,9 +536,9 @@ def run_part(
     else:
         key = source_sha
         if dry_run:
-            status = "cached" if _cache_hit(cache, stage, key, profile_sha, [clean_wav, clean_receipt]) else "planned"
+            status = "cached" if _cache_hit(cache, stage, key, fingerprints[stage], [clean_wav, clean_receipt]) else "planned"
             report.stages.append(StageOutcome(stage, status))
-        elif _cache_hit(cache, stage, key, profile_sha, [clean_wav, clean_receipt]):
+        elif _cache_hit(cache, stage, key, fingerprints[stage], [clean_wav, clean_receipt]):
             report.stages.append(StageOutcome(stage, "cached"))
             _emit(progress, stage, report.stem, "cached")
         else:
@@ -334,7 +550,7 @@ def run_part(
             out_wav, out_receipt = voice_chain_mod.clean_audio(source, parts_dir, config)
             if out_receipt != clean_receipt:
                 shutil.move(str(out_receipt), str(clean_receipt))
-            _record(cache, stage, key, profile_sha)
+            _record(cache, stage, key, fingerprints[stage])
             _save_cache(cache_path, cache)
             elapsed = time.monotonic() - t0
             report.stages.append(StageOutcome(stage, "ran", elapsed))
@@ -348,10 +564,14 @@ def run_part(
             report.stages.append(StageOutcome(name, "planned"))
         return report
 
+    # --- migrate an existing plan onto a re-rendered clean WAV (Part F3) ---
+    plan_path = part_dir / "plan.json"
+    if not dry_run:
+        report.migrated = _migrate_plan_to_clean(plan_path, clean_wav, config, profile_name)
+
     # --- plan-pauses ---
     stage = "plan-pauses"
     _check_cancel(should_cancel)
-    plan_path = part_dir / "plan.json"
     report.plan_path = plan_path
     pauses_reran = False
     # Set by any stage that rewrites plan.json's proposals; autopilot must
@@ -365,14 +585,14 @@ def run_part(
     else:
         key = _hash_files(clean_wav) if clean_wav.is_file() else "missing"
         if dry_run:
-            status = "cached" if clean_wav.is_file() and _cache_hit(cache, stage, key, profile_sha, [plan_path]) else "planned"
+            status = "cached" if clean_wav.is_file() and _cache_hit(cache, stage, key, fingerprints[stage], [plan_path]) else "planned"
             report.stages.append(StageOutcome(stage, status))
             # A preview that ignores the rerun cascade reports "cached" for
             # stages the real run would rerun; carry the same flags the live
             # branches set so --dry-run predicts the same statuses.
             pauses_reran = pauses_reran or status == "planned"
             proposals_reran = proposals_reran or status == "planned"
-        elif _cache_hit(cache, stage, key, profile_sha, [plan_path]):
+        elif _cache_hit(cache, stage, key, fingerprints[stage], [plan_path]):
             report.stages.append(StageOutcome(stage, "cached"))
             _emit(progress, stage, report.stem, "cached")
         else:
@@ -380,11 +600,51 @@ def run_part(
             t0 = time.monotonic()
             known_lufs = report.loudness_after_clean.get("input_i") if report.loudness_after_clean else None
             pause_plan = build_pause_plan(clean_wav, config, integrated_lufs=known_lufs)
+            merge_extra: dict = {}
             if plan_path.is_file():
-                from .protection import carry_protections
-                pause_plan = carry_protections(plan_mod.load_plan(plan_path), pause_plan)
-            plan_mod.save_plan(pause_plan, plan_path)
-            _record(cache, stage, key, profile_sha)
+                # Part F1: the pause planner owns the pause cuts and nothing
+                # else. Everything a human decided -- manual and AI cuts,
+                # enabled/disabled proposals, protected regions, per-item
+                # overrides, splits, render settings -- is merged back in, the
+                # merge goes through `audit_plan`, and only then is the old
+                # plan archived (`editor-history/<sha>.json`) and replaced. A
+                # failure here leaves plan.json exactly as it was.
+                previous_revision = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+                try:
+                    previous = plan_mod.load_plan(plan_path)
+                except (OSError, ValueError):
+                    # A plan.json nothing can parse holds no decisions to keep,
+                    # but it is still the only copy of whatever is in it: it is
+                    # archived by `save_plan_with_history` before the fresh
+                    # pause plan takes its place.
+                    plan_mod.save_plan_with_history(plan_path, previous_revision, pause_plan)
+                    merge_extra = {"replaced_unreadable": previous_revision}
+                    report.merge = merge_extra
+                    previous = None
+                if previous is not None:
+                    try:
+                        merge = plan_mod.merge_replan(previous, pause_plan)
+                    except plan_mod.MergeError as exc:
+                        raise RunError(f"plan-pauses cannot replan {source}: {exc}") from exc
+                    merged_audit = audit_mod.audit_plan(merge.plan, clean_wav)
+                    if not merged_audit.ok:
+                        raise RunError(
+                            f"plan-pauses produced an invalid plan for {source} "
+                            f"(the existing plan.json was left untouched): {'; '.join(merged_audit.errors)}"
+                        )
+                    plan_mod.save_plan_with_history(plan_path, previous_revision, merge.plan)
+                    merge_extra = {
+                        "merged_from": previous_revision,
+                        "kept_items": len(merge.kept),
+                        "pauses_dropped": len(merge.dropped_pauses),
+                        "proposals_dropped": len(merge.dropped_proposals),
+                    }
+                    if merge.notes:
+                        merge_extra["merge_notes"] = merge.notes[:MERGE_NOTE_LIMIT]
+                    report.merge = merge_extra
+            else:
+                plan_mod.save_plan(pause_plan, plan_path)
+            _record(cache, stage, key, fingerprints[stage], merge_extra or None)
             _save_cache(cache_path, cache)
             elapsed = time.monotonic() - t0
             report.stages.append(StageOutcome(stage, "ran", elapsed))
@@ -407,9 +667,9 @@ def run_part(
         # `--model medium` after a `--model small` run must not reuse it.
         key = _transcribe_cache_key(clean_wav, model_size) if clean_wav.is_file() else "missing"
         if dry_run:
-            status = "cached" if clean_wav.is_file() and _cache_hit(cache, stage, key, profile_sha, [transcript_path]) else "planned"
+            status = "cached" if clean_wav.is_file() and _cache_hit(cache, stage, key, fingerprints[stage], [transcript_path]) else "planned"
             report.stages.append(StageOutcome(stage, status))
-        elif _cache_hit(cache, stage, key, profile_sha, [transcript_path]):
+        elif _cache_hit(cache, stage, key, fingerprints[stage], [transcript_path]):
             report.stages.append(StageOutcome(stage, "cached"))
             _emit(progress, stage, report.stem, "cached")
         else:
@@ -436,7 +696,7 @@ def run_part(
             transcribe_mod.save_transcript(data, transcript_path)
             transcribe_mod.write_srt(data["segments"], part_dir / "transcript.srt")
             transcribe_mod.write_markdown(data["segments"], part_dir / "transcript.md")
-            _record(cache, stage, key, profile_sha, {"language": data.get("language"), "model_size": model_size})
+            _record(cache, stage, key, fingerprints[stage], {"language": data.get("language"), "model_size": model_size})
             _save_cache(cache_path, cache)
             elapsed = time.monotonic() - t0
             report.stages.append(StageOutcome(stage, "ran", elapsed))
@@ -455,10 +715,10 @@ def run_part(
         # (a fresh pause-only plan holds none of the earlier proposals).
         if dry_run:
             status = ("cached" if not pauses_reran and clean_wav.is_file() and transcript_path.is_file()
-                      and _cache_hit(cache, stage, key, profile_sha, [plan_path]) else "planned")
+                      and _cache_hit(cache, stage, key, fingerprints[stage], [plan_path]) else "planned")
             report.stages.append(StageOutcome(stage, status))
             proposals_reran = proposals_reran or status == "planned"
-        elif not pauses_reran and _cache_hit(cache, stage, key, profile_sha, [plan_path]):
+        elif not pauses_reran and _cache_hit(cache, stage, key, fingerprints[stage], [plan_path]):
             report.stages.append(StageOutcome(stage, "cached"))
             _emit(progress, stage, report.stem, "cached")
         else:
@@ -487,7 +747,7 @@ def run_part(
                 raise RunError(f"plan-fillers produced an invalid plan for {source}: {'; '.join(result.errors)}")
             plan_mod.save_plan(edit_plan, plan_path)
             proposals_reran = True
-            _record(cache, stage, key, profile_sha, {"candidates": len(valid_candidates)})
+            _record(cache, stage, key, fingerprints[stage], {"candidates": len(valid_candidates)})
             _save_cache(cache_path, cache)
             elapsed = time.monotonic() - t0
             report.stages.append(StageOutcome(stage, "ran", elapsed))
@@ -506,10 +766,10 @@ def run_part(
         # (a fresh pause-only plan holds none of the earlier proposals).
         if dry_run:
             status = ("cached" if not pauses_reran and clean_wav.is_file() and transcript_path.is_file()
-                      and _cache_hit(cache, stage, key, profile_sha, [plan_path]) else "planned")
+                      and _cache_hit(cache, stage, key, fingerprints[stage], [plan_path]) else "planned")
             report.stages.append(StageOutcome(stage, status))
             proposals_reran = proposals_reran or status == "planned"
-        elif not pauses_reran and _cache_hit(cache, stage, key, profile_sha, [plan_path]):
+        elif not pauses_reran and _cache_hit(cache, stage, key, fingerprints[stage], [plan_path]):
             report.stages.append(StageOutcome(stage, "cached"))
             _emit(progress, stage, report.stem, "cached")
         else:
@@ -535,7 +795,7 @@ def run_part(
                 raise RunError(f"plan-repeats produced an invalid plan for {source}: {'; '.join(result.errors)}")
             plan_mod.save_plan(edit_plan, plan_path)
             proposals_reran = True
-            _record(cache, stage, key, profile_sha, {"candidates": len(valid_candidates)})
+            _record(cache, stage, key, fingerprints[stage], {"candidates": len(valid_candidates)})
             _save_cache(cache_path, cache)
             elapsed = time.monotonic() - t0
             report.stages.append(StageOutcome(stage, "ran", elapsed))
@@ -572,9 +832,9 @@ def run_part(
         # `proposals_reran` covers the case where they just rewrote it.
         if dry_run:
             status = ("cached" if not proposals_reran and clean_wav.is_file() and transcript_path.is_file()
-                      and _cache_hit(cache, stage, key, profile_sha, [plan_path, autopilot_record]) else "planned")
+                      and _cache_hit(cache, stage, key, fingerprints[stage], [plan_path, autopilot_record]) else "planned")
             report.stages.append(StageOutcome(stage, status))
-        elif not proposals_reran and _cache_hit(cache, stage, key, profile_sha, [plan_path, autopilot_record]):
+        elif not proposals_reran and _cache_hit(cache, stage, key, fingerprints[stage], [plan_path, autopilot_record]):
             report.stages.append(StageOutcome(stage, "cached"))
             _emit(progress, stage, report.stem, "cached")
         else:
@@ -594,7 +854,7 @@ def run_part(
                 raise RunError(f"autopilot produced an invalid plan for {source}: {exc}") from exc
             plan_mod.save_plan(result.plan, plan_path)
             autopilot_mod.write_record(part_dir, result.record)
-            _record(cache, stage, key, profile_sha, {"summary": result.record["summary"]})
+            _record(cache, stage, key, fingerprints[stage], {"summary": result.record["summary"]})
             _save_cache(cache_path, cache)
             elapsed = time.monotonic() - t0
             report.stages.append(StageOutcome(stage, "ran", elapsed, {"summary": result.record["summary"]}))
@@ -605,9 +865,9 @@ def run_part(
     _check_cancel(should_cancel)
     key = _hash_files(plan_path, clean_wav)
     if dry_run:
-        status = "cached" if _cache_hit(cache, stage, key, profile_sha, []) else "planned"
+        status = "cached" if _cache_hit(cache, stage, key, fingerprints[stage], []) else "planned"
         report.stages.append(StageOutcome(stage, status))
-    elif _cache_hit(cache, stage, key, profile_sha, []):
+    elif _cache_hit(cache, stage, key, fingerprints[stage], []):
         cached_extra = cache[stage]
         report.seconds_removed = cached_extra["seconds_removed"]
         report.disabled_filler_proposals = cached_extra["disabled_filler_proposals"]
@@ -626,7 +886,7 @@ def run_part(
             for it in loaded_plan.items
             if it.kind == "filler" and not it.enabled
         ]
-        _record(cache, stage, key, profile_sha, {
+        _record(cache, stage, key, fingerprints[stage], {
             "seconds_removed": report.seconds_removed,
             "disabled_filler_proposals": report.disabled_filler_proposals,
         })
@@ -649,9 +909,9 @@ def run_part(
     else:
         key = _apply_cache_key(plan_path, clean_wav)
         if dry_run:
-            status = "cached" if _cache_hit(cache, stage, key, profile_sha, [edited_wav, receipt_path]) else "planned"
+            status = "cached" if _cache_hit(cache, stage, key, fingerprints[stage], [edited_wav, receipt_path]) else "planned"
             report.stages.append(StageOutcome(stage, status))
-        elif _cache_hit(cache, stage, key, profile_sha, [edited_wav, receipt_path]):
+        elif _cache_hit(cache, stage, key, fingerprints[stage], [edited_wav, receipt_path]):
             report.stages.append(StageOutcome(stage, "cached"))
             _emit(progress, stage, report.stem, "cached")
         else:
@@ -663,7 +923,7 @@ def run_part(
                 plan_path=plan_path,
                 should_cancel=should_cancel,
             )
-            _record(cache, stage, key, profile_sha)
+            _record(cache, stage, key, fingerprints[stage])
             _save_cache(cache_path, cache)
             elapsed = time.monotonic() - t0
             report.stages.append(StageOutcome(stage, "ran", elapsed))
@@ -1156,6 +1416,7 @@ def run_episode(
     manifest = assemble_mod.load_manifest(episode_yaml)
     base_dir = episode_yaml.resolve().parent
     profile_sha = _profile_sha256(profile_config_path)
+    assemble_fingerprint = config_fingerprint("assemble", config)
 
     episode_root = Path(out_dir) / episode_yaml.stem
     parts_dir = episode_root / "parts"
@@ -1201,7 +1462,7 @@ def run_episode(
             key = _assemble_cache_key(episode_yaml, edited_parts, split_parts)
             episode_cache_path = episode_root / "assemble_cache.json"
             episode_cache = _load_cache(episode_cache_path)
-            if _cache_hit(episode_cache, "assemble", key, profile_sha, []):
+            if _cache_hit(episode_cache, "assemble", key, assemble_fingerprint, []):
                 status = "cached"
         report.assemble_stage = StageOutcome("assemble", status)
         return report
@@ -1231,7 +1492,7 @@ def run_episode(
         expected.append(episode_root / episode_stem / "receipt.json")
 
     t0 = time.monotonic()
-    if _cache_hit(episode_cache, "assemble", key, profile_sha, expected):
+    if _cache_hit(episode_cache, "assemble", key, assemble_fingerprint, expected):
         report.assemble_stage = StageOutcome("assemble", "cached")
         _emit(progress, "assemble", None, "cached")
         report.episodes = []
@@ -1288,7 +1549,7 @@ def run_episode(
             # One shape either way: a caller reading `episodes` never has to
             # ask whether this project happened to carry splits.
             result = {**result, "episodes": report.episodes}
-        _record(episode_cache, "assemble", key, profile_sha)
+        _record(episode_cache, "assemble", key, assemble_fingerprint)
         _save_cache(episode_cache_path, episode_cache)
         elapsed = time.monotonic() - t0
         report.assemble_stage = StageOutcome("assemble", "ran", elapsed)
@@ -1358,6 +1619,25 @@ def write_run_report(report: RunReport, path: Path) -> Path:
         lines.append(f"- Loudness before clean: {_fmt_loudness(part.probe_before)}")
         lines.append(f"- Loudness after clean: {_fmt_loudness(part.loudness_after_clean)}")
         lines.append(f"- Seconds removed (pauses + enabled fillers): {part.seconds_removed:.2f}s")
+        if part.migrated:
+            lines.append(
+                f"- Plan migrated onto the re-rendered clean audio: {part.migrated['from'][:12]} -> "
+                f"{part.migrated['to'][:12]} ({part.migrated['items']} items, "
+                f"{part.migrated['splits']} splits kept; previous version archived as "
+                f"`editor-history/{part.migrated['archived'][:12]}.json`)"
+            )
+        if part.merge:
+            if part.merge.get("replaced_unreadable"):
+                lines.append(
+                    "- Replaced an unreadable plan.json with a fresh pause plan "
+                    f"(archived as `editor-history/{part.merge['replaced_unreadable'][:12]}.json`)"
+                )
+            else:
+                lines.append(
+                    f"- Replanned pauses into the existing plan: {part.merge['kept_items']} human items kept, "
+                    f"pauses dropped for human items: {part.merge['pauses_dropped']}, "
+                    f"proposals dropped: {part.merge['proposals_dropped']}"
+                )
         if part.joins:
             lines.append(f"- Joins: {_fmt_joins(part.joins)}")
         if part.transcript_path:
@@ -1428,3 +1708,186 @@ def datetime_now_iso() -> str:
     from datetime import datetime, timezone
 
     return datetime.now(timezone.utc).isoformat()
+
+
+# --- Part F2: rekeying an existing cache instead of re-running it -------------
+#
+# Part F2 changed what the `profile_sha256` half of a cache record holds: the
+# digest of the whole profile file became the digest of the settings that one
+# stage reads. Every record written by an older build therefore misses once --
+# and on a real episode that miss costs ~20 minutes of clean + transcribe, and
+# (before Part F1) the human's plan.json. `cache rekey` spends that miss on
+# paper instead: where the *source* half of the key still matches and the
+# stage's outputs are all on disk, the record is rewritten with the new
+# fingerprint. It never inspects or re-renders the outputs -- it only asserts
+# that the inputs are the ones the record already claimed.
+
+
+def _expected_stage_entries(
+    part_dir: Path,
+    source: Path,
+    config: AppConfig,
+    model_size: str,
+    profile_name: str,
+    cache: dict,
+) -> dict[str, tuple[str, list[Path]]]:
+    """`{stage: (cache_key, outputs)}` as `run_part` would compute them now.
+
+    Only used by `rekey_stage_caches`: `run_part` computes these one at a time,
+    interleaved with the work, and must keep doing so (a stage's key depends on
+    files the stage before it just wrote).
+    """
+    stem = Path(source).stem
+    clean_wav = part_dir / f"{stem}.clean.wav"
+    clean_receipt = part_dir / "clean_receipt.json"
+    plan_path = part_dir / "plan.json"
+    transcript_path = part_dir / "transcript.json"
+    edited_wav = part_dir / f"{stem}.edited.wav"
+    receipt_path = part_dir / "receipt.json"
+    autopilot_record = part_dir / autopilot_mod.RECORD_NAME
+
+    entries: dict[str, tuple[str, list[Path]]] = {}
+    if Path(source).is_file():
+        source_sha = audit_mod.sha256_of_file(Path(source))
+        entries["probe"] = (source_sha, [])
+        entries["clean"] = (source_sha, [clean_wav, clean_receipt])
+    if not clean_wav.is_file():
+        return entries
+    entries["plan-pauses"] = (_hash_files(clean_wav), [plan_path])
+    # A `--model medium` run records its own size; rekeying must preserve the
+    # identity of the entry on disk, not overwrite it with today's default.
+    recorded_model = (cache.get("transcribe") or {}).get("model_size") or model_size
+    entries["transcribe"] = (_transcribe_cache_key(clean_wav, recorded_model), [transcript_path])
+    if transcript_path.is_file():
+        proposals_key = _hash_files(clean_wav, transcript_path)
+        entries["plan-fillers"] = (proposals_key, [plan_path])
+        entries["plan-repeats"] = (proposals_key, [plan_path])
+        archive_digest = "missing"
+        if plan_path.is_file():
+            try:
+                current_plan = plan_mod.load_plan(plan_path)
+            except Exception:  # noqa: BLE001 - matches run_part: unreadable is not a crash
+                archive_digest = "unreadable"
+            else:
+                archive = autopilot_mod.suggestion_archive_path(part_dir, profile_name, current_plan.source.sha256)
+                if archive.is_file():
+                    archive_digest = _hash_files(archive)
+        entries["autopilot"] = (
+            hashlib.sha256(f"{proposals_key}:{profile_name}:{archive_digest}".encode()).hexdigest(),
+            [plan_path, autopilot_record],
+        )
+    if plan_path.is_file():
+        entries["audit"] = (_hash_files(plan_path, clean_wav), [])
+        entries["apply"] = (_apply_cache_key(plan_path, clean_wav), [edited_wav, receipt_path])
+    return entries
+
+
+def _rekey_one(cache: dict, stage: str, expected_key: str, outputs: list[Path],
+               fingerprint: str, legacy_profile_sha: str) -> str:
+    """Rewrite one record's profile half, or say why it was left alone.
+
+    `legacy_profile_sha` is the digest of the *whole* profile file as it is
+    right now -- what a pre-Part-F2 build recorded. A record still carrying it
+    proves the settings have not been touched since it was written, which is
+    the only thing that makes stamping today's per-stage fingerprint on it
+    honest. A record carrying anything else came from settings nobody can
+    reconstruct, so it is reported `settings-changed` and left to miss:
+    rekeying it would mark a stage cached whose output the new settings would
+    have changed (Part F review H2 -- a `pauses.target` edit followed by the
+    README's own `cache rekey` advice never took effect).
+    """
+    record = cache.get(stage)
+    if not isinstance(record, dict):
+        return "absent"
+    if record.get("profile_sha256") == fingerprint:
+        return "current"
+    if record.get("profile_sha256") != legacy_profile_sha:
+        return "settings-changed"
+    if record.get("version") != STAGE_VERSIONS[stage]:
+        return "stale-version"
+    if record.get("cache_key") != expected_key:
+        return "stale-inputs"
+    if not all(Path(path).is_file() for path in outputs):
+        return "missing-outputs"
+    record["profile_sha256"] = fingerprint
+    return "rekeyed"
+
+
+def rekey_stage_caches(
+    episode_yaml: Path,
+    config: AppConfig,
+    profile_name: str = "default",
+    model_size: str = "small",
+    out_dir: Path = Path("out"),
+    dry_run: bool = False,
+    config_path: Path | None = None,
+) -> dict:
+    """Carry an episode's stage caches onto the Part F2 fingerprints.
+
+    Returns `{"parts": [{"part": stem, "stages": {stage: outcome}}, ...],
+    "assemble": outcome, "rekeyed": n}`; `outcome` is "rekeyed", "current"
+    (already on the new fingerprint), "settings-changed" (the record was not
+    written against the profile file as it stands, so nothing here can prove
+    the stage would produce the same output), "stale-inputs"/"stale-version"/
+    "missing-outputs" (the record would have missed anyway, so it is left for
+    the run to redo) or "absent".
+
+    `config_path` must be the profile file `config` was loaded from -- without
+    it, only caches written with no profile file at all can be rekeyed.
+    """
+    episode_yaml = Path(episode_yaml)
+    legacy_profile_sha = _profile_sha256(config_path)
+    manifest = assemble_mod.load_manifest(episode_yaml)
+    base_dir = episode_yaml.resolve().parent
+    episode_root = Path(out_dir) / episode_yaml.stem
+    parts_dir = episode_root / "parts"
+
+    summary: dict = {"parts": [], "assemble": "absent", "rekeyed": 0}
+    edited_parts: list[Path] = []
+    part_dirs: list[Path] = []
+    for part in manifest.parts:
+        source = assemble_mod._resolve(part, base_dir)
+        part_dir = parts_dir / Path(source).stem
+        cache_path = part_dir / "stage_cache.json"
+        cache = _load_cache(cache_path)
+        entries = _expected_stage_entries(part_dir, source, config, model_size, profile_name, cache)
+        stages: dict[str, str] = {}
+        for stage in STAGE_ORDER:
+            expected = entries.get(stage)
+            if expected is None:
+                stages[stage] = "absent" if stage not in cache else "missing-outputs"
+                continue
+            outcome = _rekey_one(cache, stage, expected[0], expected[1],
+                                 config_fingerprint(stage, config), legacy_profile_sha)
+            stages[stage] = outcome
+            summary["rekeyed"] += outcome == "rekeyed"
+        if not dry_run and any(outcome == "rekeyed" for outcome in stages.values()):
+            _save_cache(cache_path, cache)
+        summary["parts"].append({"part": Path(source).stem, "stages": stages})
+        part_dirs.append(part_dir)
+        edited_parts.append(part_dir / f"{Path(source).stem}.edited.wav")
+
+    episode_cache_path = episode_root / "assemble_cache.json"
+    episode_cache = _load_cache(episode_cache_path)
+    if isinstance(episode_cache.get("assemble"), dict):
+        if all(path.is_file() for path in edited_parts):
+            split_parts = [read_part_splits(directory, wav, config)
+                           for directory, wav in zip(part_dirs, edited_parts)]
+            key = _assemble_cache_key(episode_yaml, edited_parts, split_parts)
+            expected_outputs: list[Path] = []
+            try:
+                for episode in episode_ranges(manifest, split_parts):
+                    stem = f"ep{episode.episode:02d}"
+                    expected_outputs.append(episode_root / stem / f"{stem}.mp3")
+                    expected_outputs.append(episode_root / stem / "receipt.json")
+            except Exception:  # noqa: BLE001 - an unrenderable split set is not rekeyable
+                expected_outputs = [episode_root]
+            outcome = _rekey_one(episode_cache, "assemble", key, expected_outputs,
+                                 config_fingerprint("assemble", config), legacy_profile_sha)
+        else:
+            outcome = "missing-outputs"
+        summary["assemble"] = outcome
+        summary["rekeyed"] += outcome == "rekeyed"
+        if not dry_run and outcome == "rekeyed":
+            _save_cache(episode_cache_path, episode_cache)
+    return summary

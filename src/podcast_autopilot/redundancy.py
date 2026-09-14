@@ -167,17 +167,16 @@ def merge_repeat_items(
         match = _find_matching_repeat(c, existing_repeats, matched_ids)
         if match is not None:
             matched_ids.add(match.id)
-            kept.append(
-                PlanItem(
-                    id=match.id,
-                    kind=match.kind,
-                    start=c["start"],
-                    end=c["end"],
-                    reason=f"repeat:{c['similarity']:.2f}",
-                    enabled=match.enabled,
-                    confidence=float(c["similarity"]),
-                )
-            )
+            # `model_copy`, never a fresh `PlanItem`: see
+            # `transcribe.merge_filler_items` -- rebuilding drops `mode`,
+            # `gain_db`, the fade fields, `splice` and `provenance`, so a
+            # muted repeat came back as a real removal (Part F review H3).
+            kept.append(match.model_copy(update={
+                "start": c["start"],
+                "end": c["end"],
+                "reason": f"repeat:{c['similarity']:.2f}",
+                "confidence": float(c["similarity"]),
+            }))
         else:
             unmatched.append(c)
 

@@ -27,13 +27,16 @@ from ..config import AISuggestConfigError, AutopilotConfigError, SpliceConfigErr
 from ..ffmpeg import run_ffmpeg
 from ..plan import (
     EditPlan,
+    MigrationError,
     PlanItem,
     RenderSettings,
     SplitPoint,
+    migrate_plan,
     plan_document,
     save_plan_with_history,
     strip_optional_item_fields,
 )
+from ..run import source_info_for
 from ..transcribe import load_transcript
 from .edit_guard import exclusive_edit
 from .jobs import EpisodeBusyError, EpisodeDeletingError, RenderBusyError
@@ -143,6 +146,22 @@ class EditorialRequest(BaseModel):
 
 class ExportRequest(BaseModel):
     revision: str
+
+
+class MigrateRequest(BaseModel):
+    """Which saved plan to carry onto the current clean WAV (Part F3).
+
+    `revision` is optional because migration is a repair for a part whose plan
+    and audio have already drifted apart, and a caller reaching for it may
+    never have been able to open the plan in the editor. When it *is* sent it
+    is enforced like every other write: a mismatch is a 409 and nothing is
+    written, so `{"from_revision": <something older>}` can no longer quietly
+    replace a save the caller has not seen (Part F review M4).
+    """
+
+    from_revision: str | None = None
+    revision: str | None = None
+    profile: str = "default"
 
 
 class DeclinedRequest(BaseModel):
@@ -487,6 +506,61 @@ def save_editor(episode_id: str, part_id: str, body: Draft, request: Request):
     plan = _candidate(path, audio, body, episode=_manifest_episode(request, episode_id))
     data, revision = _write_plan(path, body.revision, plan)
     return {"plan": data, "revision": revision}
+
+
+@router.post("/migrate")
+@exclusive_edit
+def migrate_editor(episode_id: str, part_id: str, body: MigrateRequest, request: Request):
+    """Carry a saved plan onto this part's current clean WAV (Part F3).
+
+    The HTTP twin of `python -m podcast_autopilot plan migrate`. Re-running
+    `clean` can produce a byte-different WAV of the same programme, which
+    strands every plan made against the old render; this updates the plan's
+    `source` in place, keeping every item and split and stamping each item
+    with `provenance: migrated_from:<old digest>`. `from_revision` names an
+    `editor-history/` version to migrate (the fix for a plan that was already
+    replaced); omit it to migrate the plan currently on disk.
+
+    The plan being replaced is archived like any other save, and a plan whose
+    duration does not match the audio is a 422 -- never a silent reinterpretation
+    of every timestamp in it.
+    """
+    path, audio = _paths(request, episode_id, part_id)
+    current, revision = _read(path)
+    if body.revision is not None and body.revision != revision:
+        raise HTTPException(409, "The plan changed in another session. Reload before migrating; nothing was saved.")
+    source_plan = current
+    if body.from_revision is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", body.from_revision):
+            raise HTTPException(422, "from_revision must be a 64-character lowercase hex digest")
+        source_plan = _history_plan(path.parent / "editor-history" / f"{body.from_revision}.json",
+                                    body.from_revision)
+    _require_valid_profile_name(body.profile)
+    config = _profile_config(request, body.profile)
+    try:
+        new_source = source_info_for(audio, config)
+    except Exception:  # noqa: BLE001 - an unreadable WAV is not a migration the server can do
+        raise HTTPException(422, "Could not read the cleaned audio for this part") from None
+    # Already on this digest and no version being restored: writing would stamp
+    # `provenance` on every item and invalidate audit/apply/assemble for a plan
+    # that did not change (Part F review L5).
+    if body.from_revision is None and source_plan.source.sha256 == new_source.sha256:
+        return {"plan": plan_document(current), "revision": revision,
+                "migrated_from": None, "archived": None, "no_op": True}
+    try:
+        migrated = migrate_plan(source_plan, new_source, audio)
+    except MigrationError as exc:
+        raise HTTPException(422, str(exc)) from None
+    data, new_revision = _write_plan(path, revision, migrated)
+    evidence = autopilot_mod.migrate_ai_evidence(
+        path.parent, body.profile, source_plan.source.sha256, new_source.sha256)
+    return {
+        "plan": data,
+        "revision": new_revision,
+        "migrated_from": source_plan.source.sha256,
+        "archived": revision,
+        "evidence": evidence,
+    }
 
 
 @router.post("/autopilot")

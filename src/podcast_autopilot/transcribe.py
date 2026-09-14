@@ -497,16 +497,17 @@ def merge_filler_items(
             cand_word = c.get("word", "")
             cand_prob = c.get("probability", 1.0)
             reason = f"filler:{cand_word} p={cand_prob:.2f}" if cand_word else (match.reason or "filler")
-            updated = PlanItem(
-                id=match.id,
-                kind=match.kind,
-                start=c["start"],
-                end=c["end"],
-                reason=reason,
-                enabled=match.enabled,
-                confidence=float(cand_prob) if cand_word else match.confidence,
-            )
-            kept.append(updated)
+            # `model_copy`, never a fresh `PlanItem`: rebuilding the item drops
+            # every per-item override a human set on it -- `mode` ("mute" keeps
+            # the span in the output), `gain_db`, the fade fields, `splice` and
+            # `provenance`. Re-running plan-fillers after a replan silently
+            # turned a muted filler back into a real removal (Part F review H3).
+            kept.append(match.model_copy(update={
+                "start": c["start"],
+                "end": c["end"],
+                "reason": reason,
+                "confidence": float(cand_prob) if cand_word else match.confidence,
+            }))
         else:
             unmatched.append(c)
 

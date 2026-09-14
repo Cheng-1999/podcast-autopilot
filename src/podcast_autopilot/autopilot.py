@@ -189,6 +189,175 @@ def load_archived_suggestions(part_dir: Path, profile: str, source_sha256: str) 
     return [s for s in suggestions if isinstance(s, dict)] if isinstance(suggestions, list) else []
 
 
+# --- migrating the AI evidence a plan migration would otherwise orphan ------
+#
+# Part F review M3. `input_fingerprint` is (source digest, profile, transcript
+# bytes), so migrating a plan onto a re-rendered clean WAV renames every
+# archive the plan's AI candidates came from: the Review queue, the Queue tab's
+# consensus and reviewer votes, and the editorial summary all go blank while
+# the `ai-*` items stay in the plan. The evidence still describes the same
+# programme, so it is carried to the new fingerprint the same way the plan is.
+
+
+def _archive_for_source(directory: Path, profile: str, source_sha256: str) -> Path | None:
+    """The newest archive in `directory` written against `source_sha256`.
+
+    Preferred over recomputing the old fingerprint, because the transcript may
+    have been regenerated too (EP5: it was) and its old bytes are gone -- but
+    every archive records the `source_hash` it was made for, which is enough to
+    name the family without them.
+    """
+    if not directory.is_dir() or directory.is_symlink():
+        return None
+    best: tuple[tuple[str, int], Path] | None = None
+    for path in sorted(directory.glob("*.json")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict) or record.get("source_hash") != source_sha256:
+            continue
+        provenance = record.get("provenance")
+        provenance = provenance if isinstance(provenance, dict) else {}
+        if provenance.get("profile") not in (None, profile):
+            continue
+        key = (str(provenance.get("completed_at") or provenance.get("started_at") or ""),
+               path.stat().st_mtime_ns)
+        if best is None or key > best[0]:
+            best = (key, path)
+    return None if best is None else best[1]
+
+
+def archived_source_hashes(part_dir: Path) -> set[str]:
+    """Every `source_hash` the AI archives under `part_dir` were written for."""
+    found: set[str] = set()
+    for folder in ("ai-suggestions", "editorial"):
+        directory = Path(part_dir) / folder
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        for path in directory.glob("*.json"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            digest = record.get("source_hash") if isinstance(record, dict) else None
+            if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+                found.add(digest)
+    return found
+
+
+def resolve_archived_source(part_dir: Path, prefix: str) -> str:
+    """The one archived `source_hash` starting with `prefix`.
+
+    `provenance: migrated_from:<first 12 hex>` is all a migrated plan records
+    of the digest it came from, so repairing its evidence after the fact means
+    turning those 12 characters back into the 64 an archive is keyed on.
+    """
+    wanted = str(prefix).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8,64}", wanted):
+        raise ValueError(f"{prefix!r} is not a source digest: give at least 8 hex characters")
+    matches = sorted(digest for digest in archived_source_hashes(part_dir) if digest.startswith(wanted))
+    if not matches:
+        raise ValueError(f"no AI archive under {part_dir} was written for a source starting with {wanted!r}")
+    if len(matches) > 1:
+        raise ValueError(f"{wanted!r} matches {len(matches)} archived sources "
+                         f"({', '.join(digest[:12] for digest in matches)}); use a longer prefix")
+    return matches[0]
+
+
+def plan_migrated_from(plan: EditPlan) -> list[str]:
+    """The distinct `migrated_from:` digests stamped on a plan's items."""
+    found: set[str] = set()
+    for item in plan.items:
+        stamp = getattr(item, "provenance", None)
+        if isinstance(stamp, str) and stamp.startswith("migrated_from:"):
+            found.add(stamp.split(":", 1)[1].strip().lower())
+    return sorted(found)
+
+
+def _migrate_one_archive(directory: Path, profile: str, old_sha: str, new_sha: str,
+                         new_fingerprint: str, required_key: str, dry_run: bool) -> dict:
+    """Copy one archive family onto `new_fingerprint`. Never overwrites."""
+    target = directory / f"{new_fingerprint}.json"
+    if target.is_file():
+        return {"status": "already-present", "target": target.name}
+    source = _archive_for_source(directory, profile, old_sha)
+    if source is None:
+        return {"status": "nothing-to-migrate"}
+    try:
+        record = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "unreadable", "from": source.name}
+    if not isinstance(record, dict) or not isinstance(record.get(required_key), list):
+        return {"status": "not-a-run", "from": source.name}
+
+    provenance = dict(record.get("provenance") or {})
+    provenance["input_fingerprint"] = new_fingerprint
+    provenance["migrated_from"] = {
+        "input_fingerprint": source.stem,
+        "source_hash": old_sha,
+    }
+    migrated = {**record, "source_hash": new_sha, "provenance": provenance}
+    copied_runs = sorted(path.name for path in (directory / "runs" / source.stem).glob("*.json")) \
+        if (directory / "runs" / source.stem).is_dir() else []
+    if dry_run:
+        return {"status": "would-migrate", "from": source.name, "target": target.name,
+                required_key: len(record[required_key]), "runs": copied_runs}
+
+    # The old runs keep their ids: they are the sha256 of bytes that are not
+    # changing, so `suggestion_runs.read_run` still verifies them. The migrated
+    # latest is published through `save_result`, which gives *it* a fresh id
+    # for its own (different) bytes.
+    from .server.suggestion_runs import save_result  # local: pulls in the server package
+
+    new_runs = directory / "runs" / new_fingerprint
+    new_runs.mkdir(parents=True, exist_ok=True)
+    for name in copied_runs:
+        destination = new_runs / name
+        if not destination.exists():
+            destination.write_bytes((directory / "runs" / source.stem / name).read_bytes())
+    save_result(target, migrated, required_key)
+    return {"status": "migrated", "from": source.name, "target": target.name,
+            required_key: len(record[required_key]), "runs": len(copied_runs)}
+
+
+def migrate_ai_evidence(part_dir: Path, profile: str, old_source_sha256: str,
+                        new_source_sha256: str, dry_run: bool = False) -> dict:
+    """Carry a part's AI suggestion and editorial archives onto the new digest.
+
+    Called by every path that migrates a plan (`run`, the CLI and the editor
+    endpoint). Safe to call when there is nothing to do: a missing transcript,
+    a missing archive, or an archive already present under the new fingerprint
+    all report a status and write nothing. It never deletes the old family --
+    the old archives stay exactly where they are, and stay readable.
+    """
+    from .ai_editorial import RUN_KEY as EDITORIAL_RUN_KEY
+
+    part_dir = Path(part_dir)
+    if old_source_sha256 == new_source_sha256:
+        return {"status": "no-op"}
+    if not (part_dir / "transcript.json").is_file():
+        # `input_fingerprint` cannot be computed without it, and a part with no
+        # transcript has no AI evidence to lose.
+        return {"status": "no-transcript"}
+    try:
+        fingerprint = input_fingerprint(part_dir, profile, new_source_sha256)
+    except OSError:
+        return {"status": "no-transcript"}
+    return {
+        "status": "checked",
+        "fingerprint": fingerprint,
+        "suggestions": _migrate_one_archive(part_dir / "ai-suggestions", profile, old_source_sha256,
+                                            new_source_sha256, fingerprint, "suggestions", dry_run),
+        "editorial": _migrate_one_archive(part_dir / "editorial", profile, old_source_sha256,
+                                          new_source_sha256, fingerprint, EDITORIAL_RUN_KEY, dry_run),
+    }
+
+
 def _ai_index(item_id: str) -> int:
     match = _AI_ITEM_ID.fullmatch(item_id)
     return int(match.group(1)) if match else 0

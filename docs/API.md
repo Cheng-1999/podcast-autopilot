@@ -39,6 +39,7 @@ When `web/dist` exists, all other non-API routes serve static assets with an SPA
   - [`POST /api/episodes/{id}/parts/{part}/editor/autopilot`](#post-apiepisodesidpartsparteditorautopilot)
   - [`GET /api/episodes/{id}/parts/{part}/editor/autopilot`](#get-apiepisodesidpartsparteditorautopilot)
   - [`PATCH /api/episodes/{id}/parts/{part}/editor/autopilot/declined`](#patch-apiepisodesidpartsparteditorautopilotdeclined)
+  - [`POST /api/episodes/{id}/parts/{part}/editor/migrate`](#post-apiepisodesidpartsparteditormigrate)
   - [`POST /api/episodes/{id}/parts/{part}/editor/joins`](#post-apiepisodesidpartsparteditorjoins)
   - [`POST /api/episodes/{id}/parts/{part}/editor/preview`](#post-apiepisodesidpartsparteditorpreview)
   - [`POST /api/episodes/{id}/parts/{part}/editor/export`](#post-apiepisodesidpartsparteditorexport)
@@ -1534,6 +1535,69 @@ whose history cannot be read is served without it rather than refused.
 - `409 Conflict`: `revision` is stale, or the archive belongs to different source audio.
 - `422 Unprocessable Entity`: the archive is larger than 4 MB, unreadable, or fails its integrity check
   (its content does not hash to the name it is stored under).
+
+---
+
+### `POST /api/episodes/{id}/parts/{part}/editor/migrate`
+
+Carries a saved plan onto this part's **current** `*.clean.wav` (Part F3). Re-running `clean` after the
+voice chain changes can produce a byte-different WAV of the same programme; every plan made against the
+old render then names a digest that no longer exists, and `audit_plan` refuses it. This updates the plan's
+`source` (path + digest) in place, keeps every item and split exactly where it is, and stamps each item
+with `provenance: "migrated_from:<first 12 hex of the old digest>"`. The plan being replaced is archived
+to `editor-history/` like any other save. Takes the episode edit lock.
+
+#### Request
+
+```json
+{ "from_revision": "<64-hex editor-history revision>", "revision": "<64-hex current plan revision>",
+  "profile": "default" }
+```
+
+All three fields are optional. Omit `from_revision` to migrate the plan currently on `plan.json` (the
+usual repair), or name an archived revision to migrate a version that was already replaced. `revision`
+is the optimistic-concurrency guard every other editor write requires: it is optional here because a
+caller reaching for migration may never have been able to open the plan, but when you send it, a
+mismatch is a `409` and nothing is written — send it whenever you have it.
+
+Migration also carries this part's **AI evidence** onto the new fingerprint. `ai-suggestions/<fp>.json`,
+`editorial/<fp>.json` and their `runs/` directories are named after
+`sha256(source digest + profile + transcript bytes)`, so changing the source digest would otherwise
+orphan every reviewed suggestion, consensus vote and editorial summary the plan's `ai-*` items came
+from. The newest archive whose recorded `source_hash` is the digest being left behind is copied to the
+new name, with `provenance.migrated_from` naming the old fingerprint and digest; the old archives are
+never deleted, and an archive already present under the new fingerprint is never overwritten.
+
+Nothing is written when there is nothing to do: without `from_revision`, a plan whose `source.sha256`
+already matches the audio returns `"no_op": true` and leaves `plan.json` byte-for-byte alone (stamping
+`provenance` on every item would invalidate `audit`, `apply` and `assemble` for no change).
+
+The CLI equivalent is
+`python -m podcast_autopilot plan migrate <episode.yaml> [--part P] [--from REV] [--revision REV]`,
+which accepts a unique prefix (at least 8 hex characters) of `--from` as well as the whole digest.
+
+#### Response (200 OK)
+
+```json
+{ "plan": { /* the migrated plan document */ }, "revision": "<new plan revision>",
+  "migrated_from": "<the source digest the plan used to claim>",
+  "archived": "<revision of the plan this replaced>",
+  "evidence": { "status": "checked", "fingerprint": "<new AI fingerprint>",
+                "suggestions": { "status": "migrated", "from": "<old archive>", "suggestions": 40, "runs": 1 },
+                "editorial":   { "status": "migrated", "from": "<old archive>", "marks": 137, "runs": 1 } } }
+```
+
+`evidence.*.status` is one of `migrated`, `already-present` (the new fingerprint already had an
+archive), `nothing-to-migrate` (no archive recorded the old digest), `unreadable`/`not-a-run` (the
+archive is damaged), or — at the top level — `no-transcript` / `no-op`.
+
+#### Error responses
+- `404 Not Found`: no such part, or no such archived version.
+- `409 Conflict`: the episode is busy (a render or another edit holds the lock), or `revision` is not the
+  digest of the plan on disk.
+- `422 Unprocessable Entity`: `from_revision` is not a 64-character hex digest; the archive fails its
+  integrity check; the cleaned audio cannot be read; or the audio's duration differs from the plan's by
+  more than 1 ms — that is a different recording, not a re-render, and nothing is written.
 
 ---
 

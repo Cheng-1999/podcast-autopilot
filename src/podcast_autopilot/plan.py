@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -86,6 +87,13 @@ class PlanItem(BaseModel):
     # Stripped when it still holds the default, so a plan written before mute
     # mode existed survives a load-and-save byte-identically.
     mode: str = DEFAULT_ITEM_MODE
+    # Where this item came from when it did not come from the audio it now
+    # points at: `migrated_from:<12 hex>` names the source digest it was
+    # planned against before `migrate_plan` carried it onto a re-rendered
+    # clean WAV (Part F3). Free-form and advisory -- nothing renders from it;
+    # it exists so a human reading plan.json can see which decisions predate
+    # the current audio. Stripped when None, like every optional field above.
+    provenance: str | None = None
 
 
 class RenderSettings(BaseModel):
@@ -151,7 +159,7 @@ def load_plan(path: Path) -> EditPlan:
     return EditPlan.model_validate(data)
 
 
-OPTIONAL_ITEM_FIELDS = ("gain_db", "fade_in_s", "fade_out_s", "confidence", "splice")
+OPTIONAL_ITEM_FIELDS = ("gain_db", "fade_in_s", "fade_out_s", "confidence", "splice", "provenance")
 # Item fields written only when they differ from their default, for the same
 # byte-identity reason as OPTIONAL_ITEM_FIELDS: a plan saved before the field
 # existed must round-trip unchanged.
@@ -204,13 +212,29 @@ def plan_document(plan: EditPlan) -> dict:
     return data
 
 
+def _refuse_to_drop_protections(path: Path, plan: EditPlan) -> None:
+    """Every enabled `protect` on disk must still exist in `plan`.
+
+    Disabling one is a decision the editor offers; *deleting* one is how a
+    stale plan silently unprotects audio somebody marked. Shared by the two
+    write paths, because `save_plan_with_history` -- the one the editor, the
+    autopilot and every migration use -- was missing the check (Part F review
+    M4), so restoring an older version could drop a protection with no word.
+    """
+    if not Path(path).is_file():
+        return
+    try:
+        previous = load_plan(path)
+    except (OSError, ValueError):
+        return  # An unparseable plan asserts no protections.
+    protected_ids = {item.id for item in previous.items if item.kind == "protect" and item.enabled}
+    if not protected_ids.issubset({item.id for item in plan.items if item.kind == "protect"}):
+        raise ValueError("Refusing to discard protected regions; review or disable them in the editor first")
+
+
 def save_plan(plan: EditPlan, path: Path) -> None:
     path = Path(path)
-    if path.is_file():
-        previous = load_plan(path)
-        protected_ids = {item.id for item in previous.items if item.kind == "protect" and item.enabled}
-        if not protected_ids.issubset({item.id for item in plan.items if item.kind == "protect"}):
-            raise ValueError("Refusing to discard protected regions; review or disable them in the editor first")
+    _refuse_to_drop_protections(path, plan)
     Path(path).write_text(json.dumps(plan_document(plan), indent=2), encoding="utf-8")
 
 
@@ -229,6 +253,7 @@ def save_plan_with_history(path: Path, previous_revision: str, plan: EditPlan) -
     path = Path(path)
     if not _REVISION.fullmatch(previous_revision or ""):
         raise ValueError("previous_revision must be a 64-character lowercase hex digest of the plan being replaced")
+    _refuse_to_drop_protections(path, plan)
     raw = json.dumps(plan_document(plan), indent=2).encode("utf-8")
     history = path.parent / "editor-history"
     if history.is_symlink():
@@ -498,3 +523,303 @@ def is_mute(item: PlanItem) -> bool:
 def removes_time(item: PlanItem) -> bool:
     """True when an enabled `item` shortens the output (a real removal)."""
     return item.kind in ("cut", "filler", "repeat") and not is_mute(item)
+
+
+# --- Part F: replanning without discarding human decisions ---------------------
+#
+# `plan-pauses` is the only stage that *rebuilds* plan.json from scratch. Before
+# Part F it overwrote the file, so a profile edit that changed the cached
+# fingerprint silently deleted every manual cut, every accepted AI candidate and
+# every split a human had saved. The two functions below are the fix, written as
+# pure functions so `run.py`, the CLI and the editor all replan the same way:
+#
+#   merge_replan  -- regenerate the pause cuts, keep everything else.
+#   migrate_plan  -- carry a whole plan onto a re-rendered clean WAV.
+
+# What the pause planner itself emits (`pauses.build_pause_plan`): `cut-NNNN`
+# with a `pause <x>s -> <y>s` reason, plus the identity keep it falls back to
+# when no pause was long enough to cut. Everything else in a plan came from a
+# human, a detector or the AI queue and is never regenerated.
+PAUSE_REASON_PREFIX = "pause "
+_PAUSE_ITEM_ID = re.compile(r"cut-\d{4}(?:-b\d*)?")
+IDENTITY_KEEP_ID = "keep-0001"
+IDENTITY_KEEP_REASON = "no cuts found"
+# `migrate_plan` refuses anything above this; a clean render of the same source
+# lands on the same duration to well under a millisecond.
+MIGRATION_DURATION_TOLERANCE_S = 0.001
+
+
+class MergeError(ValueError):
+    """`merge_replan` was handed two plans that do not describe the same audio."""
+
+
+class MigrationError(RuntimeError):
+    """A plan cannot be carried onto this audio without a human looking at it."""
+
+
+def is_pause_item(item: PlanItem) -> bool:
+    """True for a cut this repo's pause planner produced (and may regenerate)."""
+    return (
+        item.kind == "cut"
+        and _PAUSE_ITEM_ID.fullmatch(item.id) is not None
+        and item.reason.startswith(PAUSE_REASON_PREFIX)
+    )
+
+
+def is_pause_planner_item(item: PlanItem) -> bool:
+    """`is_pause_item`, plus the identity keep a pause-free plan falls back to."""
+    if is_pause_item(item):
+        return True
+    return item.kind == "keep" and item.id == IDENTITY_KEEP_ID and item.reason == IDENTITY_KEEP_REASON
+
+
+@dataclass
+class MergeResult:
+    """What `merge_replan` produced and what it had to throw away.
+
+    `plan` is the merged plan; it has *not* been audited (`audit_plan` is the
+    one gate, and the caller owns the decision to keep the old file when the
+    audit fails). `dropped_pauses` names fresh pause cuts discarded because
+    they collided with a decision a human made, `dropped_proposals` the
+    filler/repeat annotations left with no keep span to live in, and `notes`
+    says why for each of them, one line apiece.
+    """
+
+    plan: EditPlan
+    kept: list[str] = field(default_factory=list)
+    dropped_pauses: list[str] = field(default_factory=list)
+    dropped_proposals: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def _conflicting_item(pause: PlanItem, retained: list[PlanItem]) -> PlanItem | None:
+    """The retained item a fresh pause cut may not be laid on top of.
+
+    A retained `cut`/`fade` shares the keep/cut/fade partition with the pause
+    cut, so any overlap at all is an audit error -- enabled or not. A retained
+    `protect` region marks audio a human said must survive. A retained `mute`
+    keeps its span *in* the output, which a cut through it would contradict.
+
+    A retained `keep` shares the same partition but is *not* a decision about
+    this span: it is the leftover of a carve, so `_carve_retained_keeps` trims
+    it around the pause cut instead of discarding the cut.
+    """
+    for item in retained:
+        if not _overlaps(item, pause.start, pause.end):
+            continue
+        if item.kind in ("cut", "fade"):
+            return item
+        if item.kind == "protect" and item.enabled:
+            return item
+        if is_mute(item) and item.enabled:
+            return item
+    return None
+
+
+def _conflicting_split(pause: PlanItem, splits: Sequence[SplitPoint]) -> SplitPoint | None:
+    """The split boundary a fresh pause cut would swallow (`audit.split_errors`)."""
+    for split in splits:
+        at = float(split.at)
+        if pause.start <= at < pause.end:
+            return split
+    return None
+
+
+def _carve_retained_keeps(
+    retained: list[PlanItem], start: float, end: float, taken: set[str]
+) -> list[PlanItem]:
+    """Trim the retained `keep` items a fresh pause cut lies across.
+
+    Part F review H1. A human who draws a cut through the identity keep of a
+    pause-free plan leaves `keep-0001-a` / `keep-0001-b` behind (see
+    `absorb_for_cut`), and neither id is one the pause planner regenerates --
+    so both are *retained* by the merge. They still share the keep/cut/fade
+    partition `audit_plan` requires to be non-overlapping, so a fresh pause cut
+    laid on top of one produced an unpublishable plan and, from then on, a run
+    that failed every time. Carving the keep is the outcome that keeps the
+    pause cut *and* the human's carve; `_conflicting_item` still discards a
+    pause cut that collides with a real decision (a cut, fade, protect, mute).
+
+    `taken` is updated in place so the ids handed out here cannot collide with
+    an id already in the merged plan.
+    """
+    result: list[PlanItem] = []
+    for item in retained:
+        if item.kind != "keep" or item.end <= start or item.start >= end:
+            result.append(item)
+            continue
+        taken.discard(item.id)
+        for piece in _carve_one(item, start, end):
+            if piece.id in taken:
+                piece = piece.model_copy(update={"id": _free_remnant_id(item.id, taken)})
+            taken.add(piece.id)
+            result.append(piece)
+    return result
+
+
+def _predicted_duration(items: Sequence[PlanItem], duration: float, crossfade_s: float = 0.02) -> float:
+    """The pause planner's own estimate, over whatever items a merge produced."""
+    removed = [it for it in items if it.enabled and removes_time(it)]
+    predicted = duration - sum(it.end - it.start for it in removed) - crossfade_s * len(removed)
+    return max(0.0, predicted)
+
+
+def merge_replan(previous: EditPlan, fresh_pauses: EditPlan) -> MergeResult:
+    """Replace `previous`'s pause cuts with `fresh_pauses`', keep the rest.
+
+    Part F1. The pause planner is allowed to change its mind about silence --
+    that is the whole point of re-running it after `pauses.target` changes --
+    but it knows nothing about the manual cuts, accepted AI candidates,
+    enabled/disabled proposals, protected regions, per-item gain/fade/splice/
+    mode overrides, splits and render settings a human put in the same file.
+    So: every pause-planner item is dropped and re-taken from `fresh_pauses`,
+    and *everything else* is carried over untouched.
+
+    Conflicts are resolved in favour of the human, never the planner:
+
+    - a fresh pause cut overlapping a retained cut/fade/enabled protect/enabled
+      mute, or containing a retained split's boundary, is discarded and named
+      in `dropped_pauses`;
+    - a retained filler/repeat proposal that the new pause cuts left outside
+      every keep span is discarded and named in `dropped_proposals` (it points
+      at audio the new plan removes, which `audit_plan` rejects).
+
+    Both plans must describe the same audio: a source digest mismatch is a
+    `MergeError` pointing at `migrate_plan`, because merging across a
+    re-rendered WAV would quietly reinterpret every timestamp.
+
+    The returned plan is deliberately *not* audited here -- the caller runs
+    `audit_plan` before writing, so a merge that cannot be published leaves the
+    plan already on disk untouched.
+    """
+    if previous.source.sha256 != fresh_pauses.source.sha256:
+        raise MergeError(
+            f"cannot merge a replan across a different source: plan has {previous.source.sha256[:12]}, "
+            f"the fresh pause plan has {fresh_pauses.source.sha256[:12]}; migrate the plan first"
+        )
+
+    retained = [item.model_copy(deep=True) for item in previous.items if not is_pause_planner_item(item)]
+    splits = [split.model_copy(deep=True) for split in previous.splits]
+    taken = {item.id for item in retained}
+
+    fresh: list[PlanItem] = []
+    dropped_pauses: list[str] = []
+    notes: list[str] = []
+    for item in fresh_pauses.items:
+        if not is_pause_item(item):
+            continue
+        clash = _conflicting_item(item, retained)
+        if clash is not None:
+            dropped_pauses.append(item.id)
+            notes.append(f"pause {item.id} dropped: overlaps {clash.kind} {clash.id}")
+            continue
+        split = _conflicting_split(item, splits)
+        if split is not None:
+            dropped_pauses.append(item.id)
+            notes.append(f"pause {item.id} dropped: contains split {split.id}")
+            continue
+        copy = item.model_copy(deep=True)
+        if copy.id in taken:
+            # `-b<n>`, not `-r<n>`: the renamed cut must still match
+            # `is_pause_item`, or the next replan would treat it as a human
+            # decision and keep it forever alongside its own replacement
+            # (Part F review L2).
+            copy = copy.model_copy(update={"id": _free_remnant_id(copy.id, taken)})
+        taken.add(copy.id)
+        fresh.append(copy)
+        # H1: this cut now owns its span in the keep/cut/fade partition.
+        retained = _carve_retained_keeps(retained, copy.start, copy.end, taken)
+
+    items = sorted([*fresh, *retained], key=lambda it: it.start)
+    if not items:
+        # Neither a pause worth cutting nor a human decision: the plan still
+        # needs something for apply.py to render, so fall back to whatever the
+        # fresh pause plan used (its identity keep).
+        items = [item.model_copy(deep=True) for item in fresh_pauses.items]
+
+    # Render settings are the human's (`crossfade_ms`, `crossfade_curve`,
+    # `sample_rate` are editor fields), except the two delivery numbers the
+    # pause planner *derives* from the profile: keeping yesterday's
+    # `loudness_target_i` after a preset change would leave the plan quoting a
+    # target nothing renders to (Part F review L1).
+    render = previous.render.model_copy(update={
+        "loudness_target_i": fresh_pauses.render.loudness_target_i,
+        "loudness_target_tp": fresh_pauses.render.loudness_target_tp,
+    })
+    merged = previous.model_copy(update={
+        "source": fresh_pauses.source.model_copy(deep=True),
+        "profile": fresh_pauses.profile.model_copy(deep=True),
+        "items": items,
+        "splits": splits,
+        "render": render,
+    })
+
+    # A proposal whose audio a new pause cut just removed has nowhere to live
+    # (`audit_plan`: "not inside any keep span"). Dropping the annotation is
+    # the only outcome that keeps the merged plan valid, so name it out loud.
+    from .audit import _effective_keep_spans  # local: audit imports this module
+
+    keep_spans = _effective_keep_spans(merged)
+    dropped_proposals: list[str] = []
+    surviving: list[PlanItem] = []
+    for item in merged.items:
+        if item.kind in ("filler", "repeat") and not any(
+            ks <= item.start and item.end <= ke for ks, ke in keep_spans
+        ):
+            dropped_proposals.append(item.id)
+            notes.append(f"{item.kind} {item.id} dropped: no keep span left around it")
+            continue
+        surviving.append(item)
+    merged.items = surviving
+    merged.predicted_duration = _predicted_duration(merged.items, merged.source.duration)
+
+    return MergeResult(
+        plan=merged,
+        kept=[item.id for item in retained],
+        dropped_pauses=dropped_pauses,
+        dropped_proposals=dropped_proposals,
+        notes=notes,
+    )
+
+
+def migrate_plan(previous: EditPlan, new_source: SourceInfo, audio_path: Path) -> EditPlan:
+    """Carry a whole plan onto a re-rendered clean WAV of the same recording.
+
+    Part F3. `clean` is not guaranteed bit-reproducible across ffmpeg builds
+    and filter changes, so re-running it can produce a WAV with a different
+    digest and the same content. Every timestamp in the plan is still correct
+    -- it is the same programme, second for second -- so the plan is *migrated*
+    (source digest and path updated, every item and split kept, each item
+    stamped with `provenance: migrated_from:<old digest>`) rather than rebuilt
+    from silence detection.
+
+    The one thing that would make those timestamps lies is a different length,
+    so a duration difference above `MIGRATION_DURATION_TOLERANCE_S` raises
+    `MigrationError` and the human decides. The migrated plan must also pass
+    `audit_plan` against `audio_path` (which re-checks the digest it now
+    claims), or it is refused for the same reason.
+    """
+    difference = abs(float(previous.source.duration) - float(new_source.duration))
+    if not math.isfinite(difference) or difference > MIGRATION_DURATION_TOLERANCE_S:
+        raise MigrationError(
+            f"cannot migrate: the plan was made against {previous.source.duration:.6f}s of audio and "
+            f"{Path(audio_path).name} is {new_source.duration:.6f}s "
+            f"(differs by {difference:.6f}s, limit {MIGRATION_DURATION_TOLERANCE_S:g}s); "
+            "re-plan by hand, or restore the audio this plan was made against"
+        )
+    stamp = f"migrated_from:{previous.source.sha256[:12]}"
+    items = [item.model_copy(deep=True, update={"provenance": stamp}) for item in previous.items]
+    migrated = previous.model_copy(update={
+        "source": new_source.model_copy(deep=True),
+        "items": items,
+        "splits": [split.model_copy(deep=True) for split in previous.splits],
+    })
+
+    from .audit import audit_plan  # local: audit imports this module
+
+    result = audit_plan(migrated, Path(audio_path))
+    if not result.ok:
+        raise MigrationError(
+            f"migrated plan failed audit against {Path(audio_path).name}: {'; '.join(result.errors)}"
+        )
+    return migrated

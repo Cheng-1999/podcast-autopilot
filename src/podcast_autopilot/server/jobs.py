@@ -861,8 +861,11 @@ def _record_export_cache(job: Job, plan_path: Path, clean_wav: Path) -> None:
         cache = run_mod._load_cache(cache_path)
         run_mod._record(
             cache, "apply",
-            run_mod._hash_files(plan_path, clean_wav),
-            run_mod._profile_sha256(job.profile_config_path),
+            # The same two helpers `run_part` keys the stage with: the key
+            # projects `splits` out (they never reach the render) and the
+            # profile half is the fingerprint of the settings `apply` reads.
+            run_mod._apply_cache_key(plan_path, clean_wav),
+            run_mod.config_fingerprint("apply", job.config),
         )
         run_mod._save_cache(cache_path, cache)
     except OSError:  # pragma: no cover - a cache write failure must not fail the export

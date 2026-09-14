@@ -118,10 +118,36 @@ ffmpeg，再呼叫上面的指令）：
 YAML、把 `parts` 指到你自己的檔案即可。
 
 **快取**：每個 part 在 `out/<episode>/parts/<part>/stage_cache.json`
-記錄每個 stage 的來源 sha256、profile sha256 與 stage 版本號（`probe`
-也快取，`transcribe` 的 key 額外含 whisper 模型大小，所以 `--model small`
-之後改跑 `--model medium` 一定會重新轉錄）；重跑時只要這三者都沒變、且
-stage 的輸出檔還在，就直接跳過（狀態顯示為 `cached`）。手動改過 `out/<episode>/parts/<part>/plan.json`（或在
+記錄每個 stage 的來源 sha256、**該 stage 自己讀到的設定**的 sha256（欄位名仍是
+`profile_sha256`）與 stage 版本號（`probe` 也快取，`transcribe` 的 key 額外含
+whisper 模型大小，所以 `--model small` 之後改跑 `--model medium` 一定會重新轉錄）；
+重跑時只要這三者都沒變、且 stage 的輸出檔還在，就直接跳過（狀態顯示為 `cached`）。
+設定指紋是**逐 stage** 算的（`run.config_fingerprint`）：`clean` 只看 denoise／
+voice_chain／loudness／ffmpeg_path，`plan-pauses` 只看 `pauses` 與 loudness，
+`transcribe` 只看模型與語言，`autopilot` 看 autopilot 與 ai_suggest（不含
+`timeout_s`）。所以改 `ai_suggest.timeout_s` 這種沒有任何 stage 會讀進輸出的設定，
+不會再讓 `clean`／`transcribe` 白跑幾十分鐘。
+舊版（0.x）的 cache 記的是整個 profile 檔的 sha，跟新算法一定不合、會全部 miss 一次；
+用 `python -m podcast_autopilot cache rekey <episode.yaml>` 可以在**不重跑**的前提下
+把還有效的條目（來源 sha 相符、輸出檔都在）改寫成新指紋，加 `--dry-run` 只看報告。
+rekey **只搬得動「設定沒變過」的條目**：舊條目記的整檔 sha 必須等於現在 profile 檔的
+整檔 sha，否則該 stage 回報 `settings-changed` 並保持 miss。所以「改完設定再 rekey 省時間」
+這條路是走不通的（以前走得通，而且會讓新設定永遠不生效）——改過設定就是要重跑，
+rekey 只用在「升級版本、設定一個字都沒動」的那一次。
+`plan-pauses` 的指紋另外含 profile 名稱（`build_pause_plan` 會把它寫進 `plan.profile.name`）。
+另外，`plan-pauses` 重跑時**只會重新產生 pause cut**：人工／AI 的 cut、filler 與
+repeat 的啟用決定、protect 區段、每個項目的 gain/fade/splice/mode、splits 與 render
+設定都會被合併保留，被替換掉的版本先歸檔到 `editor-history/<sha>.json`；新的 pause cut
+若和這些人工決定重疊就直接丟掉（RUN_REPORT 會寫
+`pauses dropped for human items: n`）。若 `clean` 重新算出不同 sha 的 WAV（例如聲音鏈
+改版），既有 plan 會先被**遷移**到新音檔（長度差 ≤ 1 ms 才允許，每個項目記
+`provenance: migrated_from:<舊 sha 前 12 碼>`），而不是被重建；長度不同則整個 run 失敗
+並原封不動保留 plan.json，要人工用
+`python -m podcast_autopilot plan migrate <episode.yaml> [--part P] [--from <歷史版本 sha>]`
+處理。遷移時 `ai-suggestions/` 與 `editorial/` 的封存（AI 建議、reviewer 票數、
+editorial 摘要）也會一併搬到新的指紋名稱，舊檔保留不刪；plan 的 source sha 沒變時
+`plan migrate` 直接回 no-op，不會白白讓 audit/apply/assemble 失效。手動改過
+`out/<episode>/parts/<part>/plan.json`（或在
 Dashboard Review 介面勾選/取消 filler 或 repeat 提案）之後重新執行同一個指令，只有
 `audit`／`apply` 那個 part 會重跑，`assemble` 則視渲染出來的音檔內容是否
 真的變了才決定要不要重跑（見 `RUN_REPORT.md` 底部的重跑指令）；`clean`／
