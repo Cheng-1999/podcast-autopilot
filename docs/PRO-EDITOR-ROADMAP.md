@@ -1,9 +1,10 @@
 # Professional podcast editor: architecture and delivery gates
 
-Status: active implementation, not complete. Date: 2026-09-13 (was 2026-09-12).
-Tree at the time of writing: `feat/dashboard` HEAD fa7843c plus the uncommitted
-Part E work, pytest 1053 passed / 1 skipped, vitest 486 passed, Playwright
-`editor.e2e.ts` 10/10, `tsc -b` clean (Part E for 1053 / 486 / 10; Part D for
+Status: active implementation, not complete. Date: 2026-09-14 (was 2026-09-13).
+Tree at the time of writing: `feat/dashboard` HEAD 1899d91, pytest 1117 passed /
+1 skipped, vitest 486 passed, Playwright
+`editor.e2e.ts` 10/10, `tsc -b` clean (Part F for 1117; Part E for 1053 / 486 /
+10; Part D for
 968 / 438 / 8; Part C for
 883 / 387 / 8; afba1fe for pytest 805 and bc415a6 for vitest 360 and 7/7 before
 it; earlier baseline in ops/reports/2026-09-10-lead-notes.md). The one skip is
@@ -49,8 +50,8 @@ expands deployment risk before resolving current workflow defects.
 
 | Area | Required behavior | Evidence gate | Current status |
 |---|---|---|---|
-| Audio foundation | Preserve mono/stereo through cleanup; per-channel waveforms; verified loudness/true peak | Actual stereo fixtures with distinct signals and no cross-channel mixing, mono regression, export inspection | Cleanup: 8 tests pass, including all denoiser paths; old cached audio unchanged; end-to-end export migration unverified |
-| Durable project | Server-side proposals, decisions, autosaved draft revisions, restore/version browser, conflict handling | Restart/browser change/crash recovery and concurrent-write tests | Proposal archives, saved-version browser, immutable project draft snapshots implemented; restart/deduplication/source/revision checks tested. Part D put a bounded undo stack (newest 30 past / 10 future item arrays) inside the same content-addressed draft snapshot, so undo survives a reload, a restarted server and a browser change; the stack is dropped rather than the draft when the 4 MB cap would break. Suggestion dismissals remain browser-local, and the stored stack is bounded, not the full history |
+| Audio foundation | Preserve mono/stereo through cleanup; per-channel waveforms; verified loudness/true peak | Actual stereo fixtures with distinct signals and no cross-channel mixing, mono regression, export inspection | Cleanup: 8 tests pass, including all denoiser paths; old cached audio unchanged. `clean` is now shown deterministic (two independent renders, identical bytes, both denoiser paths, one ffmpeg build), and a plan whose source fingerprint did change is migrated rather than rebuilt — exercised end to end on EP5, whose mono-to-stereo re-clean was migrated with all 64 items and its AI evidence (Part F, `1899d91`) |
+| Durable project | Server-side proposals, decisions, autosaved draft revisions, restore/version browser, conflict handling | Restart/browser change/crash recovery and concurrent-write tests | Proposal archives, saved-version browser, immutable project draft snapshots implemented; restart/deduplication/source/revision checks tested. Part D put a bounded undo stack (newest 30 past / 10 future item arrays) inside the same content-addressed draft snapshot, so undo survives a reload, a restarted server and a browser change; the stack is dropped rather than the draft when the 4 MB cap would break. Suggestion dismissals remain browser-local, and the stored stack is bounded, not the full history. The pipeline no longer discards human decisions either (Part F, `1899d91`): `plan-pauses` archives the previous `plan.json` to `editor-history/` and then merges the fresh pause cuts into it (`plan.merge_replan`), so manual/AI cuts, enabled and disabled proposals, protections, per-item mode/gain/fade/splice, splits and the human render settings survive a re-run; a colliding pause cut is dropped and counted, and a merge that fails `audit_plan` fails the stage with `plan.json` untouched. A re-cleaned source with a new fingerprint is **migrated** (`plan.migrate_plan`, durations within 1 ms, items stamped `provenance: migrated_from:<sha>`) together with its `ai-suggestions/` and `editorial/` archives (`autopilot.migrate_ai_evidence`), automatically in `run` and by hand through `plan migrate` / `plan migrate-evidence` / `POST .../editor/migrate`, instead of being rebuilt |
 | Manual editing | Trim/split/ripple delete, restore saved cuts, gain/fades, per-channel audition, transcript seeking, region protection | Interaction tests + actual rendered sample/duration comparisons | Cut revision/recovery, source-channel audition and no-cut protected regions implemented. Clip gain (-12..+12 dB) and fade in/out with tri/qsin/esin/log/hsin curves now actually render: derived keeps inherit the covering keep's gain/fade, fade-in applies to the first carved fragment and fade-out to the last, and gain on a `cut` item is documented as not rendered (e5f6377; real-ffmpeg check: -6 dB lowers output RMS by 6.0 +/- 0.5 dB, `tests/test_apply_gain_fades.py`). Transcript is word-level: click seeks, drag or shift-click selects a word range into the shared selection, so a transcript selection can be cut with the existing cut action (3050821). Undo/redo holds 200 changes in memory and its newest 30/10 steps ride along with the draft backup (Part D), so it survives a reload; dismissals stay browser-local. Each **Edits** row also has **Revert**, restoring that row's saved enabled/mode/gain/fades/splice state as one undoable change, refused when it would re-enable a cut inside protected audio. A new removal now **absorbs** the cuts it covers (Part E1, `plan.absorb_for_cut` server-side and `draft.absorbCut` in the browser, one rule): an enabled `cut` wholly inside the range is removed and its id appended to the new item's `reason` as `absorbs: <ids>`, a partly overlapping one is trimmed to the piece outside, a remnant under 10 ms is absorbed instead, a covered `filler`/`repeat` proposal is dropped and named (the audit refuses a proposal outside every keep span, enabled or not), and one Undo takes the whole thing back. Enabled `protect` is still refused as `protected`, a `fade` as `overlap`, and a `mute` absorbs nothing, so it is refused over any cut; `audit_plan` stays the gate and also rejects duplicate item ids. AI candidates use the non-absorbing carve, so the queue never offers a suggestion the autopilot would drop (`tests/test_absorb_cuts.py`, endpoint parity in `tests/test_server.py`, `web/test/editor-draft.test.ts`) |
 | Episode splitting | One recording edited once and published as several episodes: boundaries in source time, per-episode MP3, chapters, receipt and tags | Split validation, source-to-edited mapping, per-episode durations against a real render, chapters filed in the right episode, cache-key and round-trip tests | **done (Part E2)**. `EditPlan.splits` carries `{id, at, title, episode}` in source time, omitted from the document when empty so a pre-Part-E plan round-trips byte-identically; `audit.split_errors` gates strictly increasing order, the 30 s minimum gap, `(0, duration)`, unique ids, a boundary inside an enabled cut/mute or protect, and a unique episode number (another split's or the manifest's own, since both would write the same `ep<NN>.mp3`). The part receipt records a `segments` map and `apply.output_time_for_source` maps source to edited time, snapping a split inside a removed span forward to the next kept sample. `run.render_episode_splits` cuts each range out of the already-rendered part WAVs (`atrim`, 5 ms edge fades) and assembles each into `out/<id>/ep<NN>/ep<NN>.mp3` with its own receipt, `chapters.json` and ID3 tags; chapters are re-based per episode. Surfaces: **Episodes** inspector tab, **Split here** on editorial structure rows, dashed episode rules on the minimap/timeline/transcript, one deliverables row per episode, `RUN_REPORT.md`'s `### Episodes (N)` table, and CLI `splits ... --at/--title/--episode` and `--list`. Evidence: `tests/test_splits.py` + `tests/test_absorb_cuts.py` 51 cases inside pytest 1053 (byte-identical render with and without splits, two episodes assembled for real within 50 ms of their edited-time ranges, a chapter filed across a real 10 s intro, an older plan loading with `splits: []`, the assemble cache key moving with a split, the apply key not), `web/test/episodes-panel.test.tsx` inside vitest 486, and a Playwright split scenario inside 10/10. Not done: no real show has been split, listened to and published (the lead's EP5 two-episode check was still running when this was written), so nothing here carries a quality claim |
 | AI CLI adapters | Claude, Codex, Antigravity health/config/auth diagnostics; bounded structured execution; provenance | Synthetic transcript smoke test for every installed provider, malformed/error/timeout tests | Built-in launchers and ai-check implemented; immutable run evidence and read-only history API added; Claude synthetic round-trip passes; model/vendor identity, Codex/Antigravity runtime and Windows isolation unverified |
@@ -109,17 +110,13 @@ those as leads, not as specifications.
 ## Known defects queued
 
 From `ops/reports/2026-09-10-audit-b0422bf.md` via
-`ops/reports/2026-09-10-lead-notes.md` "Deferred fixes". Open at HEAD 3050821:
+`ops/reports/2026-09-10-lead-notes.md` "Deferred fixes". Still open at HEAD
+1899d91 (H3, M5, M7, M8, M10 and the LOW splice-preview findings were verified
+fixed in the tree and removed from this list on 2026-09-14):
 
-- H3 `web/src/editor/AudioEditorPage.tsx`: crossfade curve does not participate in `dirty`, project backup or the navigation guard, so a curve-only change cannot be saved. Fix: include `render` in the draft identity.
-- M5 `AudioEditorPage.tsx`: docs promised A/B shortcuts; the workspace added `Shift+A` / `Shift+B` (3050821). Verify the docs match before closing.
 - M6 `AudioEditorPage.tsx`: `selectedItemId` is never cleared when the selection moves, so an inspector edit can land on an item the user is no longer looking at.
-- M7 `src/podcast_autopilot/server/editor.py`: `SplicePreviewRequest.items` is unbounded; needs `max_length=20000` like `Draft`.
-- M8 `src/podcast_autopilot/server/routes.py`: the QC endpoint holds `@exclusive_edit` for the whole scan; drop the lock or shorten it (a hash check before and after already exists).
-- M10 `src/podcast_autopilot/plan.py`: `crossfade_curve` is always emitted, so every re-save rewrites `plan.json` bytes and bumps the revision; strip it when `"tri"` or bump the apply stage version deliberately.
 - M4 `docs/AUDIO-EDITOR.md`: the splice-preview API line documents fields that do not exist (`draft`, `cut_start_s`, `render`); the real body is `{revision, cut_id|start+end, pre_roll_s, post_roll_s, mode, crossfade_ms, crossfade_curve, items}`.
-- e2e: `web/e2e/editor.e2e.ts` has no coverage of the audition buttons, inspector gain/fade or the curve select.
-- LOW: splice-preview `mode` is reflected into a response header unvalidated (422 on unknown mode); curve allowlist is missing at the apply boundary; three conflicting pre-roll ranges (UI 0.1-10 step 0.5, docs 0.1-5, server clamp 0.1-10) need unifying to 0.1-5.
+- e2e: `web/e2e/editor.e2e.ts` has no coverage of the audition buttons or inspector gain/fade (the crossfade curve select is covered).
 
 Added 2026-09-11 by the splice-engine and editorial lanes (sources:
 `ops/reports/2026-09-11-splice-engine-part-b-backend.md` "Unresolved",
@@ -248,6 +245,44 @@ Added 2026-09-13 by the Part E lanes (sources:
   EP5 two-episode check was running when this was written; until it lands, Part
   E carries test evidence only and no quality claim.
 
+Added 2026-09-14 by the Part F lane (sources:
+`ops/reports/2026-09-13-part-f.md` "遺留",
+`ops/reports/2026-09-14-review-part-f.md`,
+`ops/reports/2026-09-14-fix-part-f.md` "遺留"; contract in
+`docs/PART-F-SPEC.md`):
+
+- The editor's **Versions** tab has no "migrate this revision" entry (review L6,
+  `web/**` was outside the lane's ownership). A saved version whose source sha
+  no longer matches the current clean WAV can only be recovered through
+  `python -m podcast_autopilot plan migrate --from <revision>` or
+  `POST .../editor/migrate`, and the browser does not read the `provenance`
+  field those write.
+- The migration guard is duration (within 1 ms) plus a `format_changed` flag for
+  a changed channel count or sample rate (review L7). There is no timeline
+  alignment check, so a re-render that shifted the audio while keeping its
+  length would migrate every item onto the wrong position silently. An RMS
+  envelope correlation was considered and rejected as too expensive to decode
+  and too arbitrary to threshold.
+- `plan migrate-evidence` moves only the newest `ai-suggestions/` and
+  `editorial/` family whose recorded `source_hash` matches the old source, so a
+  part with more than one AI run against that sha leaves the older `latest`
+  archives behind; the `runs/` directory is copied whole.
+- EP5's `plan-pauses` through `apply` stages still need one more run (about
+  7.6 min) before that part reads fully `cached` again: the M1/M2/L3 fingerprint
+  corrections legitimately invalidated them after the recovery, and the run was
+  not repeated.
+- `protection.carry_protections` (superseded by `plan.merge_replan`) and
+  `run_part(profile_sha=...)` are dead: kept because the dashboard job runner
+  and existing tests still pass them, and marked in comments rather than
+  removed.
+- `run --dry-run` still overwrites `out/<id>/RUN_REPORT.dry-run.md`. It is a
+  preview file, not a deliverable, but it means a dry run is not strictly
+  read-only on the output tree.
+- The determinism evidence for `clean` is two renders of a 3 s synthetic fixture
+  against one ffmpeg build (review note on `test_clean_audio_renders_the_same_
+  bytes_twice`). It does not cover a changed ffmpeg version, which is the case
+  that would turn migration from a safety net into a routine step.
+
 Visual polish queued by the lead from the e2e screenshots: hide the native
 `<audio controls>` widget behind a custom play/pause plus mono time (keep the
 element, e2e drives `audio.play()`); merge the two header rows into one; replace
@@ -263,8 +298,15 @@ Do not promise a numeric automatic-edit success rate until a representative
 human-scored evaluation corpus measures unnecessary cuts and missed edits.
 
 Existing cleaned files/plans must not be silently regenerated to adopt stereo:
-their fingerprints anchor human decisions. Introduce an explicit versioned
-reprocess/migration workflow before invalidating existing cleanup caches.
+their fingerprints anchor human decisions. That migration workflow now exists
+(Part F, `1899d91`): stage caches are keyed on a per-stage config fingerprint
+rather than the whole profile file, `cache rekey` carries legacy entries onto
+the new fingerprints only while the profile file's own sha is unchanged
+(otherwise `settings-changed`, and the stage re-runs), and a source whose
+fingerprint did change is migrated by `plan migrate` — plan, splits and the AI
+evidence archives moved onto the new audio, refused unless the durations match
+within 1 ms — rather than rebuilt. `clean` is deterministic on both denoiser
+paths, so migration is the exception, not a step of every run.
 
 ## Operational findings
 
@@ -294,3 +336,9 @@ this is not an assertion that the professional-editor objective is complete.
 Two open gates are unchanged: the evaluation corpus (the tooling now exists, but
 no real episode has been exported and human-scored) and real-provider
 qualification (codex is still unqualified, see above).
+
+Part E then landed (`1cd54f7`, `0dcee05`, `4ae7d2d`) and Part F (`1899d91`)
+closed the data-safety gap it exposed: a pipeline re-run merges into the human's
+plan instead of replacing it, stage caches are keyed per stage, and a changed
+source is migrated with its AI evidence. Part F is a durability fix, not a new
+editorial capability; the two open gates above are untouched by it.

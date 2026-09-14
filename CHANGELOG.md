@@ -1,16 +1,87 @@
 # Changelog
 
-## Unreleased — 2026-09-13
+## Unreleased — 2026-09-14
 
 Autopilot policy engine, one-screen editor workspace, the splice engine that
 makes approved cuts sound right, the AI editorial pass, Part C (async
 cancellable render jobs, mute mode, per-span tighten recovery, an honest
 benchmark and cut-list export), Part D (a splice-quality guard in the
 autopilot, loudness presets with the EBU true-peak rule, cross-session undo,
-a loudness meter, decode clustering and a render row in the status bar) and
+a loudness meter, decode clustering and a render row in the status bar),
 Part E (a cut that absorbs the cuts it covers, and one recording published as
-several episodes). pytest 1053 (1 skipped), vitest 486, Playwright 10.
+several episodes) and Part F (a re-run may never discard a human plan
+decision). pytest 1117 (1 skipped), vitest 486, Playwright 10.
 
+- `1899d91` fix(pipeline): never discard human plan decisions; per-stage cache
+  fingerprints; plan and evidence migration. Contract in `docs/PART-F-SPEC.md`,
+  written after a real data loss on EP5: editing `ai_suggest.timeout_s` changed
+  the whole-file profile hash, so every stage re-ran, the re-cleaned WAV carried
+  a new fingerprint (stereo preservation from `782a80c`, not nondeterminism),
+  and `plan-pauses` rebuilt `plan.json` from scratch, dropping 38 AI candidates,
+  3 manual cuts and a split with no archive. Four changes. **(1) `plan-pauses`
+  merges instead of replacing**: the previous plan is archived to
+  `editor-history/<sha>.json` first, then `plan.merge_replan` carves the fresh
+  pause cuts into the retained plan, so manual/AI cuts, enabled *and* disabled
+  filler/repeat proposals, protections, per-item `mode`/`gain_db`/`fade_*`/
+  `splice`, splits and the human render settings survive; a pause cut that
+  collides with a human cut, fade, enabled protect or enabled mute is dropped
+  and counted (`pauses dropped for human items: n` in `RUN_REPORT.md`), the
+  delivery targets `loudness_target_i/tp` come from the fresh profile while
+  crossfade and sample rate stay the human's, and a merge that fails
+  `audit_plan` fails the stage with `plan.json` untouched. `plan-fillers` /
+  `plan-repeats` now refresh an existing item's span with `model_copy`, so a
+  muted filler stays muted instead of reverting to a cut. **(2) Per-stage config
+  fingerprints**: `run.config_fingerprint(stage, config)` replaces the whole-file
+  profile sha, pinned by a 26-entry bidirectional matrix test (each setting
+  against the exact set of stages it must invalidate, so both a missed and a
+  spurious invalidation are red); a timeout or AI setting no longer invalidates
+  `clean` or `transcribe`. `python -m podcast_autopilot cache rekey
+  <episode.yaml>` carries legacy whole-file-sha entries onto the new
+  fingerprints without re-running, but **only** when the old record's sha still
+  equals the current profile file's sha — otherwise the stage reports
+  `settings-changed` and stays a miss, so rekey can never mark a changed setting
+  cached. **(3) A changed source fingerprint migrates instead of discarding**:
+  `plan.migrate_plan` carries every item and split onto the new source when the
+  durations match within 1 ms (each item stamped `provenance:
+  migrated_from:<old sha>`, a channel/sample-rate change reported as
+  `format_changed`), run does it automatically before `plan-pauses`, and
+  `python -m podcast_autopilot plan migrate <episode.yaml> [--part] [--from
+  <revision>] [--revision]` and `POST .../editor/migrate` do it by hand
+  (revision-guarded, 409 on a mismatch, no-op when the sha is unchanged);
+  `autopilot.migrate_ai_evidence` and `plan migrate-evidence` move the
+  `ai-suggestions/` and `editorial/` archives and their `runs/` onto the new
+  fingerprint so suggestions, reviewer votes and editorial marks follow the plan
+  (old files kept, an existing file never overwritten). **(4) `clean` is
+  deterministic**: two independent renders produce identical bytes on both the
+  `noisereduce` and `afftdn` paths, which is what makes (3) a safety net rather
+  than a daily step. Adversarial review (`ops/reports/2026-09-14-review-part-f.md`)
+  caught three high-severity defects before commit, all fixed
+  (`ops/reports/2026-09-14-fix-part-f.md`): a retained carved `keep` (from a
+  human split) was treated as a conflict rather than carved, so the merged plan
+  failed its own audit and every replan of such a part jammed; `cache rekey`
+  had no proof the settings were unchanged and would happily mark a
+  genuinely-stale stage cached; and the filler/repeat merge rebuilt items from
+  scratch, silently reverting a human's mute back to a cut. EP5 was then
+  recovered for real: `cache rekey` moved all 10 entries (clean 449 s and
+  transcribe 771 s never re-spent), `plan migrate --from c1f41e22` brought 64
+  items back (38 `ai-*`, 3 `manual-*`, 10 pause, 10 repeat, 3 filler), evidence
+  migration restored 40 AI suggestions and 137 editorial marks, the split was
+  re-added, and the run re-ran only `audit` 0.77 s / `apply` 139.48 s /
+  `assemble` 314.11 s (~7.6 min, not the 20 min of a full re-run) to produce
+  EP09 1964.1 s (32:44) and EP10 1992.6 s (33:13). Limits: the editor's
+  **Versions** tab still has no "migrate this revision" entry, so a saved
+  version from an older source sha can only be recovered from the CLI or the
+  endpoint; the equal-length check is duration plus a `format_changed` flag, not
+  a real timeline-alignment test, so a re-render that shifted the audio while
+  keeping its length would migrate silently; `plan migrate-evidence` moves only
+  the newest archive family whose recorded `source_hash` matches, so a part with
+  several AI runs against the same old sha leaves the older `latest` files
+  behind (the `runs/` directory is copied whole); EP5's `plan-pauses`→`apply`
+  still need one more ~7.6 min run before that part is fully cached again, which
+  was not done; `protection.carry_protections` and `run_part(profile_sha=...)`
+  are now dead parameters kept for their callers and tests; and `--dry-run`
+  still overwrites `RUN_REPORT.dry-run.md`, a preview file rather than a
+  deliverable. pytest 1117 (1053 before), 1 skipped.
 - `0dcee05` feat(split): a new removal absorbs the enabled cuts it covers, and
   one recording can be published as several episodes. `plan.absorb_for_cut` is
   the one rule behind both `POST .../plan/cuts` and the editor: an enabled `cut`
