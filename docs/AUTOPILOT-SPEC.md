@@ -19,7 +19,7 @@ those numbers.
 
 ## Design family
 
-UI stays in the **Desk Dense** family (`C:\Users\a8878\OneDrive\桌面\Style\library\desk-dense\entry.md`):
+UI stays in the **Desk Dense** family (`C:\Users\a8878\Desktop\Style\library\desk-dense\entry.md`):
 dark charcoal panels one shade apart, 1px borders at 10% white, 2px radius max,
 IBM Plex Sans + IBM Plex Mono tabular numerals, 11px uppercase muted labels, semantic
 colors only (green ok, red cut/fail, amber proposal/warning, blue selection). No

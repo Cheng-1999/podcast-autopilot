@@ -1,6 +1,6 @@
 # Splice backend — fixes for the adversarial review (Part B)
 
-Input: `ops\reports\2026-09-11-review-splice-backend.md`. Repo `C:\Users\a8878\OneDrive\桌面\podcast-autopilot`,
+Input: `ops\reports\2026-09-11-review-splice-backend.md`. Repo `C:\Users\a8878\Desktop\podcast-autopilot`,
 branch `feat/dashboard`, working tree only — **no git commit/stash/checkout was run** (task constraint).
 
 Tests: **712 passed / 1 failed before → 722 passed / 1 failed after**

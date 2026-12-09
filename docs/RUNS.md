@@ -78,7 +78,7 @@ Per-stage wall time (seconds, from `out/ep3.local/RUN_REPORT.md`):
 ## EP3 via the dashboard (2026-09-06, T-0009-P6)
 
 Same source recordings as the CLI run above
-(`C:\Users\a8878\OneDrive\桌面\podcast\EP3-1.wav` / `EP3-2.wav`), registered
+(`C:\Users\a8878\Desktop\podcast\EP3-1.wav` / `EP3-2.wav`), registered
 by path (not copied) as a new episode through `.\dashboard.ps1`'s
 new-episode form. A fresh episode id (`ep3-dashboard-run-ep03`) was used, so
 the `out/ep3.local` cache from the CLI run did not apply, as expected;
@@ -185,7 +185,7 @@ detect`'s Puppeteer pass sees fully client-rendered routes:
      running/done/failed) are the only saturated color in the UI; everything
      else is charcoal/white/muted-label per the family's palette.
   Hero screenshot already on file at
-  `C:\Users\a8878\OneDrive\桌面\Style\library\desk-dense\podcast-autopilot-dashboard.png`
+  `C:\Users\a8878\Desktop\Style\library\desk-dense\podcast-autopilot-dashboard.png`
   with its note in that folder's `entry.md`.
 
 ## EP5 recovery after a destructive replan (2026-09-14, Part F)

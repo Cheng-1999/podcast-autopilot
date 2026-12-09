@@ -1,7 +1,7 @@
 # Part E frontend (E1 absorption, E2 episode splitting)
 
 Date: 2026-09-13. Lane: frontend (`web/**`, `docs/AUDIO-EDITOR.md` outside `## API`).
-Base: HEAD fa7843c. Spec: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\PART-E-SPEC.md`.
+Base: HEAD fa7843c. Spec: `C:\Users\a8878\Desktop\podcast-autopilot\docs\PART-E-SPEC.md`.
 
 ## History representation (the choice the spec asked to record)
 

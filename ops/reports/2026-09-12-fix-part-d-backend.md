@@ -1,7 +1,7 @@
 # Part D backend — fixes for the 2026-09-12 adversarial review
 
-Source: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\ops\reports\2026-09-12-review-part-d-backend.md`
-Contract: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\PART-D-SPEC.md`. Lane: Python backend, docs/API.md,
+Source: `C:\Users\a8878\Desktop\podcast-autopilot\ops\reports\2026-09-12-review-part-d-backend.md`
+Contract: `C:\Users\a8878\Desktop\podcast-autopilot\docs\PART-D-SPEC.md`. Lane: Python backend, docs/API.md,
 docs/AUDIO-QC.md, profiles/default.example.yaml. No `git commit` / `stash` / `checkout` was run.
 
 ## Verification

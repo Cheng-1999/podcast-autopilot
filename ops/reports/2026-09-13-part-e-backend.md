@@ -1,7 +1,7 @@
 # Part E backend (E1 absorption, E2 episode splitting)
 
 Date: 2026-09-13. Lane: backend (`src/**`, `tests/**`, `docs/API.md`, `examples/episode.example.yaml`).
-Spec: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\PART-E-SPEC.md`. No git commit/stash/checkout was run.
+Spec: `C:\Users\a8878\Desktop\podcast-autopilot\docs\PART-E-SPEC.md`. No git commit/stash/checkout was run.
 
 ## E1 — a new removal absorbs the enabled cuts it covers
 

@@ -1,6 +1,6 @@
 # Adversarial review — Splice engine (Part B backend), uncommitted working tree
 
-Reviewer: fresh context, read-only. Repo `C:\Users\a8878\OneDrive\桌面\podcast-autopilot`,
+Reviewer: fresh context, read-only. Repo `C:\Users\a8878\Desktop\podcast-autopilot`,
 working tree vs HEAD `daf8b36`. Contract: `docs\SPLICE-EDITORIAL-SPEC.md` Part B.
 Implementer report reviewed but not trusted: `ops\reports\2026-09-11-splice-engine-part-b-backend.md`.
 

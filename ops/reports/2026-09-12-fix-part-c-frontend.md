@@ -1,7 +1,7 @@
 # Fix round — Part C frontend (review of 2026-09-12, uncommitted, HEAD f986fa8)
 
 Lane: `web/**` + `docs/AUDIO-EDITOR.md` (Edit-only, `## API` untouched). No git commit/stash/checkout run.
-Source review: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\ops\reports\2026-09-12-review-part-c-frontend.md`.
+Source review: `C:\Users\a8878\Desktop\podcast-autopilot\ops\reports\2026-09-12-review-part-c-frontend.md`.
 
 ## Must-fix (4/4 done, each pinned by a test that fails on the old behaviour)
 

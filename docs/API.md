@@ -121,7 +121,7 @@ Both modes probe the resulting file with `probe_mod.probe_audio` and return the 
 
 ```json
 {
-  "path": "C:\\Users\\a8878\\OneDrive\\桌面\\podcast-autopilot\\media\\my-episode\\raw-take.wav",
+  "path": "C:\\Users\\a8878\\Desktop\\podcast-autopilot\\media\\my-episode\\raw-take.wav",
   "duration": 2431.7,
   "sr": 44100,
   "channels": 1
@@ -209,8 +209,8 @@ Lists all manifests discovered under `episodes/*.yaml` (real user episodes) and 
     "title": "Episode 3",
     "episode": 3,
     "parts": [
-      "C:\\Users\\a8878\\OneDrive\\桌面\\podcast\\EP3-1.wav",
-      "C:\\Users\\a8878\\OneDrive\\桌面\\podcast\\EP3-2.wav"
+      "C:\\Users\\a8878\\Desktop\\podcast\\EP3-1.wav",
+      "C:\\Users\\a8878\\Desktop\\podcast\\EP3-2.wav"
     ],
     "error": null,
     "status": "needs-review",
@@ -250,7 +250,7 @@ intro/outro/bgm, is enforced again at assembly).
 {
   "title": "Deep Dive",
   "episode": 3,
-  "parts": ["C:\\Users\\a8878\\OneDrive\\桌面\\podcast-autopilot\\media\\my-episode\\raw-take.wav"],
+  "parts": ["C:\\Users\\a8878\\Desktop\\podcast-autopilot\\media\\my-episode\\raw-take.wav"],
   "chapters": [{ "start": "00:00", "title": "Intro" }]
 }
 ```

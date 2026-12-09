@@ -1,6 +1,6 @@
 # Part B1 — workspace layout + transcript-driven editing
 
-Date: 2026-09-11. Owner: B1 session. Spec: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\AUTOPILOT-SPEC.md` (Part B, B1).
+Date: 2026-09-11. Owner: B1 session. Spec: `C:\Users\a8878\Desktop\podcast-autopilot\docs\AUTOPILOT-SPEC.md` (Part B, B1).
 
 ## Status
 
@@ -8,7 +8,7 @@ Complete. All acceptance gates green on a clean verification pass.
 
 ## Gate results (verification pass, this session)
 
-| Gate | Command (from `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web`) | Result |
+| Gate | Command (from `C:\Users\a8878\Desktop\podcast-autopilot\web`) | Result |
 |---|---|---|
 | Types | `npx.cmd tsc -b` | exit 0, no output |
 | Unit | `npx.cmd vitest run` | 25 files, **267 passed** (spec baseline 219) |
@@ -145,7 +145,7 @@ New test `autopilot queue tiers proposals and QC measures the source without sav
 ## Screenshots
 
 Written through `testInfo.outputPath` under
-`C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test-results\`:
+`C:\Users\a8878\Desktop\podcast-autopilot\web\test-results\`:
 
 - `editor.e2e.ts-editor-1ch-s-dacfa-s-and-protects-stale-drafts-chromium\editor-desktop.png`
 - `editor.e2e.ts-editor-1ch-s-dacfa-s-and-protects-stale-drafts-chromium\editor-mobile.png`
@@ -171,17 +171,17 @@ strip wraps.
 
 ## Files changed
 
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\AudioEditorPage.tsx` — restructured
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\Overview.tsx` — new
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\EditorTranscript.tsx` — new
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\editor.css` — workspace grid, tabs, overview, transcript classes
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\messages.ts` — new keys, rewritten shortcuts hint, six locales
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\draft.ts` — `enableMany` only
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\e2e\editor.e2e.ts` — tab clicks, word drag, new queue/QC test
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test\editor-draft.test.ts` — `enableMany` cases
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test\overview.test.tsx` — new
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test\editor-transcript.test.tsx` — new
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\AUDIO-EDITOR.md` — workspace, transcript,
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\AudioEditorPage.tsx` — restructured
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\Overview.tsx` — new
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\EditorTranscript.tsx` — new
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\editor.css` — workspace grid, tabs, overview, transcript classes
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\messages.ts` — new keys, rewritten shortcuts hint, six locales
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\draft.ts` — `enableMany` only
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\e2e\editor.e2e.ts` — tab clicks, word drag, new queue/QC test
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\test\editor-draft.test.ts` — `enableMany` cases
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\test\overview.test.tsx` — new
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\test\editor-transcript.test.tsx` — new
+- `C:\Users\a8878\Desktop\podcast-autopilot\docs\AUDIO-EDITOR.md` — workspace, transcript,
   rewritten walkthrough, Queue and QC sections; API and Data sections left accurate
 
 `Timeline.tsx` needed no change: its props and canvas behaviour already matched the new layout.

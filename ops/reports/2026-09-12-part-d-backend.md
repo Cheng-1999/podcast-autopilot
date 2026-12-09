@@ -2,7 +2,7 @@
 
 Date: 2026-09-12. Lane: backend (`src/podcast_autopilot/**`, `tests/**`, `docs/API.md`,
 `docs/AUDIO-QC.md`, `profiles/default.example.yaml`). HEAD at start: `77b90d4`. No commits made.
-Spec: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\PART-D-SPEC.md`.
+Spec: `C:\Users\a8878\Desktop\podcast-autopilot\docs\PART-D-SPEC.md`.
 
 ## D1 — splice-quality guard in the autopilot
 

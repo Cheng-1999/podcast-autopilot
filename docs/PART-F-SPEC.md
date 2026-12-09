@@ -7,7 +7,7 @@
 
 ---
 
-目標與動機：修一個剛在真實資料上發生的資料遺失缺陷。repo "C:\Users\a8878\OneDrive\桌面\podcast-autopilot"，branch feat/dashboard，HEAD 4ae7d2d，tree clean。事件：使用者本機 profiles/default.yaml 改了 `ai_suggest.timeout_s`，profile sha 改變 → `run` 重跑所有 stage（clean 449 s、transcribe 771 s），重跑的 clean 產出不同 sha 的 WAV，`plan-pauses`（run.py ~:382-386：build_pause_plan → carry_protections → save_plan）直接覆蓋 plan.json：人工儲存的 plan（38 個 editorial 候選 `ai-*`、3 個 `manual-*` cut、剛加的 split）全部消失，且沒有歸檔（只有編輯器的 PUT 會歸檔到 editor-history）。證據：out/ep5-ep09/parts/EP5/editor-history/c1f41e22*.json 是事前 plan（source sha 0f3af588…），現在 plan.json 是 pipeline 新產的 19 個 pause cut（source sha badb0284…）。
+目標與動機：修一個剛在真實資料上發生的資料遺失缺陷。repo "C:\Users\a8878\Desktop\podcast-autopilot"，branch feat/dashboard，HEAD 4ae7d2d，tree clean。事件：使用者本機 profiles/default.yaml 改了 `ai_suggest.timeout_s`，profile sha 改變 → `run` 重跑所有 stage（clean 449 s、transcribe 771 s），重跑的 clean 產出不同 sha 的 WAV，`plan-pauses`（run.py ~:382-386：build_pause_plan → carry_protections → save_plan）直接覆蓋 plan.json：人工儲存的 plan（38 個 editorial 候選 `ai-*`、3 個 `manual-*` cut、剛加的 split）全部消失，且沒有歸檔（只有編輯器的 PUT 會歸檔到 editor-history）。證據：out/ep5-ep09/parts/EP5/editor-history/c1f41e22*.json 是事前 plan（source sha 0f3af588…），現在 plan.json 是 pipeline 新產的 19 個 pause cut（source sha badb0284…）。
 
 先把這份合約存成 docs/PART-F-SPEC.md（原文照抄，加上日期 2026-09-13 與 HEAD），然後實作：
 

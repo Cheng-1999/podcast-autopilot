@@ -1,13 +1,13 @@
 # Part C frontend (C1 async render jobs, C3 mute mode, C5 cut list)
 
 Date: 2026-09-12 · Lane: frontend (`web/**`, `docs/AUDIO-EDITOR.md` Edit-only) · Design family: Desk Dense
-Spec: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\PART-C-SPEC.md` (C1 Frontend, C3 Editor, C5 Editor)
+Spec: `C:\Users\a8878\Desktop\podcast-autopilot\docs\PART-C-SPEC.md` (C1 Frontend, C3 Editor, C5 Editor)
 
 ## What shipped
 
 ### C1 — asynchronous, cancellable preview and export
 
-- New module `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\renderJobs.ts`:
+- New module `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\renderJobs.ts`:
   - `startPreviewJob(episode, part, revision, items, render)` posts `.../editor/preview` with
     `Prefer: respond-async`. A 202 returns `{ jobId, blob: null }`; any other success returns
     `{ jobId: null, blob }`, which is the old synchronous path, so the existing Playwright

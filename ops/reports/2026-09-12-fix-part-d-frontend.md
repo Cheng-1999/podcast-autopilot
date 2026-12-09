@@ -37,7 +37,7 @@ implementation printed 8 where the test demands 40.
 - `editorEs` dead code (noted by the reviewer as pre-existing) — out of this lane's scope.
 - Chunk-size warning from `vite build` — pre-existing, unrelated to Part D.
 
-## Verification (all from `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web`)
+## Verification (all from `C:\Users\a8878\Desktop\podcast-autopilot\web`)
 
 | Gate | Result |
 |---|---|
@@ -50,18 +50,18 @@ implementation printed 8 where the test demands 40.
 
 ## Files changed this round
 
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\api\activeRender.ts:44`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\renderJobs.ts:112,213,233`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\components\StatusBar.tsx:37,168,172`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\QCPanel.tsx:328`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\inspectorMessages.ts:132,137,325,329,512,517,699,705,886,893`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\e2e\editor.e2e.ts:632`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test\editor-api.test.ts` (new, 5 tests)
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test\editor-draft.test.ts:193`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test\qc-panel.test.tsx:204,222`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test\render-jobs.test.tsx:141`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test\stage-progress-ui.test.ts:216`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\AUDIO-EDITOR.md:36,266,436,448`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\api\activeRender.ts:44`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\renderJobs.ts:112,213,233`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\components\StatusBar.tsx:37,168,172`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\QCPanel.tsx:328`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\inspectorMessages.ts:132,137,325,329,512,517,699,705,886,893`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\e2e\editor.e2e.ts:632`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\test\editor-api.test.ts` (new, 5 tests)
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\test\editor-draft.test.ts:193`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\test\qc-panel.test.tsx:204,222`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\test\render-jobs.test.tsx:141`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\test\stage-progress-ui.test.ts:216`
+- `C:\Users\a8878\Desktop\podcast-autopilot\docs\AUDIO-EDITOR.md:36,266,436,448`
 
 ## Open
 

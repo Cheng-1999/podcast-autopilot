@@ -1,6 +1,6 @@
 # Part A backend — AI editorial pass (2026-09-11)
 
-Spec: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\SPLICE-EDITORIAL-SPEC.md` Part A.
+Spec: `C:\Users\a8878\Desktop\podcast-autopilot\docs\SPLICE-EDITORIAL-SPEC.md` Part A.
 Tests: 723 before → 794 after (71 new), full suite green in 276 s.
 Command: `.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider`.
 

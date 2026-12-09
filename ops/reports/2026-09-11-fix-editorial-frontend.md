@@ -1,8 +1,8 @@
 # Fix pass — Part A editorial frontend review findings
 
 Date: 2026-09-11. Lane: frontend (`web/**`, `docs/AUDIO-EDITOR.md`). Source review:
-`C:\Users\a8878\OneDrive\桌面\podcast-autopilot\ops\reports\2026-09-11-review-editorial-frontend.md`.
-Contract: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\SPLICE-EDITORIAL-SPEC.md` → "Frontend (Part A)".
+`C:\Users\a8878\Desktop\podcast-autopilot\ops\reports\2026-09-11-review-editorial-frontend.md`.
+Contract: `C:\Users\a8878\Desktop\podcast-autopilot\docs\SPLICE-EDITORIAL-SPEC.md` → "Frontend (Part A)".
 No `git commit` / `stash` / `checkout` was run. Backend files untouched (another lane owns them).
 
 ## Findings, one by one
@@ -108,7 +108,7 @@ correct figures for the files as they stand now are recorded below instead.
 
 ## Gates
 
-| Gate | Command (from `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web`) | Result |
+| Gate | Command (from `C:\Users\a8878\Desktop\podcast-autopilot\web`) | Result |
 |---|---|---|
 | Types | `npx.cmd tsc -b` | exit 0 |
 | Unit | `npx.cmd vitest run` | 29 files, **360 passed** (baseline 355) |

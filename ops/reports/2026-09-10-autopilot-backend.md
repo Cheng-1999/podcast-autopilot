@@ -1,7 +1,7 @@
 # Autopilot Part A — backend policy engine
 
 Date: 2026-09-10. Task: `docs/AUTOPILOT-SPEC.md` Part A. Branch `feat/dashboard`.
-Interpreter: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\.venv\Scripts\python.exe`.
+Interpreter: `C:\Users\a8878\Desktop\podcast-autopilot\.venv\Scripts\python.exe`.
 
 ## What was built
 

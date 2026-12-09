@@ -1,6 +1,6 @@
 # Splice engine (SPLICE-EDITORIAL-SPEC Part B, backend) — 2026-09-11
 
-Interpreter `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\.venv\Scripts\python.exe`.
+Interpreter `C:\Users\a8878\Desktop\podcast-autopilot\.venv\Scripts\python.exe`.
 Baseline before work: **676 passed, 1 failed** (`tests/test_ai_suggest.py::test_boolean_timestamps_are_not_seconds`,
 `AttributeError: module 'podcast_autopilot.ai_suggest' has no attribute '_execute'` — pre-existing, caused by the
 concurrent lane's refactor of `src\podcast_autopilot\ai_suggest.py`; not in this lane's ownership, not touched).

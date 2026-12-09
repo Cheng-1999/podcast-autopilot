@@ -1,12 +1,12 @@
 # Part A frontend: Editorial pass in the Queue tab
 
 Date: 2026-09-11. Lane: frontend (`web/**`, `docs/AUDIO-EDITOR.md` outside `## API`).
-Spec: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\SPLICE-EDITORIAL-SPEC.md` Part A.
-Design family: Desk Dense (`C:\Users\a8878\OneDrive\桌面\Style\library\desk-dense\entry.md`).
+Spec: `C:\Users\a8878\Desktop\podcast-autopilot\docs\SPLICE-EDITORIAL-SPEC.md` Part A.
+Design family: Desk Dense (`C:\Users\a8878\Desktop\Style\library\desk-dense\entry.md`).
 
 ## What was built
 
-**New API module** `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\editorialApi.ts`
+**New API module** `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\editorialApi.ts`
 - `runEditorial(episode, part, revision, profile, style)` POSTs `{revision, profile, style}`.
 - `fetchEditorial(episode, part, profile?)` GETs the latest run, `null` on 404. The optional third
   argument is an addition to the brief: the landed backend reads `?profile=` on that route

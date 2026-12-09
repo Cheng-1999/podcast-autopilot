@@ -117,24 +117,24 @@ this session were invalid for exactly that reason and were re-run after a rebuil
 
 ## Changed files
 
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\draft.ts` — H1 (:111-146), M1 (:132-133),
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\draft.ts` — H1 (:111-146), M1 (:132-133),
   M2 (:333), H2 (:346-364, :390)
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\api\types.ts:183` — H2
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\AudioEditorPage.tsx:80,:317,:346` — H2, M3, L5
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\EpisodesPanel.tsx:58-66` — M4
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\splitRules.ts:11` — H2
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\Overview.tsx:32`,
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\api\types.ts:183` — H2
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\AudioEditorPage.tsx:80,:317,:346` — H2, M3, L5
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\EpisodesPanel.tsx:58-66` — M4
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\splitRules.ts:11` — H2
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\Overview.tsx:32`,
   `Timeline.tsx:15`, `EditorTranscript.tsx:92,:205` — H2 (`NumberedSplit` props)
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\recovery.ts:48` — H2
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\messages.ts` — `editor.episodes.duplicate`,
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\recovery.ts:48` — H2
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\messages.ts` — `editor.episodes.duplicate`,
   `editor.absorbedOne` in six locales
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\pages\DeliverablesPage.tsx:151,:159` — L3, M4
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\i18n\messages\{en,zh-TW,zh-CN,ja,ko}.ts` — L3, L4
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test\editor-draft.test.ts`,
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\pages\DeliverablesPage.tsx:151,:159` — L3, M4
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\i18n\messages\{en,zh-TW,zh-CN,ja,ko}.ts` — L3, L4
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\test\editor-draft.test.ts`,
   `episodes-panel.test.tsx`, `editor-recovery.test.ts`, `deliverables-page.test.tsx`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\e2e\editor.e2e.ts` — M2 + M3 pin inside
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\e2e\editor.e2e.ts` — M2 + M3 pin inside
   "autopilot queue tiers proposals…"
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\AUDIO-EDITOR.md` — the false parity claim replaced
+- `C:\Users\a8878\Desktop\podcast-autopilot\docs\AUDIO-EDITOR.md` — the false parity claim replaced
   (proposals are dropped, not disabled), the unnumbered-split rule and the duplicate-number refusal documented,
   and the start-inclusive split boundary stated
 

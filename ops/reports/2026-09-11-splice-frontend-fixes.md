@@ -1,7 +1,7 @@
 # Part B frontend — fixes for the 2026-09-11 adversarial review
 
-Repo: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot`, branch `feat/dashboard`, no commit made.
-Source review: `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\ops\reports\2026-09-11-review-splice-frontend.md`.
+Repo: `C:\Users\a8878\Desktop\podcast-autopilot`, branch `feat/dashboard`, no commit made.
+Source review: `C:\Users\a8878\Desktop\podcast-autopilot\ops\reports\2026-09-11-review-splice-frontend.md`.
 Ownership respected: only `web/**` and `docs/AUDIO-EDITOR.md` (outside its `## API` section) were touched.
 
 ## Findings addressed
@@ -50,7 +50,7 @@ crossfade 0-500 ms) and `clamp()` (`:45-56`) applies it in `write()`, inside the
   must-fix list). `editor.e2e.ts` is shared with the other lane's scenario edits this pass;
   the behaviour is covered by the two `qc-panel.test.tsx` audition tests instead.
 
-## Verification (all from `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web`)
+## Verification (all from `C:\Users\a8878\Desktop\podcast-autopilot\web`)
 
 | Gate | Result |
 |---|---|
@@ -74,12 +74,12 @@ Six mutations, six distinct failures; no other test moved.
 
 ## Files changed
 
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\JoinStrip.tsx`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\QCPanel.tsx`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\AudioEditorPage.tsx`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\src\editor\editor.css`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test\join-strip.test.tsx`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\web\test\qc-panel.test.tsx`
-- `C:\Users\a8878\OneDrive\桌面\podcast-autopilot\docs\AUDIO-EDITOR.md`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\JoinStrip.tsx`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\QCPanel.tsx`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\AudioEditorPage.tsx`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\src\editor\editor.css`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\test\join-strip.test.tsx`
+- `C:\Users\a8878\Desktop\podcast-autopilot\web\test\qc-panel.test.tsx`
+- `C:\Users\a8878\Desktop\podcast-autopilot\docs\AUDIO-EDITOR.md`
 
 No locale key was added or removed, so the five-locale parity the review verified is unchanged.
