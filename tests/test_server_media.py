@@ -123,6 +123,48 @@ def test_create_episode_run_and_deliverables_end_to_end(client, tmp_path):
     assert deliverables["final_mp3"].startswith("/api/media/")
     assert len(deliverables["parts"]) == 1
     assert deliverables["parts"][0]["edited_wav"] is not None
+    # Part E2: one row per episode, and `final_mp3` is the first of them.
+    assert len(deliverables["episodes"]) == 1
+    only = deliverables["episodes"][0]
+    assert (only["episode"], only["title"]) == (42, "Upload Episode")
+    assert only["mp3"] == deliverables["final_mp3"]
+    assert only["receipt"] == deliverables["receipt"]
+    assert only["duration"] > 0
+
+
+def test_deliverables_lists_one_row_per_episode_when_the_plan_has_splits(client, tmp_path):
+    import json as _json
+
+    from podcast_autopilot.plan import SplitPoint, load_plan, save_plan
+
+    c, root = client
+    src_wav = tmp_path / "raw" / "split.wav"
+    generate_synthetic_audio(src_wav, duration=2.0)
+    create_resp = c.post("/api/episodes",
+                         json={"title": "Split Episode", "episode": 7, "parts": [str(src_wav.resolve())]})
+    episode_id = create_resp.json()["id"]
+    job = _wait_for_job(c, c.post(f"/api/episodes/{episode_id}/run", json={"force": True}).json()["id"])
+    assert job["status"] == "done", job
+
+    part_dir = root / "out" / episode_id / "parts" / "split"
+    plan = load_plan(part_dir / "plan.json")
+    plan.splits = [SplitPoint(id="split-0001", at=1.0, title="The second half", episode=8)]
+    save_plan(plan, part_dir / "plan.json")
+
+    # Stand in for the second episode's export, which `run` would write.
+    second = root / "out" / episode_id / "ep08"
+    second.mkdir(parents=True, exist_ok=True)
+    (second / "ep08.mp3").write_bytes(b"ID3 not really an mp3")
+    (second / "receipt.json").write_text(_json.dumps({"duration": 0.9}), encoding="utf-8")
+
+    deliverables = c.get(f"/api/episodes/{episode_id}/deliverables").json()
+    assert [(row["episode"], row["title"]) for row in deliverables["episodes"]] == [
+        (7, "Split Episode"), (8, "The second half"),
+    ]
+    assert deliverables["episodes"][1]["mp3"].startswith("/api/media/")
+    assert deliverables["episodes"][1]["duration"] == 0.9
+    # Unchanged for every reader that predates splitting.
+    assert deliverables["final_mp3"] == deliverables["episodes"][0]["mp3"]
 
 
 def test_create_episode_duplicate_returns_409(client, tmp_path):

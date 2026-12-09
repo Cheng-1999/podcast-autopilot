@@ -12,8 +12,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { LocaleContext, getMessage, interpolate } from "../src/i18n";
 import type { MessageKey } from "../src/i18n/messages";
+import { SUPPORTED_LOCALES, type Locale } from "../src/i18n/types";
 import { ReviewPage } from "../src/pages/ReviewPage";
-import type { EpisodeDetail, PlanResponse } from "../src/api/types";
+import type { AISuggestStatus, EpisodeDetail, PlanResponse } from "../src/api/types";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 // jsdom has no layout engine, so scrollIntoView (used by ItemList to keep the
@@ -30,12 +31,31 @@ vi.mock("../src/api/client", () => ({
   putPlan: vi.fn(),
   addManualCut: vi.fn(),
   suggestCutsAI: vi.fn(),
+  fetchAiSuggestStatus: vi.fn(),
   runEpisode: vi.fn(),
   mediaUrl: vi.fn(() => "http://localhost/media.wav"),
-  parseReapplyOptions: vi.fn(() => ({ profile: undefined, model: undefined })),
+  parseReapplyOptions: vi.fn(() => ({ profile: "default", model: undefined })),
 }));
 
-import { fetchEpisode, fetchPlan, fetchTranscript, fetchPeaks, addManualCut, suggestCutsAI } from "../src/api/client";
+import {
+  fetchEpisode,
+  fetchPlan,
+  fetchTranscript,
+  fetchPeaks,
+  addManualCut,
+  suggestCutsAI,
+  fetchAiSuggestStatus,
+  putPlan,
+  parseReapplyOptions,
+} from "../src/api/client";
+
+const AI_READY_STATUS: AISuggestStatus = {
+  profile: "default",
+  profile_config_found: true,
+  configured: true,
+  executable_available: true,
+  reasons: [],
+};
 
 function t(key: MessageKey, params?: Record<string, string | number>) {
   return interpolate(getMessage("en", key), params);
@@ -58,12 +78,12 @@ const PLAN: PlanResponse = {
   items: [{ id: "keep-0001", kind: "keep", start: 0, end: 60, reason: "identity", enabled: true }],
 };
 
-function mountReviewPage() {
+function mountReviewPage(locale: Locale = "en") {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = ReactDOM.createRoot(container);
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const localeValue = { locale: "en" as const, setLocale: () => {}, t };
+  const localeValue = { locale, setLocale: () => {}, t: (key: MessageKey, params?: Record<string, string | number>) => interpolate(getMessage(locale, key), params) };
 
   act(() => {
     root.render(
@@ -101,12 +121,51 @@ async function flush() {
   }
 }
 
+describe("ReviewPage repeat proposals", () => {
+  afterEach(() => { vi.clearAllMocks(); });
+
+  it.each(SUPPORTED_LOCALES)("labels, toggles, summarizes, and saves repeats in %s", async (locale) => {
+    vi.mocked(fetchEpisode).mockResolvedValue(EPISODE);
+    vi.mocked(fetchPlan).mockResolvedValue({ ...PLAN, items: [...PLAN.items,
+      { id: "repeat-0001", kind: "repeat", start: 5, end: 8, reason: "Similar to later take", enabled: false },
+    ] });
+    vi.mocked(fetchTranscript).mockResolvedValue({ language: "en", duration: 60, segments: [] });
+    vi.mocked(fetchPeaks).mockResolvedValue({ wav_sha256: "abc", buckets: 0, peaks: [] });
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue(AI_READY_STATUS);
+    vi.mocked(putPlan).mockResolvedValue({ ok: true });
+    const view = mountReviewPage(locale);
+    try {
+      await flush();
+      const toggle = view.container.querySelector<HTMLInputElement>('[data-testid="item-toggle-repeat-0001"]')!;
+      const row = toggle.closest("tr")!;
+      expect(row.textContent).toContain(getMessage(locale, "review.repeat"));
+      expect(row.textContent).toContain("Similar to later take");
+      expect(toggle.checked).toBe(false);
+      const summary = (count: number) => interpolate(getMessage(locale, "review.repeatSummary"), { count });
+      expect(view.container.textContent).toContain(summary(0));
+      act(() => { toggle.click(); });
+      expect(toggle.checked).toBe(true);
+      expect(view.container.textContent).toContain(summary(1));
+      expect(view.container.textContent).toContain(interpolate(getMessage(locale, "review.fillerSummary"), { count: 0, seconds: "3.0", duration: "01:00.0" }));
+      act(() => { view.container.querySelector<HTMLButtonElement>('[data-testid="save-plan-button"]')!.click(); });
+      await flush();
+      expect(putPlan).toHaveBeenLastCalledWith("ep1", "part1", [
+        { id: "keep-0001", enabled: true }, { id: "repeat-0001", enabled: true },
+      ]);
+      act(() => { toggle.click(); });
+      expect(toggle.checked).toBe(false);
+      expect(view.container.textContent).toContain(summary(0));
+    } finally { view.unmount(); }
+  });
+});
+
 describe("ReviewPage manual cut", () => {
   beforeEach(() => {
     vi.mocked(fetchEpisode).mockResolvedValue(EPISODE);
     vi.mocked(fetchPlan).mockResolvedValue(PLAN);
     vi.mocked(fetchTranscript).mockResolvedValue({ language: "en", duration: 60, segments: [] });
     vi.mocked(fetchPeaks).mockResolvedValue({ wav_sha256: "abc", buckets: 0, peaks: [] });
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue(AI_READY_STATUS);
   });
 
   afterEach(() => {
@@ -185,10 +244,116 @@ describe("ReviewPage AI suggest", () => {
     vi.mocked(fetchPlan).mockResolvedValue(PLAN);
     vi.mocked(fetchTranscript).mockResolvedValue({ language: "en", duration: 60, segments: [] });
     vi.mocked(fetchPeaks).mockResolvedValue({ wav_sha256: "abc", buckets: 0, peaks: [] });
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue(AI_READY_STATUS);
+    vi.mocked(parseReapplyOptions).mockReturnValue({ profile: "default", model: undefined });
   });
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("resolves the episode's profile (not a hardcoded default) for both the setup check and the suggestion request", async () => {
+    vi.mocked(parseReapplyOptions).mockReturnValue({ profile: "spotify", model: undefined });
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue({ ...AI_READY_STATUS, profile: "spotify" });
+    vi.mocked(suggestCutsAI).mockResolvedValue({ ok: true, suggestions: [] });
+
+    const view = mountReviewPage();
+    await flush();
+
+    expect(fetchAiSuggestStatus).toHaveBeenCalledWith("spotify");
+
+    act(() => { view.buttonWithText(t("review.aiSuggest"))?.click(); });
+    await flush();
+
+    expect(suggestCutsAI).toHaveBeenCalledWith("ep1", "part1", "spotify");
+
+    view.unmount();
+  });
+
+  it("explains how to recover when AI suggestions are not configured, and rechecks on demand", async () => {
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue({
+      profile: "default",
+      profile_config_found: true,
+      configured: false,
+      executable_available: false,
+      reasons: ["ai_suggest.command is not set for this profile"],
+    });
+
+    const view = mountReviewPage();
+    await flush();
+
+    // No way to trigger a request while unconfigured -- the suggest button itself is hidden.
+    expect(view.buttonWithText(t("review.aiSuggest"))).toBeFalsy();
+    expect(view.container.textContent).toContain(
+      t("review.aiSetupUnavailable", { profile: "default" })
+    );
+    expect(view.container.textContent).toContain("ai_suggest.command is not set for this profile");
+
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue(AI_READY_STATUS);
+    act(() => { view.buttonWithText(t("review.aiSetupRecheck"))?.click(); });
+    await flush();
+
+    expect(fetchAiSuggestStatus).toHaveBeenCalledTimes(2);
+    expect(view.buttonWithText(t("review.aiSuggest"))).toBeTruthy();
+
+    view.unmount();
+  });
+
+  it("gives actionable, localized recovery instructions for each unavailable-setup cause", async () => {
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue({
+      profile: "default",
+      profile_config_found: false,
+      configured: false,
+      executable_available: false,
+      reasons: ["no profiles/default.yaml or profiles/default.example.yaml found under /repo"],
+    });
+    const missingProfile = mountReviewPage();
+    await flush();
+    expect(missingProfile.container.textContent).toContain(t("review.aiSetupMissingProfile", { profile: "default" }));
+    missingProfile.unmount();
+
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue({
+      profile: "default",
+      profile_config_found: true,
+      configured: false,
+      executable_available: false,
+      reasons: ["ai_suggest.command is not set for this profile"],
+    });
+    const missingCommand = mountReviewPage();
+    await flush();
+    expect(missingCommand.container.textContent).toContain(t("review.aiSetupMissingCommand", { profile: "default" }));
+    missingCommand.unmount();
+
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue({
+      profile: "default",
+      profile_config_found: true,
+      configured: true,
+      executable_available: false,
+      reasons: ["configured command 'claude' was not found on PATH"],
+    });
+    const missingExecutable = mountReviewPage();
+    await flush();
+    expect(missingExecutable.container.textContent).toContain(t("review.aiSetupMissingExecutable"));
+    missingExecutable.unmount();
+  });
+
+  it("distinguishes a failed status check from missing configuration, and lets the user retry", async () => {
+    vi.mocked(fetchAiSuggestStatus).mockRejectedValue(new Error("network error"));
+
+    const view = mountReviewPage();
+    await flush();
+
+    // Must not claim "not set up" when the check itself failed.
+    expect(view.container.textContent).not.toContain(t("review.aiSetupUnavailable", { profile: "default" }));
+    expect(view.container.textContent).toContain(t("review.aiSetupCheckFailed", { message: "network error" }));
+
+    vi.mocked(fetchAiSuggestStatus).mockResolvedValue(AI_READY_STATUS);
+    act(() => { view.buttonWithText(t("review.aiSetupRetry"))?.click(); });
+    await flush();
+
+    expect(view.buttonWithText(t("review.aiSuggest"))).toBeTruthy();
+
+    view.unmount();
   });
 
   it("lists suggestions and lets the user accept one via the existing manual-cut endpoint", async () => {
@@ -207,7 +372,7 @@ describe("ReviewPage AI suggest", () => {
     act(() => { view.buttonWithText(t("review.aiSuggest"))?.click(); });
     await flush();
 
-    expect(suggestCutsAI).toHaveBeenCalledWith("ep1", "part1");
+    expect(suggestCutsAI).toHaveBeenCalledWith("ep1", "part1", "default");
     expect(view.container.textContent).toContain("redundant retake");
     expect(view.container.textContent).toContain("off-topic tangent");
 
@@ -248,15 +413,16 @@ describe("ReviewPage AI suggest", () => {
     view.unmount();
   });
 
-  it("shows an inline error when the AI CLI is not configured", async () => {
-    vi.mocked(suggestCutsAI).mockRejectedValue(new Error("ai_suggest is not configured for this profile"));
+  it("shows a distinct invocation-failure message when a configured CLI request fails", async () => {
+    vi.mocked(suggestCutsAI).mockRejectedValue(new Error("the configured CLI exited non-zero"));
 
     const view = mountReviewPage();
     await flush();
     act(() => { view.buttonWithText(t("review.aiSuggest"))?.click(); });
     await flush();
 
-    expect(view.container.textContent).toContain("ai_suggest is not configured for this profile");
+    expect(view.container.textContent).toContain(t("review.aiInvocationFailedPrefix"));
+    expect(view.container.textContent).toContain("the configured CLI exited non-zero");
 
     view.unmount();
   });

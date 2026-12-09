@@ -1,0 +1,533 @@
+/* Inspector tabs: autopilot queue and audio QC. Desk Dense vocabulary only. */
+.editor-queue,
+.editor-qc {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  font-size: var(--font-size-sm);
+}
+
+.editor-queue .queue-head,
+.editor-qc .qc-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.editor-queue .queue-head label,
+.editor-qc .qc-head label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.editor-queue .queue-meta,
+.editor-qc .qc-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--text-muted);
+}
+
+.editor-queue .queue-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 24px;
+  border-bottom: var(--border-subtle);
+}
+
+/* Fixed columns so a queue scans down, not across: time, kind, editorial mark,
+   reason, confidence, consensus, actions. One row is one decision. */
+.editor-queue .queue-row {
+  display: grid;
+  /* Fixed tracks, not content-sized ones: every row must put Accept under
+     Accept and the confidence gauge under the confidence gauge. The track
+     count here must equal the number of children `.queue-row` renders —
+     review-queue.test.tsx asserts exactly that. */
+  grid-template-columns: 112px 44px 92px minmax(0, 1fr) 124px 80px 184px;
+  align-items: center;
+  column-gap: 6px;
+  min-height: var(--row-height);
+  border-bottom: var(--border-subtle);
+}
+
+.editor-queue .queue-row:hover {
+  background: var(--surface-hover);
+}
+
+.editor-queue .queue-row .editor-range {
+  flex: none;
+  flex-direction: row;
+  gap: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  padding: 0;
+  font-size: var(--font-size-xs);
+}
+
+.editor-queue .queue-kind {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The editorial mark owns a track of its own and keeps it even when the row
+   carries no badge, so a tier list of mixed rows stays aligned. */
+.editor-queue .queue-mark {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.editor-queue .queue-reason {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-queue .queue-conf {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.editor-queue .queue-consensus {
+  display: flex;
+  min-width: 0;
+}
+
+.editor-queue .queue-badge {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  font-size: var(--font-size-xs);
+  border: 1px solid var(--text-muted);
+  border-radius: var(--radius-max);
+  color: var(--text-muted);
+}
+
+.editor-queue .queue-badge.disputed {
+  color: var(--semantic-amber);
+  border-color: color-mix(in srgb, var(--semantic-amber) 55%, transparent);
+}
+
+.editor-queue .queue-badge.approved {
+  color: var(--semantic-green);
+  border-color: color-mix(in srgb, var(--semantic-green) 55%, transparent);
+}
+
+.editor-queue .queue-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+/* Equal-width actions so Accept sits under Accept down the whole queue. */
+.editor-queue .queue-actions .dense-btn {
+  width: 52px;
+  min-width: 52px;
+  height: 22px;
+  padding: 0 4px;
+  overflow: hidden;
+}
+
+/* A and B are one letter and one job; the decision buttons share a width. */
+.editor-queue .queue-actions .dense-btn.narrow {
+  width: 34px;
+  min-width: 34px;
+}
+
+.editor-queue .queue-actions .dense-btn.wide {
+  width: auto;
+  padding: 0 8px;
+}
+
+.editor-queue .queue-state {
+  width: 52px;
+  flex: none;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.editor-queue .queue-why {
+  grid-column: 1 / -1;
+  margin-bottom: 3px;
+}
+
+.editor-queue .queue-why > summary {
+  font-size: var(--font-size-xs);
+  line-height: 15px;
+  color: var(--text-muted);
+}
+
+.editor-queue .queue-why p {
+  margin: 2px 0 2px 14px;
+}
+
+.editor-queue .queue-bar {
+  display: block;
+  flex: 1;
+  height: 6px;
+  background: var(--surface-elevated);
+  border: var(--border-subtle);
+}
+
+.editor-queue .queue-bar i {
+  display: block;
+  height: 100%;
+  background: var(--semantic-blue);
+}
+
+.editor-queue .queue-bar.low i { background: var(--semantic-amber); }
+
+.editor-queue details,
+.editor-qc details {
+  flex-basis: 100%;
+  color: var(--text-muted);
+}
+
+.editor-queue details summary,
+.editor-qc details summary {
+  cursor: pointer;
+}
+
+.editor-qc .qc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.editor-qc .qc-table th {
+  height: 24px;
+  text-align: left;
+  font-family: var(--font-sans);
+  font-size: var(--font-size-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  font-weight: 500;
+  border-bottom: var(--border-subtle);
+}
+
+.editor-qc .qc-table td {
+  height: var(--row-height);
+  border-bottom: var(--border-subtle);
+  white-space: nowrap;
+}
+
+.editor-qc .qc-table td:first-child {
+  font-family: var(--font-sans);
+  white-space: normal;
+}
+
+.editor-qc .qc-table td.qc-num,
+.editor-qc .qc-table th.qc-num {
+  text-align: right;
+  padding-right: 12px;
+}
+
+.editor-qc .qc-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.editor-qc .qc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  list-style: none;
+  padding-inline-start: 0;
+}
+
+.editor-qc .qc-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.editor-qc .qc-span {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.editor-qc .qc-span:hover {
+  color: var(--semantic-blue);
+}
+
+/* Joins from the last export: one row per join, score as a flat bar that reads
+   left to right like every other gauge in the inspector. */
+.editor-qc .qc-joins {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.editor-qc .qc-score {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.editor-qc .qc-score-bar {
+  display: block;
+  width: 60px;
+  height: 6px;
+  background: var(--surface-elevated);
+  border: var(--border-subtle);
+}
+
+.editor-qc .qc-score-bar i {
+  display: block;
+  height: 100%;
+  background: var(--semantic-blue);
+}
+
+/* Loudness over time. The chart is the only picture in the inspector, so it
+   carries no frame of its own: a 1 px rule under the plot and mono stats. */
+.editor-qc .qc-loudness {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: var(--border-subtle);
+}
+
+.editor-qc .qc-loudness-plot {
+  width: 100%;
+  min-width: 0;
+}
+
+.editor-qc .qc-loudness-canvas {
+  display: block;
+  width: 100%;
+  height: 140px;
+}
+
+/* The crosshair is a promise the plot can keep only when a click seeks. */
+.editor-qc .qc-loudness-canvas[data-seekable="true"] {
+  cursor: crosshair;
+}
+
+.editor-qc .qc-loudness-legend,
+.editor-qc .qc-loudness-overshoots {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  margin: 0;
+}
+
+.editor-qc .qc-loudness-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px 8px;
+  border-top: var(--border-subtle);
+  padding-top: 6px;
+}
+
+.editor-qc .qc-loudness-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.editor-qc .qc-loudness-stat .mono {
+  color: var(--text-primary);
+  text-align: right;
+}
+
+/* The join score is evidence from the last export, not this row's decision:
+   it sits behind the confidence number in muted ink. */
+.editor-queue .queue-join {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.editor-queue [role="alert"],
+.editor-qc [role="alert"] {
+  color: var(--semantic-red);
+}
+
+@media (max-width: 760px) {
+  .editor-qc .qc-table-wrap { overflow-x: auto; }
+  /* Four narrow cells become two rows of two rather than four unreadable ones. */
+  .editor-qc .qc-loudness-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* No room for six columns: the row wraps and keeps its reading order. */
+  .editor-queue .queue-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
+  /* Flex, not grid: an unbadged row would otherwise spend a gap on nothing.
+     Safe only here — hiding the cell in the grid would shift every track. */
+  .editor-queue .queue-mark:empty { display: none; }
+  .editor-queue .queue-reason { flex: 1 1 100%; white-space: normal; }
+  /* Four children now (audition A/B, a mode select and Accept): let them wrap
+     rather than overflow when a translated option label runs long. */
+  .editor-queue .queue-actions { flex: 1 1 100%; justify-content: flex-start; flex-wrap: wrap; }
+  .editor-queue .queue-conf { width: auto; flex: 1 1 120px; }
+}
+
+/* Editorial pass: the header block above the tiers. Rows, not cards: a time,
+   a line of text, and at most one action each. */
+.editor-editorial {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: var(--border-subtle);
+}
+
+.editor-editorial .editorial-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.editor-editorial .editorial-head label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.editor-editorial .editorial-summary { color: var(--text-primary); }
+
+.editor-editorial .editorial-meta { font-size: var(--font-size-xs); color: var(--text-muted); }
+
+.editor-editorial .editorial-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding-top: 6px;
+}
+
+.editor-editorial .editorial-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--row-height);
+  border-bottom: var(--border-subtle);
+}
+
+.editor-editorial .editorial-row .editor-range {
+  flex: 0 0 auto;
+  flex-direction: row;
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.editor-editorial .editorial-text {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.editor-editorial .editorial-dropped { color: var(--text-muted); font-size: var(--font-size-xs); }
+
+/* Severity as three ticks: filled ones are the level, the rest stay outlines. */
+.severity-ticks {
+  display: inline-flex;
+  flex: none;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.severity-ticks i {
+  width: 3px;
+  height: 9px;
+  background: var(--surface-elevated);
+  border: var(--border-subtle);
+}
+
+.severity-ticks i.on { background: var(--semantic-amber); border-color: var(--semantic-amber); }
+
+.editor-queue .queue-badge.kind {
+  font-family: var(--font-mono);
+  letter-spacing: 0.06em;
+}
+
+.editor-queue .queue-badge.kind.tighten {
+  color: var(--semantic-blue);
+  border-color: color-mix(in srgb, var(--semantic-blue) 55%, transparent);
+}
+
+/* Cut or mute for one queue row: it sits inside the actions cell, so the grid
+   keeps its column count. */
+.editor-queue .queue-mode {
+  height: 22px;
+  padding: 0 2px;
+  font-size: var(--font-size-xs);
+  background: var(--surface-bg);
+  border: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+/* Episodes tab: one row per episode the splits produce. A table read at a
+   glance -- number and times in tabular figures, the title editable in place,
+   no decoration between the rows but the hairline. */
+.editor-episodes { display: flex; flex-direction: column; gap: 8px; }
+
+.editor-episodes .episodes-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.editor-episodes .episodes-head .mono { color: var(--text-muted); font-size: var(--font-size-xs); }
+
+.editor-episodes > p { font-size: var(--font-size-xs); color: var(--text-muted); margin: 0; }
+
+.editor-episodes .episodes-rows { display: flex; flex-direction: column; }
+
+.editor-episodes .episode-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--row-height);
+  border-bottom: var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.editor-episodes .episode-number { flex: 0 0 auto; width: 52px; text-align: right; color: var(--text-primary); }
+
+.editor-episodes .episode-title { flex: 1 1 120px; min-width: 0; font-size: var(--font-size-sm); color: var(--text-primary); }
+
+.editor-episodes .editor-range {
+  flex: 0 0 auto;
+  flex-direction: row;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.editor-episodes .episode-edited { font-size: var(--font-size-xs); color: var(--text-muted); white-space: nowrap; }
+
+.editor-episodes .episode-source { font-size: var(--font-size-xs); color: var(--text-muted); white-space: nowrap; }

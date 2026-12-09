@@ -7,15 +7,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .audit import audit_plan, sha256_of_file
-from .config import AppConfig, PauseConfig
+from .config import (
+    AppConfig,
+    LoudnessConfig,
+    PauseConfig,
+    effective_loudness_target_i,
+    part_loudness_targets,
+    relative_level_offset,
+)
 from .ffmpeg import run_ffmpeg, run_ffprobe_json
-from .plan import EditPlan, PlanItem, ProfileInfo, SourceInfo, SCHEMA_ID, save_plan
+from .plan import EditPlan, PlanItem, ProfileInfo, RenderSettings, SourceInfo, SCHEMA_ID, save_plan
 from .probe import probe_audio, probe_audio_format
 
 _TIMESTAMP = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)"
 _START = re.compile(rf"silence_start:\s*({_TIMESTAMP})")
 _END = re.compile(rf"silence_end:\s*({_TIMESTAMP})")
-_RELATIVE_NOISE = re.compile(r"^\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*LU\s*$", re.IGNORECASE)
 
 # Used for a relative threshold when the file's integrated loudness cannot be
 # measured (digital silence / non-finite): the pre-0.1.0 absolute default.
@@ -31,13 +37,16 @@ def resolve_noise_threshold(noise: str, integrated_lufs: float | None) -> str:
     -35 LUFS raw recording `-35dB`. A fixed dBFS threshold cannot serve both:
     the same programme sits ~20 dB higher after `clean`, so `-35dB` finds no
     pause longer than a breath on normalised audio.
+
+    The `LU` grammar is `config.relative_level_offset`, shared with
+    `splice.silence_db`, so the two thresholds cannot drift apart.
     """
-    match = _RELATIVE_NOISE.match(str(noise))
-    if not match:
+    offset = relative_level_offset(noise)
+    if offset is None:
         return str(noise).strip()
     if integrated_lufs is None or not math.isfinite(integrated_lufs):
         return ABSOLUTE_NOISE_FALLBACK
-    return f"{integrated_lufs + float(match.group(1)):.2f}dB"
+    return f"{integrated_lufs + offset:.2f}dB"
 
 
 def detect_silences(
@@ -47,7 +56,7 @@ def detect_silences(
 ) -> list[tuple[float, float]]:
     config = config or AppConfig()
     pauses = config.pauses or PauseConfig()
-    if integrated_lufs is None and _RELATIVE_NOISE.match(str(pauses.noise)):
+    if integrated_lufs is None and relative_level_offset(pauses.noise) is not None:
         integrated_lufs = probe_audio(audio_path, config).get("input_i")
     noise = resolve_noise_threshold(pauses.noise, integrated_lufs)
     ffmpeg_args = ["-i", str(audio_path), "-af", f"silencedetect=noise={noise}:d={pauses.min_duration:g}", "-f", "null", "-"]
@@ -117,7 +126,7 @@ def build_pause_plan(
 ) -> EditPlan:
     config = config or AppConfig()
     p = config.pauses or PauseConfig()
-    if integrated_lufs is None and _RELATIVE_NOISE.match(str(p.noise)):
+    if integrated_lufs is None and relative_level_offset(p.noise) is not None:
         info = probe_audio(audio_path, config)
         integrated_lufs = info.get("input_i")
         duration = info["duration"]
@@ -145,8 +154,23 @@ def build_pause_plan(
     predicted = duration - sum(item.end-item.start for item in items)
     if items:
         predicted -= crossfade * len(items)  # complement yields one join per cut
+    # The plan carries the delivery targets its profile resolved (preset, true
+    # peak rule, dual-mono compensation for a mono source), so every later
+    # reader -- the editor, the QC tab, a render from a saved plan -- sees the
+    # same pair of numbers `clean` rendered this part to. That is the voice
+    # chain's pair, which a profile may point somewhere other than the episode
+    # master; quoting the top-level pair here would report the part off-target
+    # by the size of that override.
+    loudness_policy = config.loudness or LoudnessConfig()
+    part_target_i, part_target_tp = part_loudness_targets(config)
+    render_target_i, _compensated = effective_loudness_target_i(
+        part_target_i, channels=channels,
+        dual_mono_compensation=loudness_policy.dual_mono_compensation,
+    )
     plan = EditPlan(schema=SCHEMA_ID, created=datetime.now(timezone.utc).isoformat(), source=source,
-                    profile=profile, items=items, predicted_duration=max(0.0, predicted))
+                    profile=profile, items=items, predicted_duration=max(0.0, predicted),
+                    render=RenderSettings(loudness_target_i=render_target_i,
+                                          loudness_target_tp=part_target_tp))
     result = audit_plan(plan, audio_path)
     if not result.ok:
         raise ValueError("pause plan failed audit: " + "; ".join(result.errors))

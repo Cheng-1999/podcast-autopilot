@@ -85,7 +85,7 @@ export const TOUR_STEPS: TourStep[] = [
   {
     id: "item-list",
     anchor: "item-list",
-    route: { kind: "episode", suffix: "/review" },
+    route: { kind: "episode", suffix: "/editor" },
     titleKey: "tour.step.itemList.title",
     bodyKey: "tour.step.itemList.body",
     placement: "left",
@@ -93,7 +93,7 @@ export const TOUR_STEPS: TourStep[] = [
   {
     id: "waveform",
     anchor: "waveform",
-    route: { kind: "episode", suffix: "/review" },
+    route: { kind: "episode", suffix: "/editor" },
     titleKey: "tour.step.waveform.title",
     bodyKey: "tour.step.waveform.body",
     placement: "bottom",
@@ -101,7 +101,7 @@ export const TOUR_STEPS: TourStep[] = [
   {
     id: "review-reapply",
     anchor: "review-reapply",
-    route: { kind: "episode", suffix: "/review" },
+    route: { kind: "episode", suffix: "/editor" },
     titleKey: "tour.step.reviewReapply.title",
     bodyKey: "tour.step.reviewReapply.body",
     placement: "bottom",

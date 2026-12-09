@@ -1,0 +1,14 @@
+{
+  "case_id": "case_04_punchline_emphasis",
+  "title": "Dramatic pause preceding punchline",
+  "description": "Intentional rhetorical pause before key conclusion; must NOT be cut.",
+  "duration": 10.0,
+  "gold_cuts": [],
+  "gold_protected": [
+    {
+      "start": 4.0,
+      "end": 5.8,
+      "label": "intentional dramatic silence"
+    }
+  ]
+}

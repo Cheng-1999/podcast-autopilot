@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable, Optional
 
 from .config import AppConfig, DEFAULT_FILLER_WORDS, DEFAULT_MODELS_DIR
 from .plan import PlanItem
@@ -77,6 +79,9 @@ def transcribe_audio(
     compute_type: str = "int8",
     beam_size: int = 1,
     language: str | None = None,
+    progress: Optional[Callable[[float, int, Optional[int]], None]] = None,
+    *,
+    on_progress: Optional[Callable[[float, int, Optional[int]], None]] = None,
 ) -> dict:
     """Transcribe audio with faster-whisper (CTranslate2, CPU, int8), auto-detecting its spoken language.
 
@@ -94,6 +99,11 @@ def transcribe_audio(
     corrupt their transcripts. The post-pass's changed-character count is
     logged in the returned dict under "opencc_chars_changed" (0 when the
     language isn't Chinese).
+
+    If provided, `progress` (or `on_progress`) is called periodically during
+    segment generation with (fraction, current_segment_index, total_or_none)
+    throttled to ~1 call/sec or every 5 segments, and guaranteed to emit on
+    the final segment so progress reaches ~1.0.
     """
     from faster_whisper.audio import decode_audio
 
@@ -124,10 +134,19 @@ def transcribe_audio(
 
         converter = opencc.OpenCC("s2twp")
 
+    cb = progress or on_progress
+    last_emit_time = time.monotonic()
+    last_emit_idx = -1
+    last_seg = None
+    last_idx = -1
+    duration = getattr(info, "duration", None)
+
     segments: list[Segment] = []
     before_parts: list[str] = []
     after_parts: list[str] = []
     for idx, seg in enumerate(raw_segments):
+        last_idx = idx
+        last_seg = seg
         raw_text = seg.text.strip()
         text = converter.convert(raw_text) if converter else raw_text
         before_parts.append(raw_text)
@@ -142,6 +161,19 @@ def transcribe_audio(
             for w in (seg.words or [])
         ]
         segments.append(Segment(id=idx, start=seg.start, end=seg.end, text=text, words=words))
+
+        if cb is not None:
+            now = time.monotonic()
+            segments_since = idx - last_emit_idx
+            if (now - last_emit_time >= 1.0) or (segments_since >= 5):
+                fraction = min(1.0, max(0.0, seg.end / duration)) if duration and duration > 0 else 0.0
+                cb(fraction, idx, None)
+                last_emit_time = now
+                last_emit_idx = idx
+
+    if cb is not None and last_seg is not None and last_emit_idx != last_idx:
+        fraction = min(1.0, max(0.0, last_seg.end / duration)) if duration and duration > 0 else 1.0
+        cb(fraction, last_idx, None)
 
     chars_changed = _count_changed_chars("".join(before_parts), "".join(after_parts))
 
@@ -173,6 +205,14 @@ def words_from_transcript(data: dict) -> list[Word]:
         for w in seg["words"]:
             words.append(Word(word=w["word"], start=w["start"], end=w["end"], probability=w["probability"]))
     return words
+
+
+def segments_from_transcript(data: dict) -> list[Segment]:
+    """Rebuild `Segment` objects from a loaded transcript.json (see `redundancy.detect_repeats`)."""
+    return [
+        Segment(id=seg["id"], start=seg["start"], end=seg["end"], text=seg["text"])
+        for seg in data["segments"]
+    ]
 
 
 def _format_srt_timestamp(seconds: float) -> str:
@@ -457,15 +497,17 @@ def merge_filler_items(
             cand_word = c.get("word", "")
             cand_prob = c.get("probability", 1.0)
             reason = f"filler:{cand_word} p={cand_prob:.2f}" if cand_word else (match.reason or "filler")
-            updated = PlanItem(
-                id=match.id,
-                kind=match.kind,
-                start=c["start"],
-                end=c["end"],
-                reason=reason,
-                enabled=match.enabled,
-            )
-            kept.append(updated)
+            # `model_copy`, never a fresh `PlanItem`: rebuilding the item drops
+            # every per-item override a human set on it -- `mode` ("mute" keeps
+            # the span in the output), `gain_db`, the fade fields, `splice` and
+            # `provenance`. Re-running plan-fillers after a replan silently
+            # turned a muted filler back into a real removal (Part F review H3).
+            kept.append(match.model_copy(update={
+                "start": c["start"],
+                "end": c["end"],
+                "reason": reason,
+                "confidence": float(cand_prob) if cand_word else match.confidence,
+            }))
         else:
             unmatched.append(c)
 
@@ -504,6 +546,7 @@ def filler_plan_items(
                 end=round(end, 3),
                 reason=f"filler:{c['word']} p={c['probability']:.2f}",
                 enabled=False,
+                confidence=float(c["probability"]),
             )
         )
     return items

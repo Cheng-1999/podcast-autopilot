@@ -34,6 +34,14 @@ bgm: null
 # Chapter markers on the final assembled timeline ("mm:ss" or "hh:mm:ss").
 # Every start must fall inside the assembled episode; the placeholder parts
 # are 20 s each, so "00:20" is where the second part begins.
+#
+# Publishing one recording as several episodes does not live here: episode
+# boundaries are per part and live in that part's plan.json as `splits`, so
+# they can be checked against the edit (a boundary may not fall inside a cut,
+# a mute or a protected region). Add one in the editor's Episodes tab, or:
+#   python -m podcast_autopilot splits examples/episode.example.yaml #       --part example-part-1 --at 00:10 --title "Episode 4" --episode 4
+# Each split's chapters are taken from the list below and re-based onto that
+# episode's own timeline.
 chapters:
   - start: "00:00"
     title: "Intro"

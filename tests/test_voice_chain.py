@@ -1,8 +1,40 @@
 from pathlib import Path
+import pytest
 
-from podcast_autopilot.config import AppConfig, VoiceChainConfig, load_config
+from podcast_autopilot.config import AppConfig, LoudnessConfig, VoiceChainConfig, load_config
 from podcast_autopilot.ffmpeg import generate_synthetic_audio
 from podcast_autopilot.voice_chain import build_filtergraph, clean_audio
+
+
+@pytest.mark.parametrize("engine", ["off", "afftdn", "noisereduce"])
+def test_cleanup_preserves_distinct_stereo_channels(tmp_path, engine):
+    import json
+    import numpy as np
+    from scipy.io import wavfile
+    from podcast_autopilot.ffmpeg import run_ffprobe_json
+
+    sr = 24000
+    time = np.arange(sr * 10) / sr
+    # Separate tones expose downmixing, channel duplication and channel swaps.
+    stereo = np.column_stack([0.08 * np.sin(2 * np.pi * 440 * time), 0.04 * np.sin(2 * np.pi * 880 * time)]).astype(np.float32)
+    source = tmp_path / "stereo.wav"
+    wavfile.write(source, sr, stereo)
+    config = AppConfig(voice_chain=VoiceChainConfig(denoise_engine=engine))
+    output, receipt = clean_audio(source, tmp_path / "out", config)
+    rate, rendered = wavfile.read(output)
+    assert rate == sr and rendered.ndim == 2 and rendered.shape[1] == 2
+    assert abs(len(rendered) - len(stereo)) < sr * 0.05
+    frequencies = np.fft.rfftfreq(len(rendered), 1 / sr)
+    spectrum = abs(np.fft.rfft(rendered, axis=0))
+    left_tone = spectrum[np.argmin(abs(frequencies - 440))]
+    right_tone = spectrum[np.argmin(abs(frequencies - 880))]
+    assert left_tone[0] > left_tone[1] * 20
+    assert right_tone[1] > right_tone[0] * 20
+    assert run_ffprobe_json(output, config)["streams"][0]["channels"] == 2
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    assert data["source"]["channels"] == data["output"]["channels"] == 2
+    assert abs(data["verification"]["lufs"] + 16) <= 1
+    assert data["verification"]["true_peak_dbtp"] <= -1
 
 
 def test_filtergraph_contains_tunable_cleanup_chain():
@@ -16,7 +48,11 @@ def test_filtergraph_contains_tunable_cleanup_chain():
 def test_afftdn_fallback_produces_loudness_and_receipt(tmp_path: Path):
     source = tmp_path / "synthetic.wav"
     generate_synthetic_audio(source, duration=30)
-    config = AppConfig(voice_chain=VoiceChainConfig(denoise_engine="afftdn"))
+    # A mono fixture: dual-mono compensation is switched off explicitly so the
+    # assertion below stays the -16 LUFS one it has always been, rather than
+    # being loosened to cover both targets.
+    config = AppConfig(voice_chain=VoiceChainConfig(denoise_engine="afftdn"),
+                       loudness=LoudnessConfig(dual_mono_compensation=False))
     output, receipt = clean_audio(source, tmp_path / "out", config)
     assert output.is_file()
     data = __import__("json").loads(receipt.read_text(encoding="utf-8"))
@@ -55,7 +91,8 @@ def test_quiet_take_with_full_scale_transient_hits_targets(tmp_path: Path):
         "[quiet][bump]amix=inputs=2:duration=first:normalize=0[out]",
         "-map", "[out]", "-ar", "44100", "-ac", "1", "-c:a", "pcm_f32le", str(source),
     ])
-    config = AppConfig(voice_chain=VoiceChainConfig(denoise_engine="off"))
+    config = AppConfig(voice_chain=VoiceChainConfig(denoise_engine="off"),
+                       loudness=LoudnessConfig(dual_mono_compensation=False))
     output, receipt = clean_audio(source, tmp_path / "out", config)
     data = __import__("json").loads(receipt.read_text(encoding="utf-8"))
     assert -40 <= float(data["input_loudness"]["input_i"]) <= -30

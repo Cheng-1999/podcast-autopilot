@@ -1,0 +1,147 @@
+.audio-editor { display: flex; flex-direction: column; gap: 10px; }
+.editor-header, .editor-header > div, .editor-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+/* One row: identity, part select, then the draft actions hard right. */
+.editor-header { gap: 8px; background: var(--surface-panel); border: var(--border-subtle); border-radius: var(--radius-max); padding: 6px 12px; }
+.editor-header h1 { font-size: 16px; margin: 0; }
+.editor-title { flex: 1 1 auto; min-width: 0; gap: 8px; }
+.editor-title > span { color: var(--text-muted); font-size: var(--font-size-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.editor-actions { gap: 6px; justify-content: flex-end; }
+.editor-backup { color: var(--text-muted); font-size: var(--font-size-xs); }
+.audio-editor h2 { font-size: var(--font-size-md); margin: 0 0 8px; }
+.audio-editor p { color: var(--text-muted); font-size: var(--font-size-base); margin: 6px 0; }
+.editor-surface, .editor-preview, .editor-items { background: var(--surface-panel); border: var(--border-subtle); border-radius: var(--radius-max); padding: 12px; }
+.editor-stage { display: flex; flex-direction: column; gap: 8px; padding: 12px; }
+.editor-timeline { display: block; width: 100%; height: 200px; cursor: crosshair; touch-action: none; }
+.editor-overview { display: block; width: 100%; cursor: pointer; touch-action: none; border: var(--border-subtle); }
+.audio-editor audio { display: block; width: 100%; height: 34px; margin: 0; }
+/* The transport is custom: the element still carries the audio, it just has
+   nothing of its own to show. */
+.editor-transport audio { display: none; }
+.transport-play { width: 34px; padding: 0; font-family: var(--font-mono); font-size: var(--font-size-sm); }
+.transport-clock { font-variant-numeric: tabular-nums; color: var(--text-primary); font-size: var(--font-size-sm); white-space: nowrap; }
+.transport-seek { flex: 1 1 160px; min-width: 90px; height: 4px; padding: 0; cursor: pointer; appearance: none; -webkit-appearance: none; border: var(--border-subtle); border-radius: var(--radius-max); }
+.transport-seek::-webkit-slider-thumb { -webkit-appearance: none; width: 3px; height: 12px; border: 0; background: var(--text-primary); }
+.transport-seek::-moz-range-thumb { width: 3px; height: 12px; border: 0; border-radius: 0; background: var(--text-primary); }
+.editor-toolbar label { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: var(--font-size-sm); min-width: 0; }
+.editor-toolbar input[type=number] { width: 88px; }
+.audio-editor input[type=number], .audio-editor select { background: var(--surface-bg); border: var(--border-subtle); color: var(--text-primary); border-radius: var(--radius-max); padding: 5px 7px; font-size: var(--font-size-sm); max-width: 100%; min-width: 0; }
+.editor-toolbar input, .editor-header select { accent-color: #62d5b8; }
+/* Keyboard equivalent of dragging the minimap: same offset, a hairline tall. */
+.editor-scroll { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--font-size-xs); color: var(--text-muted); }
+.editor-scroll input { flex: 1; min-width: 60px; height: 4px; padding: 0; appearance: none; -webkit-appearance: none; background: var(--surface-elevated); border: var(--border-subtle); border-radius: var(--radius-max); }
+.editor-scroll input::-webkit-slider-thumb { -webkit-appearance: none; width: 10px; height: 10px; border: 0; background: var(--semantic-blue); }
+.editor-scroll input::-moz-range-thumb { width: 10px; height: 10px; border: 0; border-radius: 0; background: var(--semantic-blue); }
+.editor-selection, .editor-item-inspector { padding-top: 8px; border-top: var(--border-subtle); }
+.editor-status { flex: 0 0 auto; color: #62d5b8; font-size: var(--font-size-sm); }
+.editor-shortcuts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 12px; padding-top: 6px; border-top: var(--border-subtle); }
+.shortcut-chip { display: inline-flex; align-items: center; gap: 5px; font-size: var(--font-size-xs); color: var(--text-muted); }
+.editor-shortcuts .kbd-hint { margin-left: 0; }
+.audio-editor .editor-error { white-space: pre-wrap; color: var(--semantic-red); padding: 8px 0; }
+.editor-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; align-items: start; }
+.editor-transcript, .editor-inspector { min-width: 0; }
+.editor-inspector { display: flex; flex-direction: column; gap: 8px; background: var(--surface-panel); border: var(--border-subtle); border-radius: var(--radius-max); padding: 10px; }
+.editor-tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: var(--border-subtle); padding-bottom: 8px; }
+.editor-tabs [role=tab] { font-size: var(--font-size-xs); text-transform: uppercase; letter-spacing: .06em; }
+.editor-panel { min-width: 0; max-height: 480px; overflow: auto; }
+.editor-panel .editor-surface, .editor-panel .editor-preview, .editor-panel .editor-items { border: none; background: none; padding: 0; }
+.editor-panel .editor-preview, .editor-panel .editor-surface { margin-bottom: 12px; }
+.editor-item { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 0; border-bottom: var(--border-subtle); }
+.editor-revert { flex: 0 0 auto; }
+.editor-item label { font-size: var(--font-size-sm); display: flex; align-items: center; gap: 5px; }
+.editor-ab { display: flex; gap: 4px; }
+.editor-gain { font-size: var(--font-size-xs); color: var(--text-muted); }
+.editor-range { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 1; min-width: 0; background: none; border: none; color: var(--text-primary); cursor: pointer; text-align: left; overflow-wrap: anywhere; font-size: var(--font-size-sm); }
+
+/* Transcript-driven editing */
+.editor-transcript-pane { display: flex; flex-direction: column; height: 520px; background: var(--surface-panel); border: var(--border-subtle); border-radius: var(--radius-max); overflow: hidden; }
+.tx-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-bottom: var(--border-subtle); background: var(--surface-elevated); }
+.tx-head .tx-search { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.tx-head input { width: 120px; max-width: 100%; min-width: 0; }
+/* The hit counter is a running position, not a label: mono digits so it
+   does not reflow as it counts up. */
+.tx-count { font-size: var(--font-size-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tx-step { padding: 0 7px; min-width: 24px; }
+.tx-body { flex: 1; overflow-y: auto; padding: 6px 10px; font-size: var(--font-size-base); line-height: 1.7; }
+/* Word spans carry their own separators, so the line must keep them verbatim:
+   English tokens arrive as " career", Chinese words with no space at all. */
+.tx-seg { margin: 0 0 6px; color: var(--text-primary); white-space: pre-wrap; }
+.tx-time { background: none; border: none; padding: 0 6px 0 0; color: var(--text-muted); font-size: var(--font-size-xs); cursor: pointer; font-variant-numeric: tabular-nums; }
+.tx-word { cursor: text; border-radius: var(--radius-max); }
+.tx-word:hover { background: var(--surface-hover); }
+.tx-active { background: var(--surface-active); color: var(--text-primary); }
+.tx-cut { color: var(--semantic-red); text-decoration: line-through; }
+/* Muted words keep their place on the clock: grey, struck through, never the
+   red of audio that will be gone. */
+.tx-mute { color: var(--text-muted); text-decoration: line-through; }
+.tx-proposal { color: var(--semantic-amber); text-decoration: underline dotted; text-underline-offset: 3px; }
+.tx-protect { background: color-mix(in srgb, var(--semantic-amber) 18%, transparent); }
+/* Splice strip: what the engine will do to this cut, then the overrides that
+   overrule it. One line of its own under the gain and fade fields. */
+.join-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; flex: 1 1 100%; padding-top: 6px; border-top: var(--border-subtle); }
+.join-strip .join-line { flex: 1 1 260px; min-width: 0; font-size: var(--font-size-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+/* A failed preview is the only thing the strip can tell the user: red, not
+   muted body text at the same size as a successful line. */
+.join-strip .join-line[data-join-status="failed"] { color: var(--semantic-red); }
+.join-strip label { display: flex; align-items: center; gap: 6px; font-size: var(--font-size-xs); color: var(--text-muted); }
+.join-strip input[type=number] { width: 72px; }
+
+.audio-editor button:focus-visible, .audio-editor input:focus-visible, .audio-editor a:focus-visible, .tx-word:focus-visible { outline: 2px solid #62d5b8; outline-offset: 3px; }
+
+@media (max-width: 760px) {
+  .editor-columns { grid-template-columns: 1fr; }
+  .editor-selection label, .editor-item-inspector label, .editor-transport label { flex: 1; min-width: 110px; }
+  .editor-header h1 { font-size: 15px; }
+  .editor-title { flex: 1 1 100%; }
+  .editor-actions { flex: 1 1 100%; justify-content: flex-start; }
+  .editor-shortcuts { justify-content: flex-start; }
+  .editor-transcript-pane { height: 360px; }
+  .editor-panel { max-height: none; }
+}
+
+/* Editorial pass marks: read-only decoration over the words. A kept passage
+   opens with a faint green rule; a structure boundary is a hairline with the
+   section name above the segment it starts. */
+.tx-keep { background: color-mix(in srgb, var(--semantic-green) 8%, transparent); }
+.tx-keep-open { border-left: 2px solid color-mix(in srgb, var(--semantic-green) 55%, transparent); padding-left: 3px; }
+.tx-structure { display: flex; align-items: center; margin: 10px 0 2px; padding-top: 4px; border-top: var(--border-subtle); }
+.tx-structure-title { font-size: var(--font-size-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--text-muted); }
+/* An episode boundary is a harder line than a section: the same white dashed
+   rule the minimap and the timeline draw, with the episode number on it. */
+.tx-split { gap: 6px; margin-top: 16px; border-top: 1px dashed var(--text-primary); }
+.tx-split .tx-split-number { font-size: var(--font-size-xs); color: var(--text-primary); }
+.tx-split .tx-structure-title { color: var(--text-primary); }
+/* Search hits, drawn last so the word you are hunting wins over every other
+   decoration. The current hit is ringed with an inset shadow rather than a
+   border: an inline span inside pre-wrap text must not reflow the line. */
+.tx-hit { background: color-mix(in srgb, var(--semantic-amber) 8%, transparent); }
+.tx-hit-current { background: color-mix(in srgb, var(--semantic-amber) 26%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--semantic-amber) 70%, transparent); }
+.editor-notice { color: var(--text-muted); font-size: var(--font-size-sm); }
+
+/* The chapter JSON when the clipboard is out of reach: plain, selectable, and
+   read-only — it is a copy target, not a field. */
+.editor-chapters-json {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font-size: var(--font-size-xs);
+  color: var(--text-primary);
+  background: var(--surface-elevated);
+  border: var(--border-subtle);
+}
+
+/* Render jobs: one thin bar, the percent in tabular figures, and the state in
+   words. Nothing animates; the width is the whole report. */
+.render-job { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: var(--font-size-xs); color: var(--text-muted); }
+.render-bar { display: block; flex: 1 1 120px; max-width: 220px; height: 3px; background: var(--surface-elevated); }
+.render-bar i { display: block; height: 100%; background: var(--semantic-blue); }
+.render-job .mono { font-variant-numeric: tabular-nums; color: var(--text-primary); }
+.editor-preview .mono { font-variant-numeric: tabular-nums; }
+
+/* Cut or mute: two buttons, the active one carrying the accent. A segmented
+   control, not a dropdown, because the choice is one bit. */
+.editor-mode { display: inline-flex; align-items: center; gap: 6px; }
+.editor-mode .dense-btn { min-width: 48px; }
+/* MUTE on an edit row: the span stays, its audio does not. */
+.editor-badge { font-size: var(--font-size-xs); letter-spacing: .06em; color: var(--text-muted); border: var(--border-subtle); padding: 0 4px; }

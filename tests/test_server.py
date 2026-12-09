@@ -14,7 +14,7 @@ from podcast_autopilot.audit import audit_plan, sha256_of_file
 from podcast_autopilot.ffmpeg import generate_synthetic_audio
 from podcast_autopilot.plan import EditPlan, PlanItem, ProfileInfo, SourceInfo
 from podcast_autopilot.server import create_app
-from podcast_autopilot.server.routes import _carve_manual_cut
+from podcast_autopilot.server.routes import _carve_manual_cut, _next_manual_cut_id
 
 
 def _make_project(tmp_path: Path) -> Path:
@@ -225,7 +225,7 @@ def test_run_job_completes_and_sse_covers_every_stage(client):
 
     started = {e["stage"] for e in events if e["event"] == "started"}
     finished = {e["stage"] for e in events if e["event"] == "finished"}
-    for stage in ("probe", "clean", "plan-pauses", "transcribe", "plan-fillers", "audit", "apply", "assemble"):
+    for stage in ("probe", "clean", "plan-pauses", "transcribe", "plan-fillers", "plan-repeats", "autopilot", "audit", "apply", "assemble"):
         assert stage in started, (stage, events)
         assert stage in finished, (stage, events)
 
@@ -396,15 +396,29 @@ def test_add_manual_cut_persists_and_rejects_overlap(client):
     assert added["reason"] == "test manual cut"
     assert added["enabled"] is True
 
-    # A second cut overlapping the one just added must be rejected without
-    # touching the file (audit_plan's overlap check is fail-closed).
-    before = plan_path.read_text(encoding="utf-8")
-    bad_resp = c.post(
+    # Part E1: a second cut over the same range absorbs the one just added
+    # rather than being refused -- and says which id it swallowed.
+    second = c.post(
         "/api/episodes/episode.example/parts/part1/plan/cuts",
         json={"start": 0.0, "end": min(0.05, duration / 4)},
     )
+    assert second.status_code == 200, second.text
+    assert second.json()["absorbed"] == ["manual-0001"]
+    after = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert [it["id"] for it in after["items"] if it["kind"] == "cut"] == ["manual-0002"]
+    absorbing = next(it for it in after["items"] if it["id"] == "manual-0002")
+    assert "absorbs: manual-0001" in absorbing["reason"]
+
+    # A mute over the same range absorbs nothing, so the overlap is still
+    # refused and the file is untouched.
+    before = plan_path.read_text(encoding="utf-8")
+    bad_resp = c.post(
+        "/api/episodes/episode.example/parts/part1/plan/cuts",
+        json={"start": 0.0, "end": min(0.05, duration / 4), "mode": "mute"},
+    )
     assert bad_resp.status_code == 422
     assert bad_resp.json()["errors"]
+    assert bad_resp.json()["refused"] == "overlap"
     assert plan_path.read_text(encoding="utf-8") == before
 
     # end <= start is a plain 422, not a 500.
@@ -413,6 +427,95 @@ def test_add_manual_cut_persists_and_rejects_overlap(client):
         json={"start": 1.0, "end": 1.0},
     )
     assert invalid_resp.status_code == 422
+
+
+def test_manual_cut_endpoint_and_carve_produce_the_same_items(client):
+    """Part E1 acceptance: the endpoint is `plan.absorb_for_cut` and nothing else.
+
+    Same input, same items -- so the editor's own absorption (which mirrors the
+    shared rule client-side) cannot drift away from what a save produces.
+    """
+    from podcast_autopilot.plan import absorb_for_cut, load_plan
+
+    c, root = client
+    run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    _wait_for_job(c, run_resp.json()["id"])
+
+    plan_path = root / "out" / "episode.example" / "parts" / "part1" / "plan.json"
+    before = load_plan(plan_path)
+    keep = next(item for item in before.items if item.kind == "keep")
+    start, end = keep.start, keep.start + (keep.end - keep.start) / 10
+
+    expected = absorb_for_cut(before.items, start, end, mode="cut")
+    reason = "parity" if not expected.absorbed else f"parity (absorbs: {', '.join(expected.absorbed)})"
+    expected_items = sorted(
+        [*expected.items, PlanItem(id=_next_manual_cut_id(before.items), kind="cut",
+                                   start=start, end=end, reason=reason, enabled=True)],
+        key=lambda item: item.start,
+    )
+
+    resp = c.post("/api/episodes/episode.example/parts/part1/plan/cuts",
+                  json={"start": start, "end": end, "reason": "parity"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["absorbed"] == expected.absorbed
+
+    saved = load_plan(plan_path)
+    assert [(item.id, item.kind, item.start, item.end, item.enabled, item.reason) for item in saved.items] == [
+        (item.id, item.kind, item.start, item.end, item.enabled, item.reason) for item in expected_items
+    ]
+
+    # The case the range above provably cannot reach: cuts and keeps are a
+    # non-overlapping partition, so a range *inside a keep* can never cover a
+    # cut and `absorbed` is always []. Draw two small cuts first, then one that
+    # swallows both, and check the endpoint reports and saves the absorption.
+    span = keep.end - keep.start
+    for a, b in ((0.20, 0.205), (0.22, 0.225)):
+        small = c.post("/api/episodes/episode.example/parts/part1/plan/cuts",
+                       json={"start": keep.start + span * a, "end": keep.start + span * b,
+                             "reason": "small"})
+        assert small.status_code == 200, small.text
+    swallowed = [item.id for item in load_plan(plan_path).items
+                 if item.kind == "cut" and item.reason == "small"]
+    assert len(swallowed) == 2
+
+    before_big = load_plan(plan_path)
+    big_start, big_end = keep.start + span * 0.19, keep.start + span * 0.24
+    expected_big = absorb_for_cut(before_big.items, big_start, big_end, mode="cut")
+    assert expected_big.absorbed == swallowed
+    big = c.post("/api/episodes/episode.example/parts/part1/plan/cuts",
+                 json={"start": big_start, "end": big_end, "reason": "swallows"})
+    assert big.status_code == 200, big.text
+    assert big.json()["absorbed"] == swallowed
+
+    after = load_plan(plan_path)
+    assert not {item.id for item in after.items} & set(swallowed)
+    absorbing = next(item for item in after.items if item.id == big.json()["id"])
+    assert absorbing.reason == f"swallows (absorbs: {', '.join(swallowed)})"
+    # Every id is still unique, which is what the editor refuses to save without.
+    ids = [item.id for item in after.items]
+    assert len(ids) == len(set(ids))
+
+
+def test_run_rejects_invalid_profile_name(client):
+    """Regression: /run resolved `profile` straight into
+    `_resolve_profile_config_path` without the same validation the status
+    endpoint applies, so `../outside` could select a YAML file outside
+    `profiles/`."""
+    c, _root = client
+    resp = c.post("/api/episodes/episode.example/run", json={"profile": "../secrets"})
+    assert resp.status_code == 400
+
+
+def test_ai_suggest_cuts_rejects_invalid_profile_name(client):
+    c, _root = client
+    run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    _wait_for_job(c, run_resp.json()["id"])
+
+    resp = c.post(
+        "/api/episodes/episode.example/parts/part1/plan/ai-suggest",
+        json={"profile": "../secrets"},
+    )
+    assert resp.status_code == 400
 
 
 def test_ai_suggest_cuts_rejects_when_not_configured(client):
@@ -432,7 +535,7 @@ def test_ai_suggest_cuts_returns_validated_candidates(client, monkeypatch):
 
     (root / "profiles").mkdir(exist_ok=True)
     (root / "profiles" / "default.yaml").write_text(
-        yaml.safe_dump({"ai_suggest": {"command": ["fake-cli", "-p"]}}), encoding="utf-8"
+        yaml.safe_dump({"ai_suggest": {"command": ["fake-cli", "-p"], "reviewers": {"claude": ["review-cli"]}}}), encoding="utf-8"
     )
 
     plan_path = root / "out" / "episode.example" / "parts" / "part1" / "plan.json"
@@ -452,6 +555,11 @@ def test_ai_suggest_cuts_returns_validated_candidates(client, monkeypatch):
 
     monkeypatch.setattr(ai_suggest_mod, "run_ai_suggest", fake_run_ai_suggest)
 
+    monkeypatch.setattr("podcast_autopilot.ai_review.run_ai_json", lambda *args: [
+        {"id": 0, "decision": "reject", "reason": "Keep context"},
+        {"id": 1, "decision": "abstain", "reason": "Needs audio"},
+    ])
+
     resp = c.post("/api/episodes/episode.example/parts/part1/plan/ai-suggest", json={})
     assert resp.status_code == 200, resp.text
     body = resp.json()
@@ -464,9 +572,294 @@ def test_ai_suggest_cuts_returns_validated_candidates(client, monkeypatch):
     # (now-overlapping) one rejected on a later request.
     assert body["suggestions"][0]["valid"] is True
     assert body["suggestions"][1]["valid"] is True
+    assert body["suggestions"][0]["consensus"] == "disputed"
+    assert body["suggestions"][1]["consensus"] == "incomplete"
+
+    # A failed atomic replacement must preserve the previous archive and
+    # must not report the new generation as successfully saved.
+    with monkeypatch.context() as patch:
+        def fail_replace(*args):
+            raise OSError("disk failure")
+        patch.setattr("podcast_autopilot.server.routes.os.replace", fail_replace)
+        failed = c.post("/api/episodes/episode.example/parts/part1/plan/ai-suggest", json={})
+        assert failed.status_code == 500
+    assert c.get("/api/episodes/episode.example/parts/part1/plan/ai-suggest").json() == body
+    assert len(list((plan_path.parent / "ai-suggestions").glob("*.json"))) == 1
+    assert body["provenance"]["evidence"] == "transcript-only"
+    assert body["provenance"]["reviewers"] == [
+        {"provider": "claude", "mode": "command", "model": None, "identity_verified": False},
+    ]
+    endpoint = "/api/episodes/episode.example/parts/part1/plan/ai-suggest"
+    runs = c.get(endpoint + "/runs").json()
+    assert runs["total"] == 1
+    first_run = runs["runs"][0]["id"]
+    assert c.get(endpoint + "/runs/" + first_run).json() == body
+    second = c.post(endpoint, json={})
+    assert second.status_code == 200, second.text
+    assert c.get(endpoint + "/runs").json()["total"] == 2
+    assert c.get(endpoint + "/runs/" + first_run).json() == body
+    assert c.get(endpoint + "/runs?offset=-1").status_code == 422
+    body = second.json()
+    # External edits during CLI inference invalidate the audit evidence, even
+    # when source audio and transcript did not change.
+    original_plan = plan_path.read_bytes()
+    with monkeypatch.context() as patch:
+        def concurrent_edit(*args, **kwargs):
+            plan_path.write_bytes(original_plan + b"\n")
+            return []
+        patch.setattr(ai_suggest_mod, "run_ai_suggest", concurrent_edit)
+        stale = c.post(endpoint, json={})
+        assert stale.status_code == 409, stale.text
+        assert c.get(endpoint + "/runs").json()["total"] == 2
+    plan_path.write_bytes(original_plan)
+
+    # A fresh application restores proposals from the project, not process memory.
+    with TestClient(create_app(project_root=root)) as restarted:
+        restored = restarted.get("/api/episodes/episode.example/parts/part1/plan/ai-suggest")
+        assert restored.status_code == 200
+        assert restored.json() == body
+        assert restarted.get("/api/episodes/episode.example/parts/part1/plan/ai-suggest?profile=other").json()["suggestions"] == []
+        transcript_path = plan_path.parent / "transcript.json"
+        transcript_path.write_text('{"segments": []}', encoding="utf-8")
+        assert restarted.get("/api/episodes/episode.example/parts/part1/plan/ai-suggest").json()["suggestions"] == []
 
     # plan.json on disk must be untouched: suggestions are never auto-applied.
     assert json.loads(plan_path.read_text(encoding="utf-8")) == plan
+
+
+def test_ai_suggest_full_flow_requires_explicit_acceptance_via_plan_cuts(client, monkeypatch):
+    """End-to-end proof of the review UI's contract: a suggestion request
+    alone must never change plan.json, and the only path from a suggestion to
+    an applied cut is the human explicitly re-submitting it through the same
+    `plan/cuts` endpoint (and same `audit_plan` gate) a hand-drawn cut uses."""
+    c, root = client
+    run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    _wait_for_job(c, run_resp.json()["id"])
+
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": ["fake-cli", "-p"]}}), encoding="utf-8"
+    )
+
+    plan_path = root / "out" / "episode.example" / "parts" / "part1" / "plan.json"
+    plan_before_suggest = json.loads(plan_path.read_text(encoding="utf-8"))
+    keep_item = next(it for it in plan_before_suggest["items"] if it["kind"] == "keep")
+    duration = keep_item["end"] - keep_item["start"]
+    good_end = min(0.1, duration / 4)
+
+    from podcast_autopilot import ai_suggest as ai_suggest_mod
+
+    def fake_run_ai_suggest(command, prompt, timeout_s):
+        return [ai_suggest_mod.CutSuggestion(start=0.0, end=good_end, reason="redundant retake")]
+
+    monkeypatch.setattr(ai_suggest_mod, "run_ai_suggest", fake_run_ai_suggest)
+
+    suggest_resp = c.post("/api/episodes/episode.example/parts/part1/plan/ai-suggest", json={})
+    assert suggest_resp.status_code == 200, suggest_resp.text
+    suggestion = suggest_resp.json()["suggestions"][0]
+    assert suggestion["valid"] is True
+
+    # Suggesting alone must not touch plan.json.
+    assert json.loads(plan_path.read_text(encoding="utf-8")) == plan_before_suggest
+
+    # Accepting goes through the ordinary manual-cut endpoint -- the same
+    # audit_plan validation and persistence path a hand-drawn cut uses, not a
+    # separate "apply AI suggestion" shortcut.
+    accept_resp = c.post(
+        "/api/episodes/episode.example/parts/part1/plan/cuts",
+        json={"start": suggestion["start"], "end": suggestion["end"], "reason": suggestion["reason"]},
+    )
+    assert accept_resp.status_code == 200, accept_resp.text
+    assert accept_resp.json()["ok"] is True
+
+    plan_after_accept = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert plan_after_accept != plan_before_suggest
+    new_cut_items = [
+        it for it in plan_after_accept["items"]
+        if it["kind"] == "cut" and it["start"] == suggestion["start"] and it["end"] == suggestion["end"]
+    ]
+    assert len(new_cut_items) == 1
+    assert new_cut_items[0]["reason"] == "redundant retake"
+
+
+def test_ai_suggest_status_reports_unconfigured_when_no_profile_file(client):
+    c, _root = client
+    resp = c.get("/api/ai-suggest/status")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["profile"] == "default"
+    assert body["profile_config_found"] is False
+    assert body["configured"] is False
+    assert body["executable_available"] is False
+    assert any("no profiles/default.yaml" in r for r in body["reasons"])
+
+
+def test_ai_suggest_status_reports_configured_and_executable(client):
+    c, root = client
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": [sys.executable, "-p"]}}), encoding="utf-8"
+    )
+
+    resp = c.get("/api/ai-suggest/status")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["profile_config_found"] is True
+    assert body["configured"] is True
+    assert body["executable_available"] is True
+    assert body["reasons"] == []
+    # No credentials, and no full argv (which could carry secrets like API keys
+    # in a flag value), ever cross into the response.
+    assert sys.executable not in json.dumps(body)
+
+
+def test_ai_suggest_status_reports_missing_executable(client):
+    c, root = client
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": ["definitely-not-a-real-cli-xyz"]}}), encoding="utf-8"
+    )
+
+    resp = c.get("/api/ai-suggest/status")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["configured"] is True
+    assert body["executable_available"] is False
+    assert any("not found on PATH" in r for r in body["reasons"])
+
+
+def test_ai_suggest_status_reports_malformed_command_config(client):
+    c, root = client
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": "claude -p"}}), encoding="utf-8"
+    )
+
+    resp = c.get("/api/ai-suggest/status")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["profile_config_found"] is True
+    assert body["configured"] is False
+    assert any("ai_suggest config is invalid" in r for r in body["reasons"])
+
+
+def test_ai_suggest_status_rejects_invalid_profile_name(client):
+    c, _root = client
+    resp = c.get("/api/ai-suggest/status", params={"profile": "../secrets"})
+    assert resp.status_code == 400
+
+
+def test_ai_suggest_status_does_not_invoke_the_configured_cli(client, monkeypatch):
+    c, root = client
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": [sys.executable]}}), encoding="utf-8"
+    )
+
+    from podcast_autopilot import ai_suggest as ai_suggest_mod
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("status check must not run inference")
+
+    monkeypatch.setattr(ai_suggest_mod, "run_ai_suggest", fail_if_called)
+    resp = c.get("/api/ai-suggest/status")
+    assert resp.status_code == 200, resp.text
+
+
+def test_malformed_profile_yaml_returns_controlled_responses(client, monkeypatch):
+    c, root = client
+    run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    _wait_for_job(c, run_resp.json()["id"])
+    plan_path = root / "out" / "episode.example" / "parts" / "part1" / "plan.json"
+    original_plan = plan_path.read_bytes()
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        "ai_suggest: {command: [claude, SECRET-VALUE", encoding="utf-8"
+    )
+
+    def fail_if_called(*args, **kwargs):
+        pytest.fail("Malformed YAML must not invoke inference")
+
+    monkeypatch.setattr("podcast_autopilot.ai_suggest.run_ai_suggest", fail_if_called)
+    status = c.get("/api/ai-suggest/status")
+    assert status.status_code == 200
+    assert status.json()["profile_config_found"] is True
+    assert status.json()["configured"] is False
+    assert status.json()["executable_available"] is False
+    assert any("Profile YAML is invalid" in reason for reason in status.json()["reasons"])
+    for endpoint in (
+        "/api/episodes/episode.example/run",
+        "/api/episodes/episode.example/parts/part1/plan/ai-suggest",
+    ):
+        response = c.post(endpoint, json={})
+        assert response.status_code == 400
+        assert "Profile YAML is invalid" in response.json()["detail"]
+        assert "SECRET-VALUE" not in response.text
+    assert "SECRET-VALUE" not in status.text
+    assert plan_path.read_bytes() == original_plan
+
+
+def test_run_episode_rejects_malformed_ai_suggest_config(client):
+    c, root = client
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": "claude -p"}}), encoding="utf-8"
+    )
+    resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    assert resp.status_code == 400
+    assert "ai_suggest" in resp.json()["detail"]
+
+
+def test_ai_suggest_cuts_rejects_malformed_ai_suggest_config(client):
+    c, root = client
+    run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+    _wait_for_job(c, run_resp.json()["id"])
+
+    (root / "profiles").mkdir(exist_ok=True)
+    (root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": "claude -p"}}), encoding="utf-8"
+    )
+
+    resp = c.post("/api/episodes/episode.example/parts/part1/plan/ai-suggest", json={})
+    assert resp.status_code == 400
+    assert "ai_suggest" in resp.json()["detail"]
+
+
+def test_run_and_status_resolve_the_same_profile_regardless_of_cwd(tmp_path, monkeypatch):
+    # Regression test: status previously resolved a profile against
+    # project_root while run/ai-suggest resolved against the process CWD, so
+    # the two could disagree about which profile file is in effect whenever
+    # they differ (the dashboard's real deployment keeps them equal, but
+    # nothing enforced that). Give each directory a different, mutually
+    # exclusive ai_suggest.command and confirm the server always acts on the
+    # project_root's version.
+    real_root = tmp_path / "project"
+    real_root.mkdir()
+    _make_project(real_root)
+    (real_root / "profiles").mkdir()
+    (real_root / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": ["fake-cli"]}}), encoding="utf-8"
+    )
+
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    (other_cwd / "profiles").mkdir()
+    (other_cwd / "profiles" / "default.yaml").write_text(
+        yaml.safe_dump({"ai_suggest": {"command": "claude -p"}}), encoding="utf-8"
+    )
+    monkeypatch.chdir(other_cwd)
+
+    app = create_app(project_root=real_root)
+    with TestClient(app) as c:
+        status_resp = c.get("/api/ai-suggest/status")
+        assert status_resp.status_code == 200, status_resp.text
+        # other_cwd's config is malformed (a bare string); if status read it,
+        # this would report "invalid" instead of a well-formed command.
+        assert status_resp.json()["configured"] is True
+
+        # If run_episode read other_cwd's malformed config it would 400 here.
+        run_resp = c.post("/api/episodes/episode.example/run", json={"force": True})
+        assert run_resp.status_code == 200, run_resp.text
 
 
 def test_media_range_request_returns_partial_content(client):

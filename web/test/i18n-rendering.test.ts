@@ -6,7 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, it, expect } from "vitest";
 import { LocaleContext, interpolate, getMessage } from "../src/i18n";
 import { SUPPORTED_LOCALES, type Locale } from "../src/i18n/types";
-import type { MessageKey } from "../src/i18n/messages";
+import { catalogs, type MessageKey } from "../src/i18n/messages";
 import { RunControls } from "../src/components/RunControls";
 import { StageGrid } from "../src/components/StageGrid";
 import { ItemList } from "../src/components/ItemList";
@@ -44,7 +44,7 @@ function makeTranslate(locale: Locale) {
   const missing: string[] = [];
   const t = (key: MessageKey, params?: Record<string, string | number>) => {
     const message = getMessage(locale, key);
-    if (!message) missing.push(key);
+    if (!catalogs[locale][key]) missing.push(key);
     return interpolate(message, params);
   };
   return { t, missing };
@@ -120,7 +120,8 @@ describe("representative component rendering across locales", () => {
       const { html, missing } = renderWithLocale(
         locale,
         React.createElement(ItemList, {
-          items: [{ id: "1", kind: "keep", start: 0, end: 1.5, reason: "r", enabled: true }],
+          items: [{ id: "1", kind: "keep", start: 0, end: 1.5, reason: "r", enabled: true },
+            { id: "proposal-2", kind: "repeat", start: 0.5, end: 1, reason: "r", enabled: false }],
           selectedItemId: null,
           onSelect: () => {},
           onToggleEnabled: () => {},
@@ -129,6 +130,12 @@ describe("representative component rendering across locales", () => {
       );
       assertClean(html, missing, locale);
       expect(html).toContain(getMessage(locale, "items.heading"));
+      expect(html).toContain(getMessage(locale, "review.repeat"));
+      expect(html).not.toMatch(/>repeat</);
+      if (locale !== "en") expect(html).not.toContain(">Repeat<");
+      const summary = makeTranslate(locale);
+      expect(summary.t("review.repeatSummary", { count: 2 })).toContain("2");
+      expect(summary.missing).toEqual([]);
     });
 
     it(`renders TranscriptPane in ${locale} without missing keys`, () => {

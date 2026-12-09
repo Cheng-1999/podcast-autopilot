@@ -1,0 +1,900 @@
+{
+  "provenance": {
+    "description": "Marks only from one real editorial run over EP5 (a 3980 s Mandarin part), copied from out/ep5-ep09/parts/EP5/editorial/b2f542114c4b7f57a6ea93cb4df883d11c88af3d9e03136f00158a901e1c3162.json (run b2f5421..., proposer in command mode, style 'natural', 2026-09-11). Only kind/start/end/severity/target_ms are kept: no reasons, no quotes, no transcript text and no audio, so this fixture carries the shape of a real editorial read without republishing anyone's episode.",
+    "why": "60 of the 67 tighten marks in that run were dropped as 'no silence longer than target_ms inside the span' by the whole-file silencedetect pass. C2 replaces it with the splice detector on the decoded span, and this fixture is the regression that keeps the recovery honest: replayed against a silence map derived from these spans, at least 45 of the 67 tighten marks must convert.",
+    "source_duration_s": 3980.147,
+    "mark_count": 137,
+    "tighten_count": 67
+  },
+  "marks": [
+    {
+      "kind": "chapter",
+      "start": 1.23,
+      "end": 1.23,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 19.63,
+      "end": 19.63,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 107.05,
+      "end": 107.05,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 413.07,
+      "end": 413.07,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 516.55,
+      "end": 516.55,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 620.13,
+      "end": 620.13,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 827.89,
+      "end": 827.89,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 1086.33,
+      "end": 1086.33,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 1373.57,
+      "end": 1373.57,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 1889.83,
+      "end": 1889.83,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 2219.99,
+      "end": 2219.99,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 2741.37,
+      "end": 2741.37,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 3120.67,
+      "end": 3120.67,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 3463.77,
+      "end": 3463.77,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 3613.71,
+      "end": 3613.71,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 3756.05,
+      "end": 3756.05,
+      "severity": 1
+    },
+    {
+      "kind": "chapter",
+      "start": 3922.45,
+      "end": 3922.45,
+      "severity": 1
+    },
+    {
+      "kind": "keep",
+      "start": 1.23,
+      "end": 17.99,
+      "severity": 3
+    },
+    {
+      "kind": "keep",
+      "start": 620.13,
+      "end": 644.57,
+      "severity": 2
+    },
+    {
+      "kind": "keep",
+      "start": 893.01,
+      "end": 947.55,
+      "severity": 2
+    },
+    {
+      "kind": "keep",
+      "start": 1358.95,
+      "end": 1373.57,
+      "severity": 2
+    },
+    {
+      "kind": "keep",
+      "start": 1789.09,
+      "end": 1811.21,
+      "severity": 2
+    },
+    {
+      "kind": "keep",
+      "start": 2165.71,
+      "end": 2168.29,
+      "severity": 1
+    },
+    {
+      "kind": "keep",
+      "start": 3226.99,
+      "end": 3240.91,
+      "severity": 2
+    },
+    {
+      "kind": "keep",
+      "start": 3947.95,
+      "end": 3978.05,
+      "severity": 3
+    },
+    {
+      "kind": "tighten",
+      "start": 17.99,
+      "end": 20.13,
+      "severity": 1,
+      "target_ms": 600.0
+    },
+    {
+      "kind": "tighten",
+      "start": 87.15,
+      "end": 89.27,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 177.71,
+      "end": 180.91,
+      "severity": 1,
+      "target_ms": 700.0
+    },
+    {
+      "kind": "tighten",
+      "start": 187.85,
+      "end": 190.15,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "cut",
+      "start": 258.69,
+      "end": 259.75,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 259.75,
+      "end": 261.01,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "tighten",
+      "start": 263.83,
+      "end": 265.45,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "cut",
+      "start": 269.01,
+      "end": 271.17,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 293.05,
+      "end": 294.47,
+      "severity": 1,
+      "target_ms": 300.0
+    },
+    {
+      "kind": "tighten",
+      "start": 328.37,
+      "end": 330.37,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "tighten",
+      "start": 363.17,
+      "end": 366.17,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 419.13,
+      "end": 421.15,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 517.99,
+      "end": 519.93,
+      "severity": 1,
+      "target_ms": 600.0
+    },
+    {
+      "kind": "tighten",
+      "start": 555.39,
+      "end": 557.93,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 768.99,
+      "end": 771.61,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "cut",
+      "start": 849.21,
+      "end": 852.95,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 912.85,
+      "end": 915.19,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "tighten",
+      "start": 921.37,
+      "end": 921.73,
+      "severity": 1,
+      "target_ms": 200.0
+    },
+    {
+      "kind": "tighten",
+      "start": 992.67,
+      "end": 995.23,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1012.85,
+      "end": 1014.73,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1056.09,
+      "end": 1058.55,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1098.09,
+      "end": 1100.47,
+      "severity": 1,
+      "target_ms": 600.0
+    },
+    {
+      "kind": "cut",
+      "start": 1158.55,
+      "end": 1161.39,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 1205.81,
+      "end": 1207.39,
+      "severity": 1,
+      "target_ms": 300.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1215.71,
+      "end": 1218.27,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1237.87,
+      "end": 1240.21,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1295.31,
+      "end": 1297.29,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1303.37,
+      "end": 1305.99,
+      "severity": 1,
+      "target_ms": 900.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1305.99,
+      "end": 1308.41,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1370.17,
+      "end": 1372.29,
+      "severity": 1,
+      "target_ms": 800.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1383.91,
+      "end": 1385.95,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "cut",
+      "start": 1438.21,
+      "end": 1441.19,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 1479.49,
+      "end": 1481.41,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "cut",
+      "start": 1530.57,
+      "end": 1531.85,
+      "severity": 2
+    },
+    {
+      "kind": "cut",
+      "start": 1589.05,
+      "end": 1591.29,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 1620.11,
+      "end": 1620.63,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 1637.83,
+      "end": 1638.35,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 1677.81,
+      "end": 1678.21,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 1685.73,
+      "end": 1686.13,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 1735.47,
+      "end": 1736.41,
+      "severity": 1,
+      "target_ms": 300.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1741.93,
+      "end": 1744.95,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 1787.75,
+      "end": 1789.53,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "flag",
+      "start": 1829.33,
+      "end": 1839.15,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 1888.09,
+      "end": 1890.31,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 1926.09,
+      "end": 1928.07,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 1928.63,
+      "end": 1932.31,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 1955.85,
+      "end": 1958.37,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 1964.61,
+      "end": 1965.01,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 1971.51,
+      "end": 1971.99,
+      "severity": 1
+    },
+    {
+      "kind": "flag",
+      "start": 2016.83,
+      "end": 2022.89,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 2047.05,
+      "end": 2050.21,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 2057.93,
+      "end": 2061.77,
+      "severity": 1,
+      "target_ms": 600.0
+    },
+    {
+      "kind": "cut",
+      "start": 2072.55,
+      "end": 2078.23,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 2112.13,
+      "end": 2114.21,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "tighten",
+      "start": 2155.81,
+      "end": 2157.61,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "cut",
+      "start": 2213.31,
+      "end": 2215.71,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 2281.25,
+      "end": 2283.59,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "tighten",
+      "start": 2301.33,
+      "end": 2303.43,
+      "severity": 1,
+      "target_ms": 600.0
+    },
+    {
+      "kind": "cut",
+      "start": 2413.25,
+      "end": 2414.25,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 2419.97,
+      "end": 2421.97,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "cut",
+      "start": 2483.83,
+      "end": 2485.15,
+      "severity": 1
+    },
+    {
+      "kind": "flag",
+      "start": 2485.15,
+      "end": 2493.67,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 2490.25,
+      "end": 2492.73,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 2509.09,
+      "end": 2510.77,
+      "severity": 1,
+      "target_ms": 300.0
+    },
+    {
+      "kind": "cut",
+      "start": 2561.69,
+      "end": 2564.49,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 2588.77,
+      "end": 2590.53,
+      "severity": 1,
+      "target_ms": 300.0
+    },
+    {
+      "kind": "cut",
+      "start": 2611.25,
+      "end": 2613.99,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 2649.15,
+      "end": 2651.21,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 2658.93,
+      "end": 2660.83,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "cut",
+      "start": 2673.97,
+      "end": 2677.73,
+      "severity": 1
+    },
+    {
+      "kind": "flag",
+      "start": 2689.49,
+      "end": 2703.61,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 2746.49,
+      "end": 2748.47,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "tighten",
+      "start": 2755.35,
+      "end": 2757.73,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "tighten",
+      "start": 2767.95,
+      "end": 2772.13,
+      "severity": 1,
+      "target_ms": 600.0
+    },
+    {
+      "kind": "tighten",
+      "start": 2780.01,
+      "end": 2783.05,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "flag",
+      "start": 2784.81,
+      "end": 2799.23,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 2812.85,
+      "end": 2815.05,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "cut",
+      "start": 2826.59,
+      "end": 2829.41,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 2839.77,
+      "end": 2841.47,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "tighten",
+      "start": 2924.07,
+      "end": 2926.47,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 2951.19,
+      "end": 2953.71,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 2969.77,
+      "end": 2972.17,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "cut",
+      "start": 2971.73,
+      "end": 2973.03,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 3004.67,
+      "end": 3008.09,
+      "severity": 1,
+      "target_ms": 600.0
+    },
+    {
+      "kind": "tighten",
+      "start": 3025.19,
+      "end": 3027.29,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "flag",
+      "start": 3062.67,
+      "end": 3066.59,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 3105.17,
+      "end": 3106.91,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "cut",
+      "start": 3106.47,
+      "end": 3108.47,
+      "severity": 1
+    },
+    {
+      "kind": "flag",
+      "start": 3126.65,
+      "end": 3140.39,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 3207.45,
+      "end": 3210.21,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "flag",
+      "start": 3226.99,
+      "end": 3238.57,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 3240.91,
+      "end": 3244.59,
+      "severity": 2
+    },
+    {
+      "kind": "tighten",
+      "start": 3286.39,
+      "end": 3289.23,
+      "severity": 1,
+      "target_ms": 600.0
+    },
+    {
+      "kind": "tighten",
+      "start": 3381.35,
+      "end": 3383.79,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 3384.19,
+      "end": 3386.79,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 3407.69,
+      "end": 3410.17,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "cut",
+      "start": 3417.73,
+      "end": 3420.39,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 3443.61,
+      "end": 3446.49,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "flag",
+      "start": 3512.63,
+      "end": 3517.29,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 3584.55,
+      "end": 3587.55,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 3754.27,
+      "end": 3756.53,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 3771.81,
+      "end": 3774.79,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 3783.41,
+      "end": 3786.15,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 3796.15,
+      "end": 3798.33,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "tighten",
+      "start": 3834.43,
+      "end": 3836.77,
+      "severity": 1,
+      "target_ms": 500.0
+    },
+    {
+      "kind": "cut",
+      "start": 3839.99,
+      "end": 3842.49,
+      "severity": 1
+    },
+    {
+      "kind": "tighten",
+      "start": 3917.59,
+      "end": 3919.65,
+      "severity": 1,
+      "target_ms": 400.0
+    },
+    {
+      "kind": "cut",
+      "start": 3922.93,
+      "end": 3927.45,
+      "severity": 1
+    },
+    {
+      "kind": "cut",
+      "start": 3938.35,
+      "end": 3940.89,
+      "severity": 1
+    },
+    {
+      "kind": "flag",
+      "start": 46.33,
+      "end": 52.69,
+      "severity": 1
+    },
+    {
+      "kind": "flag",
+      "start": 135.73,
+      "end": 143.05,
+      "severity": 1
+    },
+    {
+      "kind": "flag",
+      "start": 732.49,
+      "end": 734.59,
+      "severity": 1
+    }
+  ]
+}

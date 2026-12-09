@@ -13,7 +13,9 @@ detectors already in this pipeline.
 from __future__ import annotations
 
 import json
-import subprocess
+import math
+import shutil
+from pathlib import Path
 from dataclasses import dataclass
 
 DEFAULT_TIMEOUT_S = 120.0
@@ -53,11 +55,20 @@ def build_prompt(segments: list[dict], duration: float) -> str:
     return "\n".join(lines)
 
 
+def command_executable_available(command: list[str]) -> bool:
+    """Whether the configured command's executable can be located, without
+    running it. A presence check only -- it cannot confirm the CLI is
+    authenticated or that inference will actually succeed."""
+    if not command:
+        return False
+    return shutil.which(command[0]) is not None
+
+
 def _extract_json_array(text: str) -> list:
     start = text.find("[")
     end = text.rfind("]")
     if start == -1 or end == -1 or end < start:
-        raise AISuggestError(f"AI CLI did not return a JSON array; got: {text[:500]!r}")
+        raise AISuggestError("AI CLI did not return a JSON array")
     try:
         data = json.loads(text[start : end + 1])
     except json.JSONDecodeError as exc:
@@ -67,37 +78,46 @@ def _extract_json_array(text: str) -> list:
     return data
 
 
-def run_ai_suggest(
+def run_ai_json(
     command: list[str],
     prompt: str,
     timeout_s: float = DEFAULT_TIMEOUT_S,
-) -> list[CutSuggestion]:
-    try:
-        proc = subprocess.run(
-            list(command),
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=timeout_s,
-        )
-    except FileNotFoundError as exc:
-        raise AISuggestError(f"AI CLI command not found: {command!r}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise AISuggestError(f"AI CLI timed out after {timeout_s}s") from exc
+) -> list:
+    """Run the configured AI CLI under `ai_adapters.run_bounded` and pull a
+    JSON array out of its stdout.
 
-    if proc.returncode != 0:
-        raise AISuggestError(f"AI CLI exited {proc.returncode}: {proc.stderr[:500]}")
+    Every failure mode -- missing or unrunnable executable, non-zero exit,
+    timeout, oversized input/output, invalid UTF-8 -- is raised by
+    `run_bounded` as `AISuggestError` and passed straight through. Wrapping it
+    here would only re-word messages that are already argv- and stderr-free,
+    which matters because they reach the ai-suggest endpoint's HTTP error
+    response: a later argv entry can hold an API key, and a CLI rejecting a
+    malformed flag can echo that value back on stderr.
 
-    raw = _extract_json_array(proc.stdout)[:MAX_SUGGESTIONS]
+    Custom commands keep the server's working directory (`Path.cwd()`), the
+    same directory a plain `subprocess.run(cwd=None)` would have inherited.
+    """
+    # Lazy import avoids the shared AISuggestError dependency cycle.
+    from .ai_adapters import run_bounded
+
+    output = run_bounded(list(command), prompt, timeout_s, Path.cwd())
+    return _extract_json_array(output)
+
+
+def run_ai_suggest(command: list[str], prompt: str, timeout_s: float = DEFAULT_TIMEOUT_S) -> list[CutSuggestion]:
+    raw = run_ai_json(command, prompt, timeout_s)[:MAX_SUGGESTIONS]
     suggestions: list[CutSuggestion] = []
     for entry in raw:
         if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("start"), bool) or isinstance(entry.get("end"), bool):
             continue
         try:
             start = float(entry["start"])
             end = float(entry["end"])
         except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end):
             continue
         reason = str(entry.get("reason") or "ai-suggested")
         suggestions.append(CutSuggestion(start=start, end=end, reason=reason))

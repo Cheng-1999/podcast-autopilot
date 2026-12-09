@@ -1,0 +1,33 @@
+{
+  "case_id": "case_01_interview_fillers",
+  "title": "Dialogue with filler words and intro lock",
+  "description": "Host dialogue containing filler words ('um', 'uh') with protected intro.",
+  "duration": 15.0,
+  "gold_cuts": [
+    {
+      "start": 3.2,
+      "end": 3.8,
+      "kind": "filler",
+      "label": "um"
+    },
+    {
+      "start": 7.1,
+      "end": 7.6,
+      "kind": "filler",
+      "label": "uh"
+    },
+    {
+      "start": 11.0,
+      "end": 12.2,
+      "kind": "cut",
+      "label": "awkward silence"
+    }
+  ],
+  "gold_protected": [
+    {
+      "start": 0.0,
+      "end": 3.0,
+      "label": "guest name and show intro"
+    }
+  ]
+}

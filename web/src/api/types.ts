@@ -76,7 +76,23 @@ export interface JobEventPayload {
   part?: string | null;
   elapsed?: number;
   message?: string;
+  progress?: number | null;
+  current?: number | null;
+  total?: number | null;
   ts?: number;
+}
+
+/** What a finished render job produced. Absent on every other job kind and
+ * on a job that has not finished. */
+export interface RenderJobResult {
+  mode: "preview" | "export";
+  part: string;
+  /** Project-relative path of the rendered file. */
+  path: string;
+  /** Media URL the browser can play with Range requests. */
+  url: string;
+  duration_s?: number | null;
+  joins_flagged?: number | null;
 }
 
 export interface JobStateResponse {
@@ -88,9 +104,13 @@ export interface JobStateResponse {
   skip: string[];
   status: "queued" | "running" | "done" | "failed" | "cancelled";
   error: string | null;
+  /** "render" for preview/export jobs; absent on older servers. */
+  kind?: string | null;
+  result?: RenderJobResult | null;
   created_at: number;
   started_at: number | null;
   finished_at: number | null;
+  last_activity_at?: string | null; // Server UTC ISO timestamp
   log_path: string | null;
   event_count: number;
 }
@@ -102,7 +122,22 @@ export interface RunRequestBody {
   skip?: string[];
 }
 
-export type PlanItemKind = "keep" | "cut" | "fade" | "filler" | "clip";
+export type PlanItemKind = "keep" | "cut" | "fade" | "filler" | "repeat" | "clip";
+
+/** Removal modes: a cut removes time, a mute keeps it and silences it. */
+export type PlanItemMode = "cut" | "mute";
+
+/** Item kinds that can be cut or muted. */
+export const REMOVABLE_KINDS = ["cut", "filler", "repeat"] as const;
+
+/** Per-item override of the splice engine's join policy. Every field is
+ * optional: an absent field keeps the profile's rule for that join. */
+export interface PlanItemSplice {
+  snap?: boolean | null;
+  gap_ms?: number | null;
+  crossfade_ms?: number | null;
+  breath?: string | null;
+}
 
 export interface PlanItem {
   id: string;
@@ -111,6 +146,18 @@ export interface PlanItem {
   end: number;
   reason: string;
   enabled: boolean;
+  gain_db?: number | null;
+  fade_in_s?: number | null;
+  fade_out_s?: number | null;
+  confidence?: number | null;
+  splice?: PlanItemSplice | null;
+  /** Where the proposal came from, e.g. "editorial". */
+  origin?: string | null;
+  /** Severity 1-3 carried over from an editorial mark. */
+  severity?: number | null;
+  /** How a removable item is applied: "cut" drops the span, "mute" keeps its
+   * duration and replaces the audio with room tone. Absent means "cut". */
+  mode?: PlanItemMode | null;
 }
 
 export interface PlanSource {
@@ -121,6 +168,21 @@ export interface PlanSource {
   channels: number;
 }
 
+/** Where one episode ends and the next begins, in source time. The first
+ * episode starts at 0 with the manifest's own number and title; each split
+ * starts a new episode that runs to the next split or to the end. Absent in
+ * plans written before episode splitting, which read as no splits at all. */
+export interface SplitPoint {
+  id: string;
+  at: number;
+  title: string;
+  /** Absent (or null) when the plan leaves the numbering to the rule: `plan.py`
+   * declares it `int | None` and drops the key when it is None, which is what
+   * the CLI's `--episode` default writes. `numberedSplits` in `editor/draft`
+   * resolves it to the previous episode plus one. */
+  episode?: number | null;
+}
+
 export interface PlanResponse {
   schema: string;
   created: string;
@@ -129,6 +191,7 @@ export interface PlanResponse {
   items: PlanItem[];
   render?: unknown;
   predicted_duration?: number;
+  splits?: SplitPoint[];
 }
 
 export interface PlanPutResult {
@@ -152,11 +215,29 @@ export interface AISuggestedCut {
   reason: string;
   valid: boolean;
   errors: string[];
+  /** "editorial" when the candidate came from the editorial pass rather than
+   * the quick cut prompt; absent on records written before that pass existed. */
+  origin?: string | null;
+  /** Severity 1-3 of the editorial mark this candidate was derived from. */
+  severity?: number | null;
+  consensus?: "approved" | "disputed" | "incomplete";
+  reviews?: { provider: "claude" | "codex" | "antigravity"; decision: "approve" | "reject" | "abstain" | "error" | "unconfigured"; reason: string }[];
 }
 
 export interface AISuggestResult {
   ok: boolean;
   suggestions: AISuggestedCut[];
+}
+
+
+export interface AISuggestStatus {
+  profile: string;
+  /** Label of the CLI the profile will call, when the server names one. */
+  provider?: string | null;
+  profile_config_found: boolean;
+  configured: boolean;
+  executable_available: boolean;
+  reasons: string[];
 }
 
 export interface TranscriptWord {
@@ -181,7 +262,9 @@ export interface TranscriptResponse {
 }
 
 export interface PeaksResponse {
-  wav_sha256: string;
+  start?: number;
+  end?: number;
+  wav_sha256?: string;
   buckets: number;
   peaks: number[][];
 }
@@ -197,11 +280,24 @@ export interface DeliverablePart {
   clips: DeliverableClip[];
 }
 
+/** One assembled episode. A run with no splits produces a single entry, and
+ * `final_mp3` points at the first one for compatibility. Absent on servers
+ * built before episode splitting. */
+export interface DeliverableEpisode {
+  episode: number;
+  title: string | null;
+  mp3: string | null;
+  receipt: string | null;
+  chapters_json: string | null;
+  duration: number | null;
+}
+
 export interface DeliverablesResponse {
   final_mp3: string | null;
   chapters_json: string | null;
   receipt: string | null;
   parts: DeliverablePart[];
+  episodes?: DeliverableEpisode[];
 }
 
 export interface ReceiptData {
@@ -209,8 +305,17 @@ export interface ReceiptData {
   created: string;
   duration: number;
   loudness: {
-    input_i: number;
-    input_tp: number;
+    // null when the measurement was non-finite (a silent export measures
+    // -inf LUFS); both receipt writers serialise those as null, never NaN.
+    input_i: number | null;
+    input_tp: number | null;
+    /** Loudness preset the run normalised to: podcast, spotify, apple,
+     * youtube, ebu or custom. Absent in receipts written before presets. */
+    preset?: string | null;
+    /** The integrated target actually used, after any dual-mono compensation. */
+    target_i_effective?: number | null;
+    /** True when a mono output lowered the target by 3 LU. */
+    dual_mono_compensated?: boolean | null;
   };
   output: { path: string; sha256: string };
 }

@@ -6,10 +6,11 @@ import type {
   RunRequestBody,
   JobEventPayload,
   UploadResponse, EpisodeCreateBody, ClipsResponse,
-  PlanResponse, PlanPutResult, ManualCutResult, AISuggestResult, TranscriptResponse, PeaksResponse, DeliverablesResponse,
+  PlanResponse, PlanPutResult, ManualCutResult, AISuggestResult, AISuggestStatus, TranscriptResponse, PeaksResponse, DeliverablesResponse,
 } from "./types";
 
 const API_BASE = "/api";
+
 
 export async function fetchHealth(): Promise<HealthResponse> {
   const resp = await fetch(`${API_BASE}/health`);
@@ -121,13 +122,24 @@ export function suggestCutsAI(episodeId: string, partId: string, profile = "defa
   );
 }
 
+export function fetchSavedAISuggestions(episodeId: string, partId: string, profile: string): Promise<AISuggestResult & { source_hash?: string }> {
+  return jsonRequest(`${API_BASE}/episodes/${encodeURIComponent(episodeId)}/parts/${encodeURIComponent(partId)}/plan/ai-suggest?profile=${encodeURIComponent(profile)}`);
+}
+
+/** Read-only check (never invokes the CLI) of whether `ai_suggest` is usable
+ * for a profile, so the UI can explain missing setup and offer a recheck
+ * before the user tries to actually request suggestions. */
+export function fetchAiSuggestStatus(profile = "default"): Promise<AISuggestStatus> {
+  return jsonRequest(`${API_BASE}/ai-suggest/status?profile=${encodeURIComponent(profile)}`);
+}
+
 export function fetchTranscript(episodeId: string, partId: string): Promise<TranscriptResponse> {
   return jsonRequest(`${API_BASE}/episodes/${encodeURIComponent(episodeId)}/parts/${encodeURIComponent(partId)}/transcript`);
 }
 
-export function fetchPeaks(episodeId: string, partId: string, buckets = 2000): Promise<PeaksResponse> {
+export function fetchPeaks(episodeId: string, partId: string, buckets = 2000, window?: { start: number; end: number }): Promise<PeaksResponse> {
   return jsonRequest(
-    `${API_BASE}/episodes/${encodeURIComponent(episodeId)}/parts/${encodeURIComponent(partId)}/peaks?buckets=${buckets}`
+    `${API_BASE}/episodes/${encodeURIComponent(episodeId)}/parts/${encodeURIComponent(partId)}/peaks?buckets=${buckets}${window ? `&start=${window.start}&end=${window.end}` : ""}`
   );
 }
 
@@ -214,16 +226,11 @@ export async function fetchJob(jobId: string): Promise<JobStateResponse> {
 }
 
 export async function fetchProfiles(): Promise<string[]> {
-  try {
-    const resp = await fetch(`${API_BASE}/profiles`);
-    if (resp.ok) {
-      const data = await resp.json();
-      if (Array.isArray(data) && data.length > 0) return data;
-    }
-  } catch {
-    // fallback
-  }
-  return ["default", "spotify"];
+  const resp = await fetch(`${API_BASE}/profiles`);
+  if (!resp.ok) throw new Error(`Failed to load profiles (HTTP ${resp.status}).`);
+  const data: unknown = await resp.json();
+  if (!Array.isArray(data) || !data.every(name => typeof name === "string" && name.length > 0)) throw new Error("Invalid profile list returned by server.");
+  return data;
 }
 
 export function createJobEventSource(
@@ -263,6 +270,7 @@ export function createJobEventSource(
     "finished",
     "cached",
     "skipped",
+    "progress",
   ];
 
   for (const ev of knownEvents) {

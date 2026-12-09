@@ -8,6 +8,23 @@ name: default
 # Resolution order is: this value > PATH > tools/ffmpeg/bin.
 ffmpeg_path: null
 
+# Delivery loudness. `loudness.preset` names where the episode is going and
+# fills in both numbers below; an explicit loudness_target_i / _tp still wins
+# (that is what `preset: custom` is for). One pair of numbers reaches every
+# consumer: clean, assemble, plan.render and the QC tab.
+#   podcast -16 LUFS / -1.5 dBTP (default)   spotify -14 / -1   apple -16 / -1
+#   youtube -14 / -1                          ebu     -23 / -1
+# EBU R128 s1 true-peak rule: an integrated target above -23 LUFS may not peak
+# above -1 dBTP, and one at or below -24 LUFS not above -2 dBTP. The rule only
+# ever tightens a preset; an explicit ceiling looser than it is refused by name.
+# dual_mono_compensation is off by default and opt-in. Turn it on and a mono
+# output's integrated target drops by 3 LU (-16 -> -19), the Auphonic
+# convention, because `ebur128` measures a mono file as if it were dual-mono.
+# Most episodes do not need it: Spotify and Apple measure the delivered file,
+# and a mono file is measured as mono.
+loudness:
+  preset: podcast
+  dual_mono_compensation: false
 loudness_target_i: -16.0
 loudness_target_tp: -1.5
 
@@ -24,6 +41,11 @@ voice_chain:
   compressor_ratio: 3
   compressor_attack_ms: 15
   compressor_release_ms: 250
+  # The pair `clean` renders each *part* to. Unset, it follows the delivery
+  # targets above; set, it points every part-level reader (clean, plan.render,
+  # the QC tab, the loudness meter) at these numbers while `assemble` still
+  # masters the episode to the pair above. Keep them equal unless you mean to
+  # split them.
   loudness_target_i: -16
   loudness_target_tp: -1.5
   loudness_target_lra: 11
@@ -54,6 +76,12 @@ filler_post_roll_s: 0.05
 # Additional padding applied when carving filler cuts out of keep spans during `apply`.
 filler_carve_padding_start_s: 0.0
 filler_carve_padding_end_s: 0.0
+
+# Repeated/redundant speech (retake) detection (see `plan-repeats`).
+repeats:
+  min_similarity: 0.6  # char 4-gram Jaccard threshold to call two segments a retake; default 0.6; lower catches more retakes but risks flagging distinct lines that merely share phrasing
+  window_s: 120.0  # only compare segments started within this many seconds of each other; default 120.0; larger widens retake detection across the episode at the cost of more comparisons and stray cross-topic matches
+  min_chars: 6  # segments shorter than this are never flagged; default 6; keeps short emphasis repeats like "對對對" from being proposed as cuts
 
 # Silence tightening (used by `plan-pauses`).
 # `noise` is the silencedetect threshold. "<n>LU" is relative to the file's
@@ -88,5 +116,95 @@ clips:
 # suggestion is still validated and requires a one-click human accept in the
 # Review page before it touches plan.json.
 # ai_suggest:
-#   command: ["claude", "-p"]      # or ["codex", "exec"], etc.
+#   command: ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]
 #   timeout_s: 120
+# Verified with Claude Code 2.1.263. Keep the empty argument after --tools:
+# it disables built-in tools. stdout must be the answer text, not the CLI's
+# --output-format json envelope. Authenticate as the dashboard's OS user with
+# `claude auth login`, then verify inference (docs/DASHBOARD.md section 4.2).
+# If claude is not on the server's PATH, use its absolute executable path ONLY
+# in your ignored local profile; never put credentials in YAML.
+# Profile lookup: profiles/<name>.yaml > profiles/<name>.example.yaml > built-in
+# defaults, relative to the server working directory. Files are not merged;
+# copy the example only when creating a missing local profile, and preserve
+# existing audio settings when adding this block. The API request's profile
+# selects <name> (omitted profile means default); other profiles stay disabled.
+
+# Editorial pass (on demand only -- it costs an inference call). The same
+# `ai_suggest` block configures it: `command` above is used when set, otherwise
+# `proposer` names a built-in adapter. Run it from the editor's Queue tab or
+# `python -m podcast_autopilot editorial <episode.yaml> [--style minimal|natural|tight]`,
+# and check a provider first with `ai-check <provider> --editorial`.
+# The provider reads the whole transcript once and answers with one JSON object
+# of typed marks; cut/tighten marks become the same audited, reviewed candidates
+# ai_suggest produces (plus origin/severity), keep marks become *disabled*
+# protect proposals, and chapters/flags/summary are stored for a human. Nothing
+# is ever applied automatically and plan.json is never written by the pass.
+# ai_suggest:
+#   proposer: claude   # claude | codex | antigravity; ignored when `command` is set
+
+# Autopilot: which proposals the machine may enable on its own (see
+# autopilot.py, `python -m podcast_autopilot autopilot`, and the Queue tab in
+# the editor). Every mode still passes the same audit gate, never touches an
+# enabled `protect` region, and never disables an edit a human enabled.
+#   off    -- do nothing (the `autopilot` run stage is skipped, the endpoint 400s)
+#   review -- tier every proposal for the human queue, enable nothing (default)
+#   assist -- enable filler/repeat proposals that clear their threshold; AI cuts still go to the queue
+#   full   -- also enable AI cuts that the reviewers unanimously approved
+# Defaults shown; uncomment and edit to change them.
+# autopilot:
+#   mode: review
+#   filler_mode: cut              # cut | mute. How an auto-enabled filler/repeat is rendered:
+#                                 #   "cut" removes the span; "mute" keeps its duration and replaces
+#                                 #   the audio with room tone, so no timestamp after it moves. A mute
+#                                 #   buys no time and is capped separately from max_removed_fraction.
+#                                 #   Only ever applied to detector proposals, never to an AI cut.
+#   filler_min_probability: 0.85  # filler proposal auto-enables at/above this word probability
+#   repeat_min_similarity: 0.85   # repeat proposal auto-enables at/above this similarity
+#   ai_max_cut_s: 20.0            # an AI cut longer than this always goes to the human queue
+#   join_guard: true              # an auto decision must also *sound* right: every candidate that
+#                                 #   cleared the rules above is analysed by the splice engine once, and
+#                                 #   demoted to the human queue when the predicted join is a cut inside a
+#                                 #   phrase (speech on both sides), a span clamped to its neighbour, or a
+#                                 #   butt join with no pause at all. It only ever demotes. With
+#                                 #   splice.enabled: false there is nothing to predict with and every
+#                                 #   decision says "join guard off".
+#   ai_require_unanimous: true    # true: auto-enable needs an "approved" consensus AND three distinct
+#                                 #   reviewers (claude, codex, antigravity) that each approved with a reason.
+#                                 # false: still needs an "approved" or "incomplete" consensus and at least
+#                                 #   one such approval; any reject, error, unconfigured, duplicate, unknown
+#                                 #   or malformed reviewer entry sends the cut to the human queue. A cached
+#                                 #   "approved" label can never stand in for missing votes, and a provider
+#                                 #   name is a configuration claim, not a verified vendor identity.
+
+# Splice engine: how an approved cut is joined at render time (splice.py and
+# docs/SPLICE-EDITORIAL-SPEC.md). Refinement is a render-time policy, never an
+# edit: it may only extend a cut into silence or a breath, never into a kept
+# word, a protected region, or past pauses.max_removed_fraction. Every join is
+# recorded in the part receipt with a measured score, listed by
+# `GET /api/episodes/<ep>/parts/<part>/joins` and
+# `python -m podcast_autopilot joins <episode.yaml>`.
+# Defaults shown; the whole block may be omitted. Set enabled: false to render
+# exactly the approved spans with render.crossfade_ms at every join, as before.
+# splice:
+#   enabled: true
+#   snap_window_ms: 60        # how far a boundary may move to find silence/zero crossing
+#   zero_cross_ms: 5          # search radius for a zero crossing at the final boundary
+#   silence_db: "-20LU"       # RMS below this (10 ms frames) counts as silence. "<n>LU" is
+#                             # relative to the file's integrated loudness (-36.5 dBFS on a
+#                             # cleaned -16.5 LUFS part), like pauses.noise; a plain number or
+#                             # "-45dB" is absolute dBFS. Denoised room tone sits above
+#                             # -45 dBFS after clean, so a fixed threshold classifies it as
+#                             # content and finds no silence at most joins.
+#   breath: keep_one          # keep_one | keep_left | keep_right | ignore
+#   breath_max_ms: 500        # a low-level burst longer than this is speech, not breath
+#   gap_target_ms: 200        # natural pause to leave at a sentence-level join
+#   gap_min_ms: 60
+#   gap_max_ms: 400           # ceiling for the gap target, including a per-item gap_ms override
+#                             # inserted room tone is copied from a window measured quiet for the
+#                             # whole gap, so a part with no pause that long simply gets no tone
+#   gap_filler_ms: 90         # target when the removed span is a filler word inside a phrase
+#   crossfade_silence_ms: 5   # both sides silent at the join
+#   crossfade_speech_ms: 25   # at least one side has speech energy at the join
+#   level_jump_db: 6          # QC: RMS 50 ms before vs after the join; larger flags level_jump
+#   room_tone: auto           # auto | off ; off = never insert tone, only keep natural silence

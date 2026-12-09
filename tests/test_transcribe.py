@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from podcast_autopilot import transcribe as transcribe_mod
@@ -30,17 +31,26 @@ class _FakeSegment:
 
 
 class _FakeInfo:
-    def __init__(self, language: str, probability: float = 0.95):
+    def __init__(self, language: str, probability: float = 0.95, duration: float | None = None):
         self.language = language
         self.language_probability = probability
+        self.duration = duration
 
 
 class _FakeModel:
     """Stands in for WhisperModel: records transcribe() kwargs, never touches faster-whisper."""
 
-    def __init__(self, detected_language: str, segment_text: str):
+    def __init__(
+        self,
+        detected_language: str = "en",
+        segment_text: str = "",
+        segments: list[_FakeSegment] | None = None,
+        duration: float | None = None,
+    ):
         self.detected_language = detected_language
         self.segment_text = segment_text
+        self.segments = segments
+        self.duration = duration
         self.transcribe_calls: list[dict] = []
         self.detect_language_called = False
 
@@ -50,8 +60,11 @@ class _FakeModel:
 
     def transcribe(self, audio, **kwargs):
         self.transcribe_calls.append(kwargs)
-        segs = [_FakeSegment(self.segment_text, 0.0, 1.0, [_FakeWord(self.segment_text, 0.0, 1.0)])]
-        return iter(segs), _FakeInfo(kwargs["language"])
+        if self.segments is not None:
+            segs = self.segments
+        else:
+            segs = [_FakeSegment(self.segment_text, 0.0, 1.0, [_FakeWord(self.segment_text, 0.0, 1.0)])]
+        return iter(segs), _FakeInfo(kwargs["language"], duration=self.duration)
 
 
 def _patch_transcribe_internals(monkeypatch, fake_model: _FakeModel):
@@ -102,6 +115,104 @@ def test_transcribe_audio_applies_opencc_and_prompt_only_for_chinese(monkeypatch
     assert fake_model.transcribe_calls[0]["initial_prompt"] == transcribe_mod.INITIAL_PROMPT_ZH_TW
     assert result["segments"][0].text != "国际"  # opencc s2twp pass changed it
     assert result["opencc_chars_changed"] > 0
+
+
+def test_transcribe_audio_reports_incremental_progress(monkeypatch, tmp_path: Path):
+    num_segments = 12
+    total_duration = 12.0
+    fake_segs = [
+        _FakeSegment(
+            text=f"segment {i}",
+            start=float(i),
+            end=float(i + 1),
+            words=[_FakeWord(f"segment {i}", float(i), float(i + 1))],
+        )
+        for i in range(num_segments)
+    ]
+    fake_model = _FakeModel(
+        detected_language="en",
+        segments=fake_segs,
+        duration=total_duration,
+    )
+    _patch_transcribe_internals(monkeypatch, fake_model)
+
+    progress_events: list[tuple[float, int, int | None]] = []
+
+    def on_progress(fraction: float, current: int, total: int | None) -> None:
+        progress_events.append((fraction, current, total))
+
+    result = transcribe_mod.transcribe_audio(
+        tmp_path / "part.wav",
+        progress=on_progress,
+    )
+
+    assert len(progress_events) >= 2
+    fractions = [p[0] for p in progress_events]
+    indices = [p[1] for p in progress_events]
+
+    # Monotonically increasing fractions
+    for a, b in zip(fractions, fractions[1:]):
+        assert b >= a
+
+    # Reaches ~1.0 by the last segment
+    assert fractions[-1] == pytest.approx(1.0, abs=1e-3)
+    assert indices[-1] == num_segments - 1
+    assert len(result["segments"]) == num_segments
+
+
+def test_transcribe_audio_reports_progress_on_time_throttle(monkeypatch, tmp_path: Path):
+    clock = [100.0]
+
+    def fake_monotonic():
+        clock[0] += 1.5
+        return clock[0]
+
+    monkeypatch.setattr("time.monotonic", fake_monotonic)
+
+    fake_segs = [
+        _FakeSegment(
+            text=f"segment {i}",
+            start=float(i * 2),
+            end=float((i + 1) * 2),
+            words=[],
+        )
+        for i in range(3)
+    ]
+    fake_model = _FakeModel(
+        detected_language="en",
+        segments=fake_segs,
+        duration=6.0,
+    )
+    _patch_transcribe_internals(monkeypatch, fake_model)
+
+    progress_events = []
+    transcribe_mod.transcribe_audio(
+        tmp_path / "part.wav",
+        progress=lambda frac, cur, tot: progress_events.append((frac, cur, tot)),
+    )
+
+    # Since each segment advances clock by 1.5s >= 1.0s, every segment should emit
+    assert len(progress_events) == 3
+    assert progress_events[-1][0] == pytest.approx(1.0)
+    assert progress_events[-1][1] == 2
+
+
+def test_transcribe_audio_progress_handles_missing_duration(monkeypatch, tmp_path: Path):
+    fake_segs = [_FakeSegment(text=f"segment {i}", start=0.0, end=1.0, words=[]) for i in range(6)]
+    fake_model = _FakeModel(
+        detected_language="en",
+        segments=fake_segs,
+        duration=None,
+    )
+    _patch_transcribe_internals(monkeypatch, fake_model)
+
+    progress_events = []
+    transcribe_mod.transcribe_audio(
+        tmp_path / "part.wav",
+        progress=lambda frac, cur, tot: progress_events.append((frac, cur, tot)),
+    )
+
+    assert len(progress_events) >= 1
 
 
 def test_detects_isolated_filler_with_pauses_on_both_sides():

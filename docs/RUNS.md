@@ -78,7 +78,7 @@ Per-stage wall time (seconds, from `out/ep3.local/RUN_REPORT.md`):
 ## EP3 via the dashboard (2026-09-06, T-0009-P6)
 
 Same source recordings as the CLI run above
-(`C:\Users\a8878\OneDrive\桌面\podcast\EP3-1.wav` / `EP3-2.wav`), registered
+(`C:\Users\a8878\Desktop\podcast\EP3-1.wav` / `EP3-2.wav`), registered
 by path (not copied) as a new episode through `.\dashboard.ps1`'s
 new-episode form. A fresh episode id (`ep3-dashboard-run-ep03`) was used, so
 the `out/ep3.local` cache from the CLI run did not apply, as expected;
@@ -185,5 +185,83 @@ detect`'s Puppeteer pass sees fully client-rendered routes:
      running/done/failed) are the only saturated color in the UI; everything
      else is charcoal/white/muted-label per the family's palette.
   Hero screenshot already on file at
-  `C:\Users\a8878\OneDrive\桌面\Style\library\desk-dense\podcast-autopilot-dashboard.png`
+  `C:\Users\a8878\Desktop\Style\library\desk-dense\podcast-autopilot-dashboard.png`
   with its note in that folder's `entry.md`.
+
+## EP5 recovery after a destructive replan (2026-09-14, Part F)
+
+The run that made Part F necessary: editing `ai_suggest.timeout_s` in
+`profiles/default.yaml` changed the digest every stage was cached on, so `run`
+re-ran everything (clean 449 s, transcribe 771 s), `clean` produced a WAV with
+a new digest (the voice chain had gained stereo preservation in 782a80c), and
+`plan-pauses` overwrote `plan.json` with 19 fresh pause cuts -- 38 accepted AI
+candidates, 3 manual cuts and a split gone, with no archive.
+
+Recovery on the Part F build, same machine, ffmpeg 9.0.1, `profiles/default.yaml`:
+
+1. `python -m podcast_autopilot cache rekey episodes/ep5-ep09.yaml`: 10 records
+   rekeyed (9 part stages + assemble). `run --dry-run` then reported **every**
+   stage `cached`, including assemble -- the 20 minutes of clean + transcribe
+   were never spent.
+2. `python -m podcast_autopilot plan migrate episodes/ep5-ep09.yaml --part EP5
+   --from c1f41e22`: the pre-damage plan (source `0f3af588`, 3980.146961 s)
+   migrated onto the current clean WAV (`badb0284`, same duration to the
+   microsecond). 64 items back: 38 `ai-*`, 3 `manual-*`, 10 pause cuts, 10
+   repeats, 3 fillers; each stamped `provenance: migrated_from:0f3af588ad6a`.
+   The plan it replaced was archived to `editor-history/3579e6b2fd31....json`.
+3. `PUT /api/episodes/ep5-ep09/parts/EP5/editor` (TestClient) re-added
+   `split-0001 @ 1980.0s`, episode 10: 200, 64 items, 1 split.
+4. `python -m podcast_autopilot run episodes/ep5-ep09.yaml`: probe, clean,
+   plan-pauses, transcribe, plan-fillers, plan-repeats and autopilot all
+   `cached`; `audit` ran in 0.77 s, `apply` in 139.48 s, `assemble` in
+   314.11 s. Two episodes, as the split asks for:
+
+   | Episode | Title | Duration | MP3 |
+   |---|---|---|---|
+   | 9 | EP5 | 1964.1 s (32:44) | `out/ep5-ep09/ep09/ep09.mp3` |
+   | 10 | EP5 下半：券商、固定收益與投行 | 1992.6 s (33:13) | `out/ep5-ep09/ep10/ep10.mp3` |
+
+   `GET /api/episodes/ep5-ep09/deliverables` lists both, with durations
+   1964.10 s and 1992.56 s. ep10 carries no `chapters.json`: the manifest's
+   only chapter sits at 00:00 and belongs to ep09.
+
+Total: ~7.6 minutes of compute to recover an edit that the previous build had
+destroyed and would have cost ~20 minutes plus the lost decisions to redo.
+
+### 2026-09-14: the AI evidence the recovery left behind
+
+The adversarial review of Part F found that step 2 had recovered the plan's 38
+`ai-*` items without the archives they came from: `ai-suggestions/` and
+`editorial/` are keyed on `sha256(source digest + profile + transcript bytes)`,
+so changing the source digest orphaned them. `GET .../plan/ai-suggest` returned
+**0 suggestions** and `GET .../editor/editorial` returned **404**, while the
+plan still showed 38 AI candidates with no consensus, reviewer votes or
+severity behind them.
+
+`plan migrate` now carries the evidence with the plan. For a part already
+migrated by the older build there is nothing left to migrate the plan *with*,
+so the repair is the new command — the old digest is read back out of the
+items' `provenance: migrated_from:` stamp:
+
+```
+python -m podcast_autopilot plan migrate-evidence episodes/ep5-ep09.yaml --part EP5 --dry-run
+python -m podcast_autopilot plan migrate-evidence episodes/ep5-ep09.yaml --part EP5
+```
+
+`0f3af588ad6a` → `badb0284385d`, new fingerprint `05c40b6eb022…`:
+`ai-suggestions/b2f542114c4b….json` (40 suggestions, 1 run) and
+`editorial/b2f542114c4b….json` (137 marks, 1 run) copied to the new name, both
+old families left in place. Afterwards, read-only:
+
+| Check | Before | After |
+|---|---|---|
+| `GET .../plan/ai-suggest` | 0 suggestions | **40**, `provenance.migrated_from.source_hash = 0f3af588…` |
+| `GET .../editor/editorial` | 404 | **200** — 137 marks, 40 candidates, 17 chapters, summary present |
+| `GET .../editor/editorial/runs` | – | 2 runs, both pass their content-hash check |
+
+The 2026-09-14 fingerprint fixes (`profile_name` on plan-pauses, `splice` +
+filler carve padding on autopilot, `ffmpeg_path` on audit/apply) do move EP5's
+cache: `run --dry-run` now reports probe/clean/transcribe `cached` and
+plan-pauses onward `planned`. That is the honest answer — those stages really
+do read settings that were missing from their key — and the expensive two
+(clean 449 s, transcribe 771 s) stay cached.

@@ -43,9 +43,18 @@ export const DeliverablesPage: React.FC = () => {
     retry: false,
   });
 
+  // A server built before episode splitting sends none, and the page keeps the
+  // single-output panels it always had.
+  const episodes = deliverables?.episodes ?? [];
   const duration = receipt?.duration ?? episode?.duration ?? null;
   const lufs = receipt?.loudness.input_i ?? episode?.lufs ?? null;
   const truePeak = receipt?.loudness.input_tp ?? null;
+  // Which loudness preset this episode was normalised to, straight from the
+  // receipt it was written with. A receipt from before presets has none, and
+  // the line is left out rather than guessed at.
+  const preset = receipt?.loudness.preset ?? null;
+  const presetTarget = receipt?.loudness.target_i_effective ?? null;
+  const dualMono = receipt?.loudness.dual_mono_compensated === true;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
@@ -106,6 +115,72 @@ export const DeliverablesPage: React.FC = () => {
             <a href={deliverables.final_mp3} download className="dense-btn" data-tour="deliverables-download">
               {t("deliverables.downloadMp3")}
             </a>
+          </div>
+          {preset && (
+            <div className="mono tabular-nums" data-testid="deliverables-loudness-preset" style={{ fontSize: "var(--font-size-sm)", color: "var(--text-muted)" }}>
+              {t("deliverables.loudnessPreset", {
+                preset,
+                target: presetTarget !== null ? `${formatDecimal(presetTarget, locale, 1)} LUFS` : "-",
+              })}
+              {dualMono && ` · ${t("deliverables.dualMono")}`}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* One row per episode the splits produced. A run without splits still
+          lists a single row, which is the same file `final_mp3` points at. */}
+      {episodes.length > 0 && (
+        <div
+          style={{
+            border: "var(--border-subtle)",
+            borderRadius: "var(--radius-max)",
+            backgroundColor: "var(--surface-panel)",
+            overflow: "hidden",
+          }}
+        >
+          <div style={{ padding: "8px 12px", borderBottom: "var(--border-subtle)", backgroundColor: "var(--surface-elevated)" }}>
+            <span className="label-caps">{t("deliverables.episodes")}</span>
+          </div>
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "var(--font-size-sm)" }}>
+              <thead>
+                <tr style={{ height: "26px" }}>
+                  <th className="label-caps mono" style={{ padding: "0 12px", textAlign: "left" }}>{t("deliverables.episodeNumber")}</th>
+                  <th className="label-caps" style={{ padding: "0 12px", textAlign: "left" }}>{t("deliverables.title")}</th>
+                  <th className="label-caps mono" style={{ padding: "0 12px", textAlign: "left" }}>{t("deliverables.durationLabel")}</th>
+                  <th className="label-caps" style={{ padding: "0 12px", textAlign: "left" }}>{t("deliverables.downloadMp3")}</th>
+                  <th className="label-caps" style={{ padding: "0 12px", textAlign: "left" }}>{t("deliverables.episodeChapters")}</th>
+                  <th className="label-caps" style={{ padding: "0 12px", textAlign: "left" }}>{t("deliverables.episodeReceipt")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {episodes.map((entry, index) => (
+                  <tr key={`${entry.episode}-${index}`} data-episode={entry.episode} style={{ height: "var(--row-height)", borderTop: "var(--border-subtle)" }}>
+                    <td className="mono tabular-nums" style={{ padding: "0 12px" }}>{entry.episode}</td>
+                    <td style={{ padding: "0 12px", color: "var(--text-primary)" }}>{entry.title ?? ""}</td>
+                    <td className="mono tabular-nums" style={{ padding: "0 12px" }}>
+                      {entry.duration !== null && entry.duration !== undefined ? formatTimeTenths(entry.duration, locale) : "-"}
+                    </td>
+                    <td style={{ padding: "0 12px" }}>
+                      {entry.mp3
+                        ? <a href={entry.mp3} download className="dense-btn">{t("deliverables.downloadMp3")}</a>
+                        : <span style={{ color: "var(--text-muted)" }}>{t("deliverables.notProduced")}</span>}
+                    </td>
+                    <td style={{ padding: "0 12px" }}>
+                      {entry.chapters_json
+                        ? <a href={entry.chapters_json} className="dense-btn">{t("deliverables.episodeChapters")}</a>
+                        : <span style={{ color: "var(--text-muted)" }}>{t("common.none")}</span>}
+                    </td>
+                    <td style={{ padding: "0 12px" }}>
+                      {entry.receipt
+                        ? <a href={entry.receipt} className="dense-btn">{t("deliverables.episodeReceipt")}</a>
+                        : <span style={{ color: "var(--text-muted)" }}>{t("common.none")}</span>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       )}

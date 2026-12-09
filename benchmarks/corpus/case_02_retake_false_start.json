@@ -1,0 +1,21 @@
+{
+  "case_id": "case_02_retake_false_start",
+  "title": "Host retake and stumble recovery",
+  "description": "Host stumbles on first sentence take, then repeats cleanly.",
+  "duration": 12.0,
+  "gold_cuts": [
+    {
+      "start": 1.5,
+      "end": 4.0,
+      "kind": "repeat",
+      "label": "stumbled false start"
+    }
+  ],
+  "gold_protected": [
+    {
+      "start": 4.5,
+      "end": 11.5,
+      "label": "clean retake sentence"
+    }
+  ]
+}

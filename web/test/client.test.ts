@@ -1,5 +1,22 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { putPlan } from "../src/api/client";
+import { putPlan, fetchProfiles } from "../src/api/client";
+
+describe("fetchProfiles", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("returns real profiles and preserves empty lists", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response('["interview"]')).mockResolvedValueOnce(new Response('[]')));
+    expect(await fetchProfiles()).toEqual(["interview"]);
+    expect(await fetchProfiles()).toEqual([]);
+  });
+  it("does not invent defaults when the route fails", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response('{}', { status: 404 })));
+    await expect(fetchProfiles()).rejects.toThrow("HTTP 404");
+  });
+  it("rejects invalid payloads", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response('[42]')));
+    await expect(fetchProfiles()).rejects.toThrow("Invalid profile list");
+  });
+});
 
 describe("putPlan", () => {
   afterEach(() => {

@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +16,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from .audit import sha256_of_file
-from .config import AppConfig, PauseConfig
+from .config import AppConfig, LoudnessConfig, PauseConfig, effective_loudness_target_i
 from .ffmpeg import (
     FFmpegError,
     _parse_loudnorm_json,
@@ -24,6 +25,7 @@ from .ffmpeg import (
     measure_mean_volume,
     resolve_ffmpeg_binaries,
     run_ffmpeg,
+    run_ffmpeg_with_progress,
 )
 from .pauses import detect_silences
 from .probe import probe_audio, probe_audio_format
@@ -376,6 +378,8 @@ def _export_mp3(
     tags: TagsConfig,
     episode_number: int,
     config: AppConfig,
+    duration: float | None = None,
+    progress: Callable[[float], None] | None = None,
 ) -> None:
     args: list[str] = ["-i", str(mixed_wav)]
     metadata_map: list[str] = []
@@ -411,19 +415,30 @@ def _export_mp3(
     rendered = output_path.with_name(f".{output_path.stem}.tmp-{os.getpid()}{output_path.suffix}")
     args.append(str(rendered))
     try:
-        run_ffmpeg(args, config)
+        if progress is not None:
+            if duration is None or duration <= 0:
+                duration = probe_audio_format(mixed_wav, config)["duration"]
+            run_ffmpeg_with_progress(args, duration=duration, progress=progress, config=config)
+        else:
+            run_ffmpeg(args, config)
         os.replace(rendered, output_path)
     finally:
         rendered.unlink(missing_ok=True)
 
 
-def assemble_episode(manifest_path: Path, out_dir: Path = Path("out"), config: AppConfig | None = None) -> dict:
+def assemble_episode(
+    manifest_path: Path,
+    out_dir: Path = Path("out"),
+    config: AppConfig | None = None,
+    progress: Callable[[float], None] | None = None,
+) -> dict:
     manifest_path = Path(manifest_path)
     manifest = load_manifest(manifest_path)
     base_dir = manifest_path.resolve().parent
     return assemble_from_manifest(
         manifest, base_dir, out_dir, config,
         manifest_record={"path": str(manifest_path), "sha256": sha256_of_file(manifest_path)},
+        progress=progress,
     )
 
 
@@ -433,6 +448,7 @@ def assemble_from_manifest(
     out_dir: Path = Path("out"),
     config: AppConfig | None = None,
     manifest_record: dict | None = None,
+    progress: Callable[[float], None] | None = None,
 ) -> dict:
     """Assemble an already-loaded manifest whose `parts` point at final, edited part audio.
 
@@ -468,6 +484,15 @@ def assemble_from_manifest(
     is_mono = all(info["channels"] == 1 for info in part_infos)
     fmt = _Format(sr=int(part_infos[0]["sr"]), channels=1 if is_mono else 2)
 
+    # Dual-mono compensation (D2): a mono episode is measured by `ebur128` as
+    # if it were dual-mono, so it is normalised to a target 3 LU lower and
+    # lands where a stereo episode does on playback. Stereo is untouched.
+    loudness_policy = getattr(config, "loudness", None) or LoudnessConfig()
+    target_i, dual_mono_compensated = effective_loudness_target_i(
+        config.loudness_target_i, channels=fmt.channels,
+        dual_mono_compensation=loudness_policy.dual_mono_compensation,
+    )
+
     stem = f"ep{manifest.episode:02d}"
     target_dir = Path(out_dir) / stem
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -498,7 +523,7 @@ def assemble_from_manifest(
 
         loud_normalized = _loudnorm_to_lufs(
             mixed, fmt,
-            config.loudness_target_i, config.loudness_target_tp, 11.0,
+            target_i, config.loudness_target_tp, 11.0,
             tempdir, config,
         )
 
@@ -526,7 +551,18 @@ def assemble_from_manifest(
         tp = math.nan
         for attempt in range(MAX_TP_ATTEMPTS):
             final_wav = _apply_peak_ceiling(loud_normalized, fmt, ceiling_db, tempdir, config, attempt)
-            _export_mp3(final_wav, ffmetadata_path, output_mp3, is_mono, manifest.title, manifest.tags, manifest.episode, config)
+            _export_mp3(
+                final_wav,
+                ffmetadata_path,
+                output_mp3,
+                is_mono,
+                manifest.title,
+                manifest.tags,
+                manifest.episode,
+                config,
+                duration=duration,
+                progress=progress,
+            )
             loudness = measure_loudness(output_mp3, config)
             tp = float(loudness.get("input_tp", "nan"))
             if math.isfinite(tp) and tp <= tp_ceiling:
@@ -542,6 +578,13 @@ def assemble_from_manifest(
 
     output_info = probe_audio_format(output_mp3, config)
 
+    def finite_measurement(key: str) -> float | None:
+        # A silent episode measures -inf/nan; json.dumps would emit a bare
+        # NaN/-Infinity token, which is not JSON and which the web client's
+        # JSON.parse rejects outright. Match receipts.write_receipt: null.
+        value = float(loudness.get(key, "nan"))
+        return value if math.isfinite(value) else None
+
     receipt = {
         "schema": SCHEMA_ID,
         "created": datetime.now(timezone.utc).isoformat(),
@@ -550,14 +593,34 @@ def assemble_from_manifest(
         "output": {"path": str(output_mp3), "sha256": sha256_of_file(output_mp3)},
         "duration": output_info["duration"],
         "loudness": {
-            "input_i": float(loudness.get("input_i", "nan")),
-            "input_tp": float(loudness.get("input_tp", "nan")),
+            "input_i": finite_measurement("input_i"),
+            "input_tp": finite_measurement("input_tp"),
+            "preset": loudness_policy.preset,
+            "target_i": config.loudness_target_i,
+            "target_i_effective": target_i,
+            "target_tp": config.loudness_target_tp,
+            "dual_mono_compensated": dual_mono_compensated,
         },
         "ffmpeg_version": ffmpeg_version(config),
         "chapters": str(chapters_json_path) if chapters_json_path else None,
     }
     receipt_path = target_dir / "receipt.json"
-    receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+    # Published atomically, like the part receipt: a crash between open() and
+    # the final byte must leave the previous receipt intact rather than a
+    # truncated one that reads as a successful export.
+    data = json.dumps(receipt, indent=2, ensure_ascii=False, allow_nan=False)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=receipt_path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, receipt_path)
+        temporary = None  # os.replace moved it; there is nothing left to clean up.
+    finally:
+        if temporary is not None:
+            temporary.unlink()
 
     return {
         "output": output_mp3,

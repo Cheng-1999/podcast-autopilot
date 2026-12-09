@@ -7,7 +7,7 @@ import tempfile
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from .config import AppConfig, VoiceChainConfig, resolve_ffmpeg_binaries
+from .config import AppConfig, LoudnessConfig, VoiceChainConfig, effective_loudness_target_i, resolve_ffmpeg_binaries
 from .audit import sha256_of_file
 from .ffmpeg import FFmpegError, _parse_loudnorm_json, ffmpeg_version, measure_loudness, run_ffmpeg, run_ffprobe_json
 
@@ -40,14 +40,15 @@ class NoisereduceDenoiser(Denoiser):
         sr, audio = wavfile.read(path_in)
         samples = np.asarray(audio, dtype=np.float32)
         if samples.ndim > 1:
-            samples = samples.mean(axis=1)
-        noise = samples[: max(1, min(len(samples), int(sr * 2.0)))]
+            samples = samples.T  # noisereduce expects channels x frames
+        noise = samples[..., : max(1, min(samples.shape[-1], int(sr * 2.0)))]
         reduced = self._nr.reduce_noise(
             y=samples, sr=sr, y_noise=noise, stationary=True,
             prop_decrease=0.80, n_fft=2048, win_length=2048,
             hop_length=512, n_jobs=1,
         )
-        wavfile.write(path_out, sr, np.asarray(reduced, dtype=np.float32))
+        reduced = np.asarray(reduced, dtype=np.float32)
+        wavfile.write(path_out, sr, reduced.T if reduced.ndim > 1 else reduced)
 
 
 class AfftdnDenoiser(Denoiser):
@@ -99,9 +100,13 @@ def _gain_to_target_db(target_i: float, measured_i) -> float:
     return max(-MAX_GAIN_DB, min(MAX_GAIN_DB, target_i - value))
 
 
-def _within_targets(loudness: float, true_peak: float, profile: VoiceChainConfig) -> bool:
+def _within_targets(loudness: float, true_peak: float, profile: VoiceChainConfig,
+                    target_i: float | None = None) -> bool:
+    """`target_i` overrides the profile's, which is how dual-mono compensation
+    reaches the verification: a mono part is rendered to (and must verify at)
+    the compensated target, not the nominal one."""
     return (
-        abs(loudness - profile.loudness_target_i) <= LOUDNESS_TOLERANCE_DB
+        abs(loudness - (profile.loudness_target_i if target_i is None else target_i)) <= LOUDNESS_TOLERANCE_DB
         and true_peak <= profile.loudness_target_tp + TRUE_PEAK_TOLERANCE_DB
     )
 
@@ -123,7 +128,7 @@ def _engine(config: AppConfig, requested: str) -> Denoiser | None:
 
 
 def _source_sr(path: Path, config: AppConfig) -> int:
-    streams = run_ffprobe_json(path, config).get("streams", [])
+    streams = [s for s in run_ffprobe_json(path, config).get("streams", []) if s.get("codec_type") == "audio"]
     if not streams or not streams[0].get("sample_rate"):
         raise VoiceChainError(f"Could not determine source sample rate for {path}")
     return int(streams[0]["sample_rate"])
@@ -137,6 +142,10 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
     output = target / f"{source.stem}.clean.wav"
     receipt_path = target / "receipt.json"
     sr = _source_sr(source, config)
+    streams = [s for s in run_ffprobe_json(source, config).get("streams", []) if s.get("codec_type") == "audio"]
+    channels = int(streams[0].get("channels", 0)) if streams else 0
+    if channels not in (1, 2):
+        raise VoiceChainError("Voice cleanup currently supports mono or stereo sources; multichannel input requires an explicit channel map")
     requested = config.voice_chain.denoise_engine
 
     with tempfile.TemporaryDirectory(prefix="podcast-autopilot-") as temp:
@@ -147,7 +156,7 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
         if engine:
             if engine.name == "noisereduce":
                 internal = tempdir / "internal-48k.wav"
-                run_ffmpeg(["-i", str(source), "-ar", "48000", "-ac", "1", "-c:a", "pcm_f32le", str(internal)], config)
+                run_ffmpeg(["-i", str(source), "-map", "0:a:0", "-ar", "48000", "-ac", str(channels), "-c:a", "pcm_f32le", str(internal)], config)
                 engine.process(internal, denoised)
             else:
                 engine.process(source, denoised)
@@ -155,7 +164,16 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
 
         profile = config.voice_chain
         ffmpeg, _ = resolve_ffmpeg_binaries(config)
-        target_i, target_tp = profile.loudness_target_i, profile.loudness_target_tp
+        # Dual-mono compensation (D2): `ebur128` measures a mono file as if it
+        # were dual-mono, ~3 LU louder than the same programme in stereo, so a
+        # mono part is rendered to a target lowered by that much and lands
+        # where a stereo one does on playback.
+        loudness_policy = getattr(config, "loudness", None) or LoudnessConfig()
+        target_i, dual_mono_compensated = effective_loudness_target_i(
+            profile.loudness_target_i, channels=channels,
+            dual_mono_compensation=loudness_policy.dual_mono_compensation,
+        )
+        target_tp = profile.loudness_target_tp
         measure_filter = (
             f"loudnorm=I={target_i:g}:TP={target_tp:g}:LRA={profile.loudness_target_lra:g}:print_format=json"
         )
@@ -198,28 +216,32 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
         # overshoot on real speech, oversampled it is within ~0.1 dB.
         output_limiter = f"aresample={sr * 4},{limiter},aresample={sr}"
         final_graph = f"{pregain},{chain},volume={gain_db:.2f}dB,{output_limiter}"
-        run_ffmpeg(["-i", str(input_path), "-af", final_graph, "-ar", str(sr), "-ac", "1", "-c:a", "pcm_f32le", str(output)], config)
+        run_ffmpeg(["-i", str(input_path), "-map", "0:a:0", "-af", final_graph, "-ar", str(sr), "-ac", str(channels), "-c:a", "pcm_f32le", str(output)], config)
         result = measure_loudness(output, config)
         loudness = float(result.get("input_i", "nan"))
         true_peak = float(result.get("input_tp", "nan"))
 
-        if math.isfinite(loudness) and not _within_targets(loudness, true_peak, profile):
+        if math.isfinite(loudness) and not _within_targets(loudness, true_peak, profile, target_i):
             # The limiter took some programme loudness with the peaks; nudge
             # the linear gain by the measured shortfall and render once more.
             gain_db += target_i - loudness
             final_graph = f"{pregain},{chain},volume={gain_db:.2f}dB,{output_limiter}"
-            run_ffmpeg(["-i", str(input_path), "-af", final_graph, "-ar", str(sr), "-ac", "1", "-c:a", "pcm_f32le", str(output)], config)
+            run_ffmpeg(["-i", str(input_path), "-map", "0:a:0", "-af", final_graph, "-ar", str(sr), "-ac", str(channels), "-c:a", "pcm_f32le", str(output)], config)
             result = measure_loudness(output, config)
             loudness = float(result.get("input_i", "nan"))
             true_peak = float(result.get("input_tp", "nan"))
 
-        if not math.isfinite(loudness) or not math.isfinite(true_peak) or not _within_targets(loudness, true_peak, profile):
+        if not math.isfinite(loudness) or not math.isfinite(true_peak) or not _within_targets(loudness, true_peak, profile, target_i):
             output.unlink(missing_ok=True)
             raise VoiceChainError(f"voice chain verification failed: LUFS={loudness}, TP={true_peak}")
+        rendered_streams = [s for s in run_ffprobe_json(output, config).get("streams", []) if s.get("codec_type") == "audio"]
+        if not rendered_streams or int(rendered_streams[0].get("channels", 0)) != channels or int(rendered_streams[0].get("sample_rate", 0)) != sr:
+            output.unlink(missing_ok=True)
+            raise VoiceChainError("voice chain verification failed: channel count or sample rate changed")
     receipt = {
         "schema": "podcast-autopilot.voice-chain-receipt/v1",
-        "source": {"path": str(source), "sha256": sha256_of_file(source)},
-        "output": {"path": str(output), "sha256": sha256_of_file(output)},
+        "source": {"path": str(source), "sha256": sha256_of_file(source), "channels": channels, "sample_rate": sr},
+        "output": {"path": str(output), "sha256": sha256_of_file(output), "channels": channels, "sample_rate": sr},
         "engine": {"name": engine.name if engine else "off", "version": engine.version if engine else "off"},
         "ffmpeg_version": ffmpeg_version(config),
         "denoise_filtergraph": "afftdn=nr=12:nf=-25" if engine and engine.name == "afftdn" else None,
@@ -229,7 +251,17 @@ def clean_audio(source: Path, out_dir: Path = Path("out"), config: AppConfig | N
         "gain": {"pregain_db": round(pregain_db, 2), "gain_db": round(gain_db, 2), "limiter_ceiling_dbtp": ceiling_dbtp},
         "verification": {
             "lufs": loudness, "true_peak_dbtp": true_peak,
-            "target_i": profile.loudness_target_i, "target_tp": profile.loudness_target_tp,
+            "target_i": target_i, "target_tp": target_tp,
+        },
+        # What the targets above were resolved from, so a receipt says which
+        # delivery target this part was cleaned for and whether a mono file
+        # was compensated -- the numbers alone cannot tell those apart.
+        "loudness": {
+            "preset": loudness_policy.preset,
+            "target_i": profile.loudness_target_i,
+            "target_i_effective": target_i,
+            "target_tp": target_tp,
+            "dual_mono_compensated": dual_mono_compensated,
         },
     }
     receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")

@@ -19,7 +19,7 @@ export const ItemList: React.FC<ItemListProps> = ({
   errorsByItemId,
 }) => {
   const { t, locale } = useLocale();
-  const kindLabel: Record<string, string> = { keep: t("items.keep", {}), cut: t("review.cut"), fade: t("items.fade", {}), filler: t("review.filler"), clip: t("review.clip") };
+  const kindLabel: Record<string, string> = { keep: t("items.keep", {}), cut: t("review.cut"), fade: t("items.fade", {}), filler: t("review.filler"), repeat: t("review.repeat"), clip: t("review.clip") };
   const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
 
   useEffect(() => {
